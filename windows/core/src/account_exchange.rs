@@ -140,6 +140,17 @@ pub async fn request_account<S: AsyncRead + AsyncWrite + Unpin>(
     request_viewer(stream, bridge, "qdax.viewer.start", json!({"mode": "account", "uuid": uuid})).await
 }
 
+/// As `request_account`, telling the host this viewer can supply an unattended password. An empty
+/// `pin` asks whether the host wants one; the host answers with an `unattended_pin_*` rejection.
+pub async fn request_account_unattended<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    bridge: &dyn AccountBridge,
+    uuid: Uuid,
+    pin: &str,
+) -> Result<ExchangeResult, ViewerExchangeError> {
+    request_viewer(stream, bridge, "qdax.viewer.start", json!({"mode": "account", "uuid": uuid, "unattendedPIN": pin})).await
+}
+
 /// Owns the already connected stream for one device ID exchange.
 pub async fn request_code<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -238,6 +249,51 @@ async fn request_started<S: AsyncRead + AsyncWrite + Unpin>(
         _ => return Err(AfterHostReply(ExchangeError::InvalidReply)),
     };
     session.done = true;
+    Ok(result)
+}
+
+/// What an unattended host answers a same-account viewer.
+pub enum UnattendedAnswer {
+    Allow(AccountCredential),
+    Deny,
+    /// One of the `unattended_pin_*` reasons; only valid for a viewer that offered a password.
+    Reject(&'static str),
+}
+
+/// As `serve`, for a host that admits viewers by its unattended password instead of a person.
+pub async fn serve_unattended<S, F, D>(mut stream: S, bridge: &dyn AccountBridge, decide: F) -> Result<HostExchangeResult, ExchangeError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(ExchangeDecision) -> D,
+    D: Future<Output = UnattendedAnswer>,
+{
+    let start: HostStart = request(bridge, "qdax.host.start", json!({}))?;
+    let mut session = Session::new(bridge, start.session);
+    let v1 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
+    let h1 = session.step("qdax.host.step", &v1)?.outbound(false)?;
+    write_frame(&mut stream, &h1).await?;
+
+    let v2 = read_frame(&mut stream, FRAME_TIMEOUT).await?;
+    let (frame, result, end_session) = match session.step("qdax.host.step", &v2)? {
+        step if step.done => step.host_result(None)?,
+        Step { done: false, send: None, result: None, decision: Some(decision), rejected: None, end_session: None } => {
+            let (params, local) = match decide(decision).await {
+                UnattendedAnswer::Allow(cred) => (json!({"session": session.id, "allow": true, "cred": cred}), HostExchangeResult::Approved),
+                UnattendedAnswer::Deny => (json!({"session": session.id, "allow": false}), HostExchangeResult::Denied),
+                UnattendedAnswer::Reject(reason) => (json!({"session": session.id, "allow": false, "rejection": reason}), HostExchangeResult::Denied),
+            };
+            let finish: Step = request(bridge, "qdax.host.finish", params)?;
+            session.done = true;
+            finish.host_result(Some(local))?
+        }
+        _ => return Err(ExchangeError::InvalidReply),
+    };
+    session.done = true;
+    let written = write_frame(&mut stream, &frame).await;
+    if let Some(id) = end_session {
+        let _ = bridge.request("session.flushEnd", json!({"session": id}));
+    }
+    written?;
     Ok(result)
 }
 

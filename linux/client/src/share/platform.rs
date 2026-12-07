@@ -203,6 +203,8 @@ pub struct Platform {
     generation: u32,
     paused: bool,
     pub(super) microphone: Option<Microphone>,
+    /// The unattended service has no GTK thread to reach the clipboard through.
+    pub(super) clipboard: bool,
 }
 
 const IDLE_INTERVAL: Duration = Duration::from_millis(66);
@@ -224,13 +226,16 @@ impl Platform {
             generation: 0,
             paused: false,
             microphone: None,
+            clipboard: true,
         }
     }
 
     /// Text clipboard access follows the keyboard and mouse permission of an X11 session. The
     /// sharing panel owns GTK on the thread that also runs the host session.
     fn shares_clipboard(&self) -> bool {
-        matches!(self.source, Source::X11(_)) && self.input_allowed.load(Ordering::Acquire)
+        self.clipboard
+            && matches!(self.source, Source::X11(_))
+            && self.input_allowed.load(Ordering::Acquire)
     }
 
     fn press(&mut self, kind: u8, detail: u8, down: bool) -> bool {

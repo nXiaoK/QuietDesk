@@ -137,8 +137,20 @@ jobs:
           if (Test-Path (Join-Path $installDir "QuietDesk.exe")) { throw "QuietDesk.exe remained after uninstall" }
 
   linux-client:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      # Any version other than the checked-in one, to exercise the release override.
+      QUIETDESK_VERSION: 9.8.7
+      QUIETDESK_BUILD_NUMBER: 654
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -159,7 +171,27 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal
       - name: Build Linux desktop client package
-        run: ./scripts/build-linux-client.sh amd64
+        run: ./scripts/build-linux-client.sh ${{ matrix.architecture }}
+      - name: Check the package carries the requested version
+        run: |
+          package="outputs/linux-client/quietdesk-client_9.8.7-654_${{ matrix.architecture }}.deb"
+          (cd outputs/linux-client && sha256sum -c "$(basename "$package").sha256")
+          [[ "$(dpkg-deb -f "$package" Version)" == 9.8.7-654 ]]
+          [[ "$(dpkg-deb -f "$package" Architecture)" == "${{ matrix.architecture }}" ]]
+      - name: Check unattended sharing on a virtual X display
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          cargo "+$channel" test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop --bin quietdesk unattended
+          dpkg-deb -x "outputs/linux-client/quietdesk-client_9.8.7-654_${{ matrix.architecture }}.deb" "$RUNNER_TEMP/quietdesk-client"
+          test -f "$RUNNER_TEMP/quietdesk-client/usr/lib/systemd/system/quietdesk-unattended.service"
+          ./scripts/run-linux-unattended-checks.sh "$RUNNER_TEMP/quietdesk-client/usr/bin/quietdesk"
+      - name: Check the installed unattended service on GDM's login screen
+        if: matrix.architecture == 'amd64'
+        env:
+          # The runner is thrown away after the job.
+          QUIETDESK_DISPOSABLE_MACHINE: 1
+        run: ./scripts/run-linux-unattended-system-checks.sh "$PWD/outputs/linux-client/quietdesk-client_9.8.7-654_amd64.deb"
 
   check:
     runs-on: macos-26

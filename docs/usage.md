@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [Windows](windows.md) · [iOS / iPadOS 与 Android](mobile.md) · [安全与隐私](security.md)
 
-QuietDesk 有两种角色。被控端负责共享屏幕和接收操作，主控端发起连接。macOS、Windows、Android 和带桌面功能的 Linux 客户端可以担任两种角色。Linux 在已登录的 X11 或 Wayland 桌面上由本机用户批准共享。[Linux 安装与使用](../linux/README.md)
+QuietDesk 有两种角色。被控端负责共享屏幕和接收操作，主控端发起连接。macOS、Windows、Android 和带桌面功能的 Linux 客户端可以担任两种角色。Linux 在已登录的 X11 或 Wayland 桌面上由本机用户批准共享；管理员也可开启无人值守的 X11 共享：本机登录账号并设置 6 位无人值守密码后，开机即可被同账号设备凭该密码连接，无需本机登录和批准。[Linux 安装与使用](../linux/README.md)
 
 iOS / iPadOS 日常用作主控端。iPhone 和 iPad 也可以在临时协助中向技术员共享屏幕，需每次在设备上确认。[iPhone 与 iPad 共享屏幕](mobile.md#iphone-与-ipad-共享屏幕)
 

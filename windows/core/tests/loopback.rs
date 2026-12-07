@@ -2300,6 +2300,94 @@ mod account_exchange {
         host_bridge.verify();
     }
 
+    fn unattended_decision(pin: &str) -> Call {
+        let decision = json!({
+            "mode": "account", "action": "approve", "scope": "full", "exp": EXP, "unattendedPIN": pin,
+            "peer": {"uuid": Uuid::new_v4(), "nid": 123456789, "name": "Fake viewer",
+                "platform": "linux", "account": "Fake account", "sameAccount": true},
+        });
+        ("qdax.host.step", json!({"session": "host", "recv": V2}), Ok(json!({"done": false, "decision": decision})))
+    }
+
+    #[tokio::test]
+    async fn an_unattended_host_admits_the_viewer_that_offers_its_password() {
+        let target = Uuid::new_v4();
+        let credential =
+            AccountCredential { id: Uuid::new_v4(), key: PairingKey::generate().unwrap(), scope: CredentialScope::Full, exp: EXP, persistent: false };
+        let host = json!({"uuid": target, "nid": 987654321, "name": "Fake host", "platform": "linux"});
+        let viewer_bridge = KernelScript::new(vec![
+            ("qdax.viewer.start", json!({"mode": "account", "uuid": target, "unattendedPIN": "246810"}), Ok(json!({"session": "viewer", "send": V1}))),
+            viewer_next(),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": true, "cred": credential, "host": host, "reason": ""}})),
+            ),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            unattended_decision("246810"),
+            ("qdax.host.finish", json!({"session": "host", "allow": true, "cred": credential}), Ok(json!({"done": true, "send": H2}))),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            account_exchange::serve_unattended(listener, &host_bridge, async |decision| {
+                assert_eq!(decision.unattended_pin.as_deref(), Some("246810"));
+                account_exchange::UnattendedAnswer::Allow(credential.clone())
+            })
+            .await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_account_unattended(viewer, &viewer_bridge, target, "246810"), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Approved);
+        let ExchangeResult::Approved { credential: grant, .. } = viewer_result.unwrap() else { panic!("grant was not delivered") };
+        assert_eq!(grant, credential);
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
+    #[tokio::test]
+    async fn an_unattended_host_tells_the_viewer_why_its_password_was_refused() {
+        let target = Uuid::new_v4();
+        let viewer_bridge = KernelScript::new(vec![
+            ("qdax.viewer.start", json!({"mode": "account", "uuid": target, "unattendedPIN": ""}), Ok(json!({"session": "viewer", "send": V1}))),
+            viewer_next(),
+            (
+                "qdax.viewer.step",
+                json!({"session": "viewer", "recv": H2}),
+                Ok(json!({"done": true, "result": {"ok": false, "reason": "unattended_pin_required"}})),
+            ),
+        ]);
+        let host_bridge = KernelScript::new(vec![
+            host_start(),
+            host_next(),
+            unattended_decision(""),
+            (
+                "qdax.host.finish",
+                json!({"session": "host", "allow": false, "rejection": "unattended_pin_required"}),
+                Ok(json!({"done": true, "send": H2, "rejected": {"reason": "unattended_pin_required"}})),
+            ),
+        ]);
+        let (viewer, mut listener) = duplex(128);
+        let accept = async {
+            let mut prefix = [0; 5];
+            listener.read_exact(&mut prefix).await.unwrap();
+            account_exchange::serve_unattended(listener, &host_bridge, async |decision| {
+                assert_eq!(decision.unattended_pin.as_deref(), Some(""));
+                account_exchange::UnattendedAnswer::Reject("unattended_pin_required")
+            })
+            .await
+        };
+        let (viewer_result, host_result) = tokio::join!(account_exchange::request_account_unattended(viewer, &viewer_bridge, target, ""), accept);
+        assert_eq!(host_result.unwrap(), HostExchangeResult::Rejected { reason: "unattended_pin_required".into() });
+        let ExchangeResult::Rejected(rejection) = viewer_result.unwrap() else { panic!("refusal was not delivered") };
+        assert_eq!(rejection.reason, "unattended_pin_required");
+        viewer_bridge.verify();
+        host_bridge.verify();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expired_confirmation_returns_an_explicit_denial() {
         let target = Uuid::new_v4();

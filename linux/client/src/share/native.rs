@@ -21,6 +21,15 @@ unsafe extern "C" {
     pub fn qd_panel_clipboard_write(text: *const c_char);
     pub fn qd_panel_string_free(text: *mut c_char);
     pub fn qd_screen_open() -> *mut c_void;
+    pub fn qd_screen_target(display: *const c_char, authority: *const c_char);
+    pub fn qd_seat_session(
+        id: *mut c_char,
+        id_size: usize,
+        display: *mut c_char,
+        display_size: usize,
+        uid: *mut u32,
+    ) -> c_int;
+    pub fn qd_pid_in_session(pid: c_int, id: *const c_char) -> c_int;
     pub fn qd_screen_free(screen: *mut c_void);
     pub fn qd_screen_size(screen: *mut c_void) -> u32;
     pub fn qd_screen_control(screen: *mut c_void) -> i32;

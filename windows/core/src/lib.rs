@@ -55,6 +55,7 @@ pub mod standalone_host;
 pub mod tailnet;
 pub mod temporary_assistance;
 pub mod tls;
+pub mod unattended_password;
 pub mod update;
 pub mod video;
 mod video_pacing;

@@ -389,6 +389,8 @@ private struct Outcome {
     var decoded = 0
     var decodedBytes = 0
     var submitted = 0
+    // Fixture frame sizes submitted but never decoded.
+    var undecodedFrameBytes: [Int] = []
     var creditBlocked = 0
     var returnedCredits = 0
     var hostSchedulingGap: TimeInterval = 0
@@ -660,6 +662,8 @@ private func play(_ scenario: Scenario) throws -> Outcome {
     var result = outcome.get()
     result.toViewer = counts.toViewer
     result.toHost = counts.toHost
+    // `fixturePacket` adds a 4-byte length to a NAL one byte shorter than the frame size.
+    result.undecodedFrameBytes = submitted.get().values.map { $0.packet.avcc.count - 3 }
     return result
 }
 
@@ -798,9 +802,12 @@ private struct MediaImpairmentChecks {
             let dropped = outcome.toViewer.dropped
             let prompt = outcome.toViewer.promptCopies
             // Count the next datagram of the same size only if it beat even one leg of the feedback
-            // round trip. Deduct all undecoded frames, including those still in flight at shutdown.
-            let promptAndDecoded = max(0, prompt - (outcome.submitted - outcome.decoded))
+            // round trip. Deduct every undecoded marked frame, including those still in flight at
+            // shutdown; an unmarked frame is never dropped here, so losing one says nothing about copies.
+            let undecodedMarked = outcome.undecodedFrameBytes.filter { (600..<1_000).contains($0) }.count
+            let promptAndDecoded = max(0, prompt - undecodedMarked)
             print("SMALL-FRAME first copies dropped=\(dropped) prompt second copies=\(prompt) "
+                  + "undecoded marked=\(undecodedMarked) of \(outcome.undecodedFrameBytes.count) undecoded "
                   + "prompt and decoded at least=\(promptAndDecoded) latency p90=\(outcome.latency(0.9)) ms")
             try expect(dropped >= 40, "The proxy dropped too little to exercise small-frame loss")
             try expect(promptAndDecoded * 5 >= dropped * 4,

@@ -1,5 +1,6 @@
 mod native;
 mod platform;
+pub mod unattended;
 
 use crate::{
     Result,

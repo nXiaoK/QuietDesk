@@ -13,7 +13,7 @@ on:
       targets:
         description: Platforms to build (all = full release, auto = detect changes since last release tag)
         type: choice
-        options: [all, auto, macos, windows, ios, android, server, relay]
+        options: [all, auto, macos, windows, ios, android, linux, server, relay]
         default: all
 
 permissions:
@@ -36,6 +36,7 @@ jobs:
       windows: ${{ steps.changes.outputs.windows }}
       ios: ${{ steps.changes.outputs.ios }}
       android: ${{ steps.changes.outputs.android }}
+      linux: ${{ steps.changes.outputs.linux }}
       server: ${{ steps.changes.outputs.server }}
       relay: ${{ steps.changes.outputs.relay }}
       any_release: ${{ steps.changes.outputs.any_release }}
@@ -554,8 +555,56 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
+  linux-client:
+    needs: release-version
+    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.linux == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
+      QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Go for the embedded account node
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config dpkg-dev \
+            libsdl2-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build Linux desktop client package
+        run: ./scripts/build-linux-client.sh ${{ matrix.architecture }}
+      - name: Upload Linux desktop client package
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Linux-Client-${{ needs.release-version.outputs.version }}-${{ matrix.architecture }}
+          path: |
+            outputs/linux-client/quietdesk-client_${{ needs.release-version.outputs.version }}-${{ needs.release-version.outputs.build }}_${{ matrix.architecture }}.deb
+            outputs/linux-client/quietdesk-client_${{ needs.release-version.outputs.version }}-${{ needs.release-version.outputs.build }}_${{ matrix.architecture }}.deb.sha256
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
   release:
-    needs: [release-version, relay-docker, account-server, linux-packages, windows-installer, macos-checks, macos-package, ios-package, android-package]
+    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-checks, macos-package, ios-package, android-package]
     if: >-
       always() && !cancelled()
       && github.ref == 'refs/heads/main'
@@ -564,6 +613,7 @@ jobs:
       && (needs.relay-docker.result == 'success' || (needs.release-version.outputs.relay != 'true' && needs.relay-docker.result == 'skipped'))
       && (needs.account-server.result == 'success' || (needs.release-version.outputs.server != 'true' && needs.account-server.result == 'skipped'))
       && (needs.linux-packages.result == 'success' || (needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'))
+      && (needs.linux-client.result == 'success' || (needs.release-version.outputs.linux != 'true' && needs.linux-client.result == 'skipped'))
       && (needs.windows-installer.result == 'success' || (needs.release-version.outputs.windows != 'true' && needs.windows-installer.result == 'skipped'))
       && (needs.macos-checks.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-checks.result == 'skipped'))
       && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
@@ -632,6 +682,17 @@ jobs:
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Server-$RELEASE_VERSION" --dir outputs/server
             (cd outputs/server && shasum -a 256 -c "SHA256SUMS-$RELEASE_VERSION-Server.txt")
           fi
+      - name: Download verified Linux desktop client packages
+        if: needs.release-version.outputs.linux == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
+        run: |
+          for architecture in amd64 arm64; do
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Linux-Client-$RELEASE_VERSION-$architecture" --dir outputs/linux-client
+            (cd outputs/linux-client && shasum -a 256 -c "quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_$architecture.deb.sha256")
+          done
       - name: Download verified macOS packages
         if: needs.release-version.outputs.macos == 'true'
         env:
@@ -737,6 +798,7 @@ jobs:
           BUILD_IOS: ${{ needs.release-version.outputs.ios }}
           BUILD_ANDROID: ${{ needs.release-version.outputs.android }}
           BUILD_RELAY: ${{ needs.release-version.outputs.relay }}
+          BUILD_LINUX: ${{ needs.release-version.outputs.linux }}
         run: |
           if ! git rev-parse --verify "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
             remote_head="$(git ls-remote origin refs/heads/main | cut -f1)"
@@ -802,6 +864,14 @@ jobs:
               "outputs/android/QuietDesk-$RELEASE_VERSION-Android-universal.apk"
               "outputs/android/SHA256SUMS-$RELEASE_VERSION-Android.txt"
             )
+          fi
+          if [[ "$BUILD_LINUX" == true ]]; then
+            for architecture in amd64 arm64; do
+              assets+=(
+                "outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_$architecture.deb"
+                "outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_$architecture.deb.sha256"
+              )
+            done
           fi
           if [[ "$BUILD_RELAY" == true ]]; then
             shopt -s nullglob
@@ -905,6 +975,7 @@ jobs:
           || needs.release-version.outputs.windows == 'true'
           || needs.release-version.outputs.ios == 'true'
           || needs.release-version.outputs.android == 'true'
+          || needs.release-version.outputs.linux == 'true'
           || needs.release-version.outputs.relay == 'true'
           || steps.update-signing.outputs.enabled == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -926,6 +997,8 @@ jobs:
             outputs/ios/SHA256SUMS-*.txt
             outputs/android/*.apk
             outputs/android/SHA256SUMS-*.txt
+            outputs/linux-client/*.deb
+            outputs/linux-client/*.deb.sha256
             outputs/relay/*.tar.gz
             outputs/relay/SHA256SUMS.txt
           if-no-files-found: error

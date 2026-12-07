@@ -16,12 +16,15 @@ from urllib.parse import unquote, urlparse
 
 from version import ROOT, VERSION_PATTERN, git, parse_version
 
-TARGETS = ("macos", "windows", "ios", "android", "server", "relay")
+TARGETS = ("macos", "windows", "ios", "android", "linux", "server", "relay")
 ALL_TARGETS = frozenset(TARGETS)
+# Clients with a signed update manifest. The Linux DEB has none and is not built on macOS.
 CLIENT_TARGETS = ("macos", "windows", "ios", "android")
 CLIENT_SET = frozenset(CLIENT_TARGETS)
+LINUX_SET = frozenset(("linux",))
 APPLE_SET = frozenset(("macos", "ios"))
 WINDOWS_ANDROID_SET = frozenset(("windows", "android"))
+RUST_CORE_SET = WINDOWS_ANDROID_SET | LINUX_SET
 MOBILE_SET = frozenset(("ios", "android"))
 CLIENT_AND_SERVER_SET = frozenset(("macos", "windows", "ios", "android", "server"))
 RELAY_AND_SERVER_SET = frozenset(("relay", "server"))
@@ -31,6 +34,7 @@ TARGET_LABELS = {
     "windows": "Windows",
     "ios": "iOS",
     "android": "Android",
+    "linux": "Linux",
     "server": "Account Server",
     "relay": "Relay",
 }
@@ -47,6 +51,7 @@ RELEASE_ASSET_PATTERNS = {
     "windows": "QuietDesk-*-Windows-*.zip",
     "ios": "QuietDesk-*-iOS-*.ipa",
     "android": "QuietDesk-*-Android-*.apk",
+    "linux": "quietdesk-client_*.deb",
     "server": "QuietDesk-Server-*.tar.gz",
     "relay": "QuietDesk-Relay-*.tar.gz",
 }
@@ -66,14 +71,12 @@ CLIENT_SHARED_FILES = frozenset({
     "protocol/registry.json",
     "scripts/check-wire-registry.py",
     "Resources/update-feed.json",
-    "Resources/Tailnet-Licenses.txt",
 })
 
-WINDOWS_ANDROID_EXACT_FILES = frozenset({
+RUST_WORKSPACE_EXACT_FILES = frozenset({
     "windows/Cargo.toml",
     "windows/Cargo.lock",
     "windows/rust-toolchain.toml",
-    "scripts/windows-cmake.sh",
 })
 
 MACOS_EXACT_FILES = frozenset({
@@ -188,41 +191,44 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
         return frozenset(), "empty path"
 
     if normalized.startswith("linux/") or normalized == "scripts/build-linux-client.sh":
-        return frozenset(), "Linux client packaged separately with build-linux-client.sh"
+        return LINUX_SET, "Linux client source/build"
 
     if normalized.startswith("protocol/") and normalized.endswith(".md"):
         return frozenset(), "protocol documentation"
 
-    # Shared across all 6 targets
+    # Shared across all targets
     if normalized in ALL_TARGET_EXACT_FILES:
         return ALL_TARGETS, "shared release metadata/license"
 
     if normalized.startswith("account/cmd/quietdesk-managed-mac/"):
         return frozenset({"macos"}), "macOS managed heartbeat"
 
-    # Shared across all 4 clients + Account Server
+    # Shared across all clients + Account Server
     if normalized.startswith("account/"):
-        return CLIENT_AND_SERVER_SET, "shared account module"
+        return CLIENT_AND_SERVER_SET | LINUX_SET, "shared account module"
 
-    # Shared across all 4 clients
-    if (
-        normalized.startswith("tailnet/")
-        or normalized.startswith("Sources/QuietDeskUpdateTool/")
-        or normalized in CLIENT_SHARED_FILES
-    ):
-        return CLIENT_SET, "shared client component"
+    # Shared across all clients; the Linux DEB carries the account bridge and its licenses
+    if normalized.startswith("tailnet/") or normalized == "Resources/Tailnet-Licenses.txt":
+        return CLIENT_SET | LINUX_SET, "shared client component"
+
+    # Shared across the 4 clients with an update manifest
+    if normalized.startswith("Sources/QuietDeskUpdateTool/") or normalized in CLIENT_SHARED_FILES:
+        return CLIENT_SET, "shared updating client component"
 
     # Shared across Apple (macOS + iOS)
     if normalized.startswith("Sources/QuietDeskCore/") or normalized == "Package.swift":
         return APPLE_SET, "shared Apple core"
 
-    # Shared across Windows + Android (Rust workspace & third-party licenses)
+    # Shared across Windows + Android + Linux (Rust workspace & third-party licenses)
     if (
         normalized.startswith("windows/core/")
         or normalized.startswith("windows/licenses/")
-        or normalized in WINDOWS_ANDROID_EXACT_FILES
+        or normalized in RUST_WORKSPACE_EXACT_FILES
     ):
-        return WINDOWS_ANDROID_SET, "shared Windows/Android Rust core"
+        return RUST_CORE_SET, "shared Rust core"
+
+    if normalized == "scripts/windows-cmake.sh":
+        return WINDOWS_ANDROID_SET, "shared Windows/Android build script"
 
     # Shared across Mobile (iOS + Android)
     if normalized == "scripts/build-tailnet-mobile.sh":
@@ -649,6 +655,9 @@ def render_release_notes(
                     origin_tag = ""
         if not origin_tag and releases_data:
             origin_tag = _find_release_tag_for_asset(releases_data, RELEASE_ASSET_PATTERNS[target], exclude_tag=tag)
+        if not origin_tag and target == "linux" and releases_data:
+            rows.append(f"| {label} | 未改动 | 尚无发布包 |")
+            continue
         if not origin_tag:
             origin_tag = previous_tag
 

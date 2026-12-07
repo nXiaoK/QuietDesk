@@ -138,7 +138,7 @@ python3 scripts/check-update-tool.py \
   --work "$(mktemp -d)"
 ```
 
-[ci.yml](../.github/workflows/ci.yml) 跑桌面与中继检查、Windows 交叉和安装包检查。[release.yml](../.github/workflows/release.yml) 在 `main` 推送及其手动发布入口处理版本、macOS、Windows、iOS、Android、账号服务和中继这六个发布目标。工作流按变更范围选择要构建的目标，并校验沿用的客户端清单。Linux 桌面 DEB 有独立构建脚本。中继 Docker 检查与镜像分别见 [relay-docker.yml](../.github/workflows/relay-docker.yml)、[relay-image.yml](../.github/workflows/relay-image.yml)。本地可用 `python3 scripts/version.py current` 检查版本，远端触发与发布权限以 [AGENTS.md](../AGENTS.md) 和本次任务范围为准。
+[ci.yml](../.github/workflows/ci.yml) 跑桌面与中继检查、Windows 交叉和安装包检查。[release.yml](../.github/workflows/release.yml) 在 `main` 推送及其手动发布入口处理版本、macOS、Windows、iOS、Android、Linux、账号服务和中继这七个发布目标。工作流按变更范围选择要构建的目标，并校验沿用的客户端清单。Linux 桌面 DEB 在 Ubuntu 24.04 的 amd64 与 arm64 运行器上构建，没有应用内更新清单。中继 Docker 检查与镜像分别见 [relay-docker.yml](../.github/workflows/relay-docker.yml)、[relay-image.yml](../.github/workflows/relay-image.yml)。本地可用 `python3 scripts/version.py current` 检查版本，远端触发与发布权限以 [AGENTS.md](../AGENTS.md) 和本次任务范围为准。
 
 ## 检查入口
 

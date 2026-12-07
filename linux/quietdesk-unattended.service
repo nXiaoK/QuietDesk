@@ -1,0 +1,13 @@
+[Unit]
+Description=QuietDesk unattended desktop sharing
+Documentation=https://github.com/nXiaoK/QuietDesk/blob/main/linux/README.md
+After=network-online.target systemd-logind.service display-manager.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/quietdesk unattended run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

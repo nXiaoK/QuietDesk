@@ -1,0 +1,152 @@
+//! The six-digit password an unattended host accepts from devices of its own account. Mirrors
+//! `Sources/QuietDesk/UnattendedPassword.swift`: only a salted PBKDF2 verifier is kept, and failed
+//! attempts lock the password out.
+
+use openssl::{hash::MessageDigest, memcmp, pkcs5::pbkdf2_hmac, rand::rand_bytes};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+pub const PIN_REQUIRED: &str = "unattended_pin_required";
+pub const PIN_INVALID: &str = "unattended_pin_invalid";
+pub const PIN_LOCKED: &str = "unattended_pin_locked";
+
+const ITERATIONS: usize = 600_000;
+const WINDOW: Duration = Duration::from_secs(300);
+const PEER_FAILURES: usize = 5;
+const TOTAL_FAILURES: usize = 12;
+const TRACKED_PEERS: usize = 64;
+
+pub fn valid(pin: &str) -> bool {
+    pin.len() == 6 && pin.bytes().all(|digit| digit.is_ascii_digit())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Policy {
+    #[serde(with = "bytes")]
+    salt: [u8; 32],
+    #[serde(with = "bytes")]
+    verifier: [u8; 32],
+    /// The account this password was set under; it does not carry over to another account.
+    pub account: String,
+}
+
+impl Policy {
+    pub fn new(pin: &str, account: &str) -> Option<Self> {
+        if !valid(pin) {
+            return None;
+        }
+        let mut salt = [0; 32];
+        rand_bytes(&mut salt).ok()?;
+        Some(Self { salt, verifier: derive(pin, &salt)?, account: account.into() })
+    }
+
+    fn matches(&self, pin: &str) -> bool {
+        valid(pin) && derive(pin, &self.salt).is_some_and(|derived| memcmp::eq(&derived, &self.verifier))
+    }
+}
+
+fn derive(pin: &str, salt: &[u8; 32]) -> Option<[u8; 32]> {
+    let mut derived = [0; 32];
+    pbkdf2_hmac(pin.as_bytes(), salt, ITERATIONS, MessageDigest::sha256(), &mut derived).ok()?;
+    Some(derived)
+}
+
+/// Failed attempts, by viewer and in total.
+#[derive(Default)]
+pub struct Attempts {
+    peers: HashMap<Uuid, VecDeque<Instant>>,
+    total: VecDeque<Instant>,
+}
+
+impl Attempts {
+    /// `None` admits the viewer; otherwise the `unattended_pin_*` reason to refuse it with.
+    pub fn verify(&mut self, pin: &str, peer: Uuid, policy: &Policy, now: Instant) -> Option<&'static str> {
+        let recent = |time: &Instant| now.duration_since(*time) < WINDOW;
+        self.total.retain(recent);
+        self.peers.retain(|_, failures| {
+            failures.retain(recent);
+            !failures.is_empty()
+        });
+        if self.total.len() >= TOTAL_FAILURES || self.peers.get(&peer).is_some_and(|failures| failures.len() >= PEER_FAILURES) {
+            return Some(PIN_LOCKED);
+        }
+        if pin.is_empty() {
+            return Some(PIN_REQUIRED);
+        }
+        if policy.matches(pin) {
+            self.peers.remove(&peer);
+            return None;
+        }
+        self.total.push_back(now);
+        if self.peers.len() < TRACKED_PEERS || self.peers.contains_key(&peer) {
+            self.peers.entry(peer).or_default().push_back(now);
+        }
+        Some(PIN_INVALID)
+    }
+}
+
+mod bytes {
+    use serde::{Deserialize, de::Error as _};
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&openssl::base64::encode_block(bytes))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        crate::update::decode_base64_strict(&String::deserialize(deserializer)?)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| D::Error::custom("invalid unattended password"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_six_digits_are_a_password() {
+        assert!(valid("012345"));
+        for pin in ["", "12345", "1234567", "12345a", "１２３４５６", " 12345"] {
+            assert!(!valid(pin), "{pin}");
+            assert!(Policy::new(pin, "account").is_none());
+        }
+    }
+
+    #[test]
+    fn the_stored_policy_verifies_only_its_password() {
+        let policy = Policy::new("246810", "account").unwrap();
+        let stored = serde_json::to_string(&policy).unwrap();
+        assert!(!stored.contains("246810"));
+        let policy: Policy = serde_json::from_str(&stored).unwrap();
+        let (peer, now) = (Uuid::new_v4(), Instant::now());
+        let mut attempts = Attempts::default();
+        assert_eq!(attempts.verify("", peer, &policy, now), Some(PIN_REQUIRED));
+        assert_eq!(attempts.verify("246811", peer, &policy, now), Some(PIN_INVALID));
+        assert_eq!(attempts.verify("246810", peer, &policy, now), None);
+    }
+
+    #[test]
+    fn repeated_failures_lock_the_viewer_and_then_everyone() {
+        let policy = Policy::new("246810", "account").unwrap();
+        let (peer, now) = (Uuid::new_v4(), Instant::now());
+        let mut attempts = Attempts::default();
+        for _ in 0..PEER_FAILURES {
+            assert_eq!(attempts.verify("000000", peer, &policy, now), Some(PIN_INVALID));
+        }
+        assert_eq!(attempts.verify("246810", peer, &policy, now), Some(PIN_LOCKED));
+        let other = Uuid::new_v4();
+        assert_eq!(attempts.verify("246810", other, &policy, now), None);
+        assert_eq!(attempts.verify("246810", peer, &policy, now + WINDOW), None);
+
+        let mut attempts = Attempts::default();
+        for _ in 0..TOTAL_FAILURES {
+            assert_eq!(attempts.verify("000000", Uuid::new_v4(), &policy, now), Some(PIN_INVALID));
+        }
+        assert_eq!(attempts.verify("246810", other, &policy, now), Some(PIN_LOCKED));
+        assert_eq!(attempts.verify("246810", other, &policy, now + WINDOW), None);
+    }
+}

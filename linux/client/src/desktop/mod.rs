@@ -150,6 +150,27 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
     Ok(())
 }
 
+/// Checks that the account device `id` admits this one with the unattended password on stdin.
+pub fn probe(id: &str) -> crate::Result<()> {
+    let id = id.parse()?;
+    let pin = crate::secret(&mut crate::secret_input()?, 16)?;
+    let hello: quietdesk_core::messages::Hello = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let target = Target::open_with(Destination::Account(id), Some(pin)).await?;
+            let mut connection = target.connect().await?;
+            quietdesk_core::viewer::read_initial_hello(&mut connection.stream)
+                .await?
+                .read_json()
+        })?;
+    println!(
+        "{}",
+        serde_json::json!({"name": hello.name, "width": hello.width, "height": hello.height})
+    );
+    Ok(())
+}
+
 async fn session(
     destination: Destination,
     state: &Shared,

@@ -1,6 +1,10 @@
 # QuietDesk for Linux
 
-The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
+The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, unattended X11 sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
+
+## Download a Debian package
+
+GitHub Releases carry `quietdesk-client_VERSION-BUILD_amd64.deb` and `_arm64.deb` with a `.sha256` file each. They are built on Ubuntu 24.04 and depend on that release's SDL2 and FFmpeg libraries. On another distribution, build the package there. The client has no in-app update, so install a newer package to upgrade.
 
 ## Build a Debian package
 
@@ -90,6 +94,33 @@ On Wayland, QuietDesk opens the desktop's system chooser after the local viewer 
 Wayland needs an active local logind session, a working ScreenCast backend for that desktop, and PipeWire. The deb supplies the GStreamer capture libraries and PipeWire plugin. Install the distro's desktop portal backend if it is missing. The host connects through the session's portal-provided PipeWire file descriptor. Backends that support only ScreenCast provide view-only sharing. QuietDesk offers KDE Portal sessions as view-only because the native deb cannot require the system control prompt on Plasma 5.27. Backends with keyboard and pointer permission must also support the RemoteDesktop D-Bus `Notify*` methods for remote input. A failed input call ends the share. A Wayland session uses the Wayland path even when XWayland is available.
 
 Every Wayland connection requires fresh consent. A portal cancellation, revoked permission, portal restart, logout, lock, inactive login, or loss or size change of the selected capture ends the share. Open a new panel to pair and select a source again. QuietDesk keeps restore tokens and screen selections out of persistent storage. During a live share, **Switch to view only** releases the viewer's held input and blocks further remote input. **Stop sharing** closes the portal session and its PipeWire source.
+
+### Unattended sharing
+
+Unattended sharing lets this computer be viewed and controlled after it boots, with nobody signed in and nobody approving the connection. It is off until an administrator turns it on:
+
+```sh
+sudo quietdesk unattended account server https://account.example.com
+printf '%s\n' "$PASSWORD" | sudo quietdesk unattended account login USERNAME
+sudo quietdesk unattended enable --x11
+sudo quietdesk unattended password
+sudo quietdesk unattended status
+sudo quietdesk unattended disable
+```
+
+The service has its own account sign-in, separate from the one a desktop user makes with `quietdesk account login`, because it runs before anyone signs in to the computer. `unattended account` takes the same `server`, `login`, `status` and `logout` commands as `quietdesk account`. A second device on an account that requires approval of new devices waits for that approval once.
+
+`enable` asks for a six-digit unattended password, starts `quietdesk-unattended.service` and enables it at boot. From then on this computer appears among the devices of the account. Another device signed in to the same account connects to it by entering the password; nothing is shown or asked on this computer. `password` replaces the password and ends the connections admitted with the old one. `disable` stops the service and discards the password, and leaves the account signed in.
+
+Only a salted PBKDF2 verifier of the password is stored. Five wrong passwords from one device, or twelve in total, within five minutes lock the password for the rest of those five minutes. A device removed from the account, a sign-out, or a sign-in to another account ends its access. Anyone who can sign in to the account and knows the six digits gets the keyboard and mouse of the login screen and of every user's desktop, so protect the account with a strong password and two-step verification.
+
+The viewer must be able to send the password: the macOS client and the Linux client (`quietdesk view account UUID`, or the device list in the workbench) can. Clients that cannot are refused. The service listens on port 9999 unless `enable` is given an `IP:PORT`, and viewers reach it over the local network. It does not join account lines or register with a platform relay.
+
+The service runs as root and follows whatever the first seat shows: the display manager's login screen, then the desktop of the user who signs in, including its lock screen. A sign-in or sign-out ends the current connection, and the viewer connects again to the new screen. Text clipboard transfer and the session microphone are unavailable in unattended sessions.
+
+Only X11 screens can be shared this way. A Wayland session asks the local user to pick a screen for every capture, so the service reports that it cannot share it. `--x11` sets `WaylandEnable=false` in `/etc/gdm3/custom.conf`, which moves GDM's login screen and sessions to X11 after a restart. With another display manager, choose an X11 session there.
+
+Removing the package disables the service. Its account state and password verifier are kept in `/var/lib/quietdesk/unattended`, readable by root only.
 
 To upgrade, install the newer `.deb` with APT. To roll back, reinstall the previous package with `apt install --allow-downgrades ./previous-package.deb`. Sign out using `quietdesk account logout` before removing the package if the account session should end. `sudo apt remove quietdesk-client` removes the packaged files. APT leaves user-owned account state in place so reinstalling can recover it. The Linux server and relay packages have separate binaries and paths.
 

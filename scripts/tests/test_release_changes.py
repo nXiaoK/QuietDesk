@@ -112,6 +112,9 @@ class PathClassificationTests(unittest.TestCase):
             ("scripts/build-ios.sh", {"ios"}),
             ("android/app/src/main/java/App.java", {"android"}),
             ("scripts/build-android.sh", {"android"}),
+            ("linux/client/src/desktop/mod.rs", {"linux"}),
+            ("linux/quietdesk.desktop", {"linux"}),
+            ("scripts/build-linux-client.sh", {"linux"}),
             ("server/internal/server/server.go", {"server"}),
             ("scripts/build-server.sh", {"server"}),
             (".github/workflows/server-image.yml", {"server"}),
@@ -131,10 +134,10 @@ class PathClassificationTests(unittest.TestCase):
             ("version.json", set(rc.TARGETS)),
             ("LICENSE", set(rc.TARGETS)),
             ("scripts/version.py", set(rc.TARGETS)),
-            ("account/wire/types.go", {"macos", "windows", "ios", "android", "server"}),
-            ("tailnet/account.go", {"macos", "windows", "ios", "android"}),
+            ("account/wire/types.go", {"macos", "windows", "ios", "android", "linux", "server"}),
+            ("tailnet/account.go", {"macos", "windows", "ios", "android", "linux"}),
             ("Resources/update-feed.json", {"macos", "windows", "ios", "android"}),
-            ("Resources/Tailnet-Licenses.txt", {"macos", "windows", "ios", "android"}),
+            ("Resources/Tailnet-Licenses.txt", {"macos", "windows", "ios", "android", "linux"}),
             ("Sources/QuietDeskUpdateTool/main.swift", {"macos", "windows", "ios", "android"}),
             ("Sources/QuietDeskAssist/GuestApp.swift", {"macos"}),
             ("scripts/build-mac-assist.sh", {"macos"}),
@@ -142,12 +145,12 @@ class PathClassificationTests(unittest.TestCase):
             ("scripts/check-wire-registry.py", {"macos", "windows", "ios", "android"}),
             ("Sources/QuietDeskCore/Network.swift", {"macos", "ios"}),
             ("Package.swift", {"macos", "ios"}),
-            ("windows/core/src/lib.rs", {"windows", "android"}),
+            ("windows/core/src/lib.rs", {"windows", "android", "linux"}),
             ("scripts/build-windows-assist.sh", {"windows"}),
             ("windows/assist-sdk/src/host.rs", {"windows"}),
             ("Sources/QuietDeskAssistSDK/AssistanceHost.swift", {"macos"}),
-            ("windows/Cargo.lock", {"windows", "android"}),
-            ("windows/licenses/THIRD-PARTY-OPUS.txt", {"windows", "android"}),
+            ("windows/Cargo.lock", {"windows", "android", "linux"}),
+            ("windows/licenses/THIRD-PARTY-OPUS.txt", {"windows", "android", "linux"}),
             ("scripts/windows-cmake.sh", {"windows", "android"}),
             ("scripts/build-tailnet-mobile.sh", {"ios", "android"}),
             ("relay/protocol.go", {"relay", "server"}),
@@ -170,8 +173,6 @@ class PathClassificationTests(unittest.TestCase):
             "scripts/browser-account-checks.cjs",
             "protocol/README.md",
             "protocol/SessionPeripherals.md",
-            "linux/client/src/desktop/mod.rs",
-            "scripts/build-linux-client.sh",
             "protocol/fixtures/rwp-01/swift.json",
             "AGENTS.md",
             "BUILD-AND-CHECKS.md",
@@ -261,6 +262,15 @@ class GitDetectionTests(unittest.TestCase):
         self.assertTrue(with_server["any_release"])
         self.assertFalse(with_server["any_client"])
         self.assertEqual(with_server["built_targets"], ["server"])
+
+    def test_linux_only_change_releases_without_the_macos_publishing_runner(self):
+        self._commit("README.md", "v1\n", "base")
+        self._git("tag", "-a", "v0.7.70", "-m", "QuietDesk 0.7.70")
+        self._commit("linux/client/src/main.rs", "// change\n", "linux change")
+        result = rc.detect_changes(self.repo, targets_arg="auto", current_tag="v0.7.71")
+        self.assertEqual(result["built_targets"], ["linux"])
+        self.assertTrue(result["any_release"])
+        self.assertFalse(result["any_client"])
 
     def test_manual_targets_and_cli_github_output(self):
         self._commit("README.md", "v1\n", "base")
@@ -386,6 +396,16 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
         self.assertIn("| Android | 未改动（沿用） | [v0.7.70](https://github.com/nXiaoK/QuietDesk/releases/tag/v0.7.70) |", rendered)
         self.assertIn("| Account Server | 未改动（沿用） | [v0.7.69](https://github.com/nXiaoK/QuietDesk/releases/tag/v0.7.69) |", rendered)
         self.assertIn("| Relay | 未改动（沿用） | [v0.7.67](https://github.com/nXiaoK/QuietDesk/releases/tag/v0.7.67) |", rendered)
+        self.assertIn("| Linux | 未改动 | 尚无发布包 |", rendered)
+        releases = json.loads(releases_json.read_text())
+        releases.append({"tag_name": "v0.7.66", "draft": False, "assets": [{"name": "quietdesk-client_0.7.66-90_amd64.deb"}]})
+        later = self.root / "later-releases.json"
+        later.write_text(json.dumps(releases))
+        self.assertIn(
+            "| Linux | 未改动（沿用） | [v0.7.66](https://github.com/nXiaoK/QuietDesk/releases/tag/v0.7.66) |",
+            rc.render_release_notes(version="0.7.71", tag="v0.7.71", repository="nXiaoK/QuietDesk", built_targets=["ios"],
+                                    manifest_dir=dist, previous_tag="v0.7.70", releases_json_path=later),
+        )
         self.assertIn("未改动客户端已自动沿用对应版本的更新清单", rendered)
         self.assertIn("Fix iOS touch scroll", rendered)
 

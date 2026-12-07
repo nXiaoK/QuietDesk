@@ -1,6 +1,10 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <stdio.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-login.h>
 #include <unistd.h>
@@ -69,6 +73,37 @@ int qd_login_status(Login *login) {
         login->path, "org.freedesktop.login1.Session", "LockedHint", NULL, 'b', &locked);
     if (rc < 0) return 4;
     return locked ? 3 : 0;
+}
+
+// The graphical session shown on the first seat: 0 = X11, 1 = none, 2 = not X11.
+int qd_seat_session(char *id, size_t id_size, char *display, size_t display_size, uint32_t *uid) {
+    char *session = NULL, *type = NULL, *registered = NULL;
+    uid_t owner = 0;
+    int result = 1;
+    display[0] = '\0';
+    if (sd_seat_get_active("seat0", &session, &owner) >= 0 && session
+        && strlen(session) < id_size && sd_session_get_type(session, &type) >= 0) {
+        if (!strcmp(type, "x11")) {
+            result = 0;
+            strcpy(id, session);
+            *uid = owner;
+            if (sd_session_get_display(session, &registered) >= 0 && registered
+                && strlen(registered) < display_size) strcpy(display, registered);
+        } else if (!strcmp(type, "wayland") || !strcmp(type, "mir")) {
+            result = 2;
+        }
+    }
+    free(registered);
+    free(type);
+    free(session);
+    return result;
+}
+
+int qd_pid_in_session(int pid, const char *id) {
+    char *session = NULL;
+    int matches = sd_pid_get_session(pid, &session) >= 0 && !strcmp(session, id);
+    free(session);
+    return matches;
 }
 
 static int matches_display(const char *id, const char *display) {
@@ -158,11 +193,91 @@ void qd_screen_free(Screen *screen) {
     free(screen);
 }
 
+// The unattended service runs outside any login and names the display and cookie file to use.
+static pthread_mutex_t target_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *target_display, *target_authority;
+
+void qd_screen_target(const char *display, const char *authority) {
+    pthread_mutex_lock(&target_lock);
+    free(target_display);
+    free(target_authority);
+    target_display = display ? strdup(display) : NULL;
+    target_authority = display && authority && authority[0] ? strdup(authority) : NULL;
+    pthread_mutex_unlock(&target_lock);
+}
+
+// Reads one length-prefixed Xauthority field. Returns 0 at the end of the file or on damage.
+static int authority_field(FILE *file, char *field, uint16_t *length) {
+    uint8_t size[2];
+    if (fread(size, 1, 2, file) != 2) return 0;
+    *length = (uint16_t)(size[0] << 8 | size[1]);
+    if (*length > 255) return 0;
+    return fread(field, 1, *length, file) == *length;
+}
+
+// The MIT cookie for a display number, preferring an entry that names the number.
+static int authority_cookie(const char *path, const char *number, char *cookie, uint16_t *length) {
+    // The path comes from another process, so anything but a regular file is refused unopened.
+    int descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    struct stat status;
+    if (descriptor < 0 || fstat(descriptor, &status) || !S_ISREG(status.st_mode)) {
+        if (descriptor >= 0) close(descriptor);
+        return 0;
+    }
+    FILE *file = fdopen(descriptor, "rb");
+    if (!file) {
+        close(descriptor);
+        return 0;
+    }
+    int found = 0;
+    uint8_t family[2];
+    while (found < 2 && fread(family, 1, 2, file) == 2) {
+        char address[256], display[256], name[256], data[256];
+        uint16_t address_length, display_length, name_length, data_length;
+        if (!authority_field(file, address, &address_length)
+            || !authority_field(file, display, &display_length)
+            || !authority_field(file, name, &name_length)
+            || !authority_field(file, data, &data_length)) break;
+        if (name_length != 18 || memcmp(name, "MIT-MAGIC-COOKIE-1", 18)) continue;
+        int exact = display_length == strlen(number) && !memcmp(display, number, display_length);
+        if (!exact && (display_length || found)) continue;
+        memcpy(cookie, data, data_length);
+        *length = data_length;
+        found = exact ? 2 : 1;
+    }
+    fclose(file);
+    return found;
+}
+
+static xcb_connection_t *connect_target(int *number) {
+    pthread_mutex_lock(&target_lock);
+    char *display = target_display ? strdup(target_display) : NULL;
+    char *authority = target_authority ? strdup(target_authority) : NULL;
+    pthread_mutex_unlock(&target_lock);
+    xcb_connection_t *connection = NULL;
+    char cookie[256];
+    uint16_t length = 0;
+    char name[] = "MIT-MAGIC-COOKIE-1";
+    if (display && authority) {
+        char digits[16] = "";
+        size_t count = display[0] == ':' ? strspn(display + 1, "0123456789") : 0;
+        if (count && count < sizeof(digits)) memcpy(digits, display + 1, count);
+        if (authority_cookie(authority, digits, cookie, &length)) {
+            xcb_auth_info_t auth = {18, name, length, cookie};
+            connection = xcb_connect_to_display_with_auth_info(display, &auth, number);
+        }
+    }
+    if (!connection) connection = xcb_connect(display, number);
+    free(display);
+    free(authority);
+    return connection;
+}
+
 Screen *qd_screen_open(void) {
     Screen *screen = calloc(1, sizeof(*screen));
     if (!screen) return NULL;
     int number;
-    screen->connection = xcb_connect(NULL, &number);
+    screen->connection = connect_target(&number);
     if (xcb_connection_has_error(screen->connection)) goto fail;
     const xcb_setup_t *setup = xcb_get_setup(screen->connection);
     if (number != 0 || setup->image_byte_order != XCB_IMAGE_ORDER_LSB_FIRST) goto fail;

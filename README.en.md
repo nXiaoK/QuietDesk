@@ -26,13 +26,13 @@ All screenshots use synthetic demo data. The mobile clients connect to a loopbac
 
 ## Platforms and downloads
 
-Use the download listed for your platform in the release notes. A platform can keep its previous build when another platform updates. Linux desktop packages can be built from source. [GitHub Releases](https://github.com/nXiaoK/QuietDesk/releases)
+Use the download listed for your platform in the release notes. A platform can keep its previous build when another platform updates. Linux desktop packages are built on Ubuntu 24.04. Build from source for other distributions. [GitHub Releases](https://github.com/nXiaoK/QuietDesk/releases)
 
 | Platform | Roles | Download and install |
 | --- | --- | --- |
 | macOS 14+ · Apple silicon and Intel | Controller, host | Universal `-macOS-universal.dmg` or `-macOS-universal.zip`. Move QuietDesk to Applications |
 | Windows 10 / 11 · x64 and ARM64 | Controller, host | Native Rust / Win32. Choose the `-Setup.exe` installer or portable ZIP for your architecture. [Windows guide](docs/windows.md) |
-| Linux · Debian-family amd64 / arm64 | Controller, attended X11 / Wayland host | Build and install the `.deb` on the matching architecture. [Linux guide](linux/README.md) |
+| Linux · Debian-family amd64 / arm64 | Controller, attended X11 / Wayland host, unattended X11 host | Download the `.deb` for your architecture (Ubuntu 24.04), or build from source. [Linux guide](linux/README.md) |
 | iOS / iPadOS 17.0+ | Controller, view-only screen sharing during temporary assistance | Re-sign and install the `-iOS-unsigned.ipa`. System screen broadcasting requires the app and broadcast extension to be signed for the same accessible App Group. [Mobile guide](docs/mobile.md) |
 | Android 10 / API 29+ | Controller, root-free host | Signed `-Android-arm64-v8a.apk` or `-Android-universal.apk` with arm64-v8a and x86_64. In-app updates are verified before installation. [Mobile guide](docs/mobile.md) |
 

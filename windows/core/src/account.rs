@@ -300,6 +300,9 @@ pub struct ExchangeDecision {
     pub organization_grant_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<OrganizationPolicy>,
+    /// The unattended password a same-account viewer offered; empty when it can ask its user for one.
+    #[serde(default, rename = "unattendedPIN", skip_serializing_if = "Option::is_none")]
+    pub unattended_pin: Option<String>,
     pub peer: ExchangePeer,
 }
 

@@ -3,12 +3,14 @@ use quietdesk_core::PairingKey;
 use quietdesk_core::account::{
     AccountBridge, AccountRoute, ExchangeResult, RoutePlan, resolve_public_direct,
 };
-use quietdesk_core::account_exchange::request_account;
+use quietdesk_core::account_exchange::request_account_unattended;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::tailnet::parse_tailnet_address;
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
+use quietdesk_core::unattended_password::{self, PIN_INVALID, PIN_REQUIRED};
 use serde_json::json;
+use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -48,10 +50,62 @@ impl Destination {
 pub struct Target {
     destination: Destination,
     bridge: Option<Arc<Bridge>>,
+    /// The host's unattended password, once known; reconnections reuse it.
+    pin: RefCell<String>,
+    ask_pin: bool,
+    opened: std::time::Instant,
+}
+
+const DIRECTORY_SYNC: Duration = Duration::from_secs(8);
+
+/// Asks for an unattended host's password; `None` if the user declined.
+async fn ask_pin(again: bool) -> Option<String> {
+    let text = if again {
+        "无人值守密码不正确，请重新输入 6 位数字密码"
+    } else {
+        "此设备已开启无人值守，请输入它的 6 位数字密码"
+    };
+    // Closes the dialog if the connection is abandoned while it is open.
+    struct Dialog(std::process::Child);
+    impl Drop for Dialog {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut dialog = Dialog(
+        std::process::Command::new("zenity")
+            .args([
+                "--entry",
+                "--hide-text",
+                "--title=QuietDesk",
+                "--text",
+                text,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?,
+    );
+    let status = loop {
+        match dialog.0.try_wait().ok()? {
+            Some(status) => break status,
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let mut pin = String::new();
+    std::io::Read::read_to_string(dialog.0.stdout.as_mut()?, &mut pin).ok()?;
+    let pin = pin.trim().to_owned();
+    (status.success() && unattended_password::valid(&pin)).then_some(pin)
 }
 
 impl Target {
     pub async fn open(destination: Destination) -> Result<Rc<Self>> {
+        Self::open_with(destination, None).await
+    }
+
+    /// With `pin`, an unattended host is offered that password and the user is never asked.
+    pub async fn open_with(destination: Destination, pin: Option<String>) -> Result<Rc<Self>> {
         let bridge = if matches!(destination, Destination::Account(_)) {
             let bridge =
                 tokio::task::spawn_blocking(|| Bridge::open().map_err(|error| error.to_string()))
@@ -65,6 +119,9 @@ impl Target {
         Ok(Rc::new(Self {
             destination,
             bridge,
+            ask_pin: pin.is_none(),
+            opened: std::time::Instant::now(),
+            pin: RefCell::new(pin.unwrap_or_default()),
         }))
     }
 
@@ -85,7 +142,15 @@ impl Target {
     }
 
     async fn account(&self, id: Uuid, bridge: &Arc<Bridge>) -> Result<Connection> {
-        let plan = request(bridge.clone(), "account.routes", json!({"uuid": id})).await?;
+        let plan = loop {
+            match request(bridge.clone(), "account.routes", json!({"uuid": id})).await {
+                // A bridge that has just started still plans from the directory it saved last time.
+                Err(DeskError::Network(_)) if self.opened.elapsed() < DIRECTORY_SYNC => {
+                    tokio::time::sleep(Duration::from_millis(500)).await
+                }
+                plan => break plan?,
+            }
+        };
         let RoutePlan::Account { target, routes } =
             serde_json::from_value(plan).map_err(|_| DeskError::invalid("无效的同账号连接线路"))?
         else {
@@ -128,41 +193,64 @@ impl Target {
                 }
                 AccountRoute::Relay(_) => continue,
             };
-            let tcp =
-                match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(address))
-                    .await
-                {
-                    Ok(Ok(tcp)) => tcp,
-                    Ok(Err(error)) => {
-                        failure = error.into();
-                        continue;
+            // An unattended host turns the viewer away until it offers the right password.
+            let credential = loop {
+                let tcp =
+                    match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(address))
+                        .await
+                    {
+                        Ok(Ok(tcp)) => tcp,
+                        Ok(Err(error)) => break Err(error.into()),
+                        Err(_) => break Err(DeskError::Network("账号线路连接超时".into())),
+                    };
+                let pin = self.pin.borrow().clone();
+                match request_account_unattended(tcp, bridge.as_ref(), id, &pin).await {
+                    Ok(ExchangeResult::Approved { credential, host })
+                        if host.uuid == id
+                            && host.nid == target.nid
+                            && credential.scope == CredentialScope::Full
+                            && !credential.persistent
+                            && credential.exp > unix_time() =>
+                    {
+                        break Ok(credential);
                     }
-                    Err(_) => {
-                        failure = DeskError::Network("账号线路连接超时".into());
-                        continue;
+                    Ok(ExchangeResult::Approved { .. }) => {
+                        return Err(DeskError::invalid("无效的同账号会话凭据"));
                     }
-                };
-            let credential = match request_account(tcp, bridge.as_ref(), id).await {
-                Ok(ExchangeResult::Approved { credential, host })
-                    if host.uuid == id
-                        && host.nid == target.nid
-                        && credential.scope == CredentialScope::Full
-                        && !credential.persistent
-                        && credential.exp > unix_time() =>
-                {
-                    credential
+                    Ok(ExchangeResult::Rejected(error))
+                        if self.ask_pin
+                            && [PIN_REQUIRED, PIN_INVALID].contains(&&*error.reason) =>
+                    {
+                        self.pin.borrow_mut().clear();
+                        match ask_pin(error.reason == PIN_INVALID).await {
+                            Some(pin) => *self.pin.borrow_mut() = pin,
+                            None => return Err(DeskError::invalid("未输入无人值守密码")),
+                        }
+                    }
+                    Ok(ExchangeResult::Rejected(error)) => {
+                        let message = match error.reason.as_str() {
+                            PIN_REQUIRED => "此设备需要无人值守密码".into(),
+                            PIN_INVALID => "无人值守密码不正确".into(),
+                            unattended_password::PIN_LOCKED => {
+                                "无人值守密码多次输错，已暂时锁定，请稍后再试".into()
+                            }
+                            _ if error.message.is_empty() => error.reason,
+                            _ => error.message,
+                        };
+                        return Err(DeskError::invalid(message));
+                    }
+                    Err(error) if error.retry_next_route() => {
+                        break Err(DeskError::Network(error.to_string()));
+                    }
+                    Err(error) => return Err(DeskError::invalid(error.to_string())),
                 }
-                Ok(ExchangeResult::Approved { .. }) => {
-                    return Err(DeskError::invalid("无效的同账号会话凭据"));
-                }
-                Ok(ExchangeResult::Rejected(error)) => {
-                    return Err(DeskError::invalid(error.message));
-                }
-                Err(error) if error.retry_next_route() => {
-                    failure = DeskError::Network(error.to_string());
+            };
+            let credential = match credential {
+                Ok(credential) => credential,
+                Err(error) => {
+                    failure = error;
                     continue;
                 }
-                Err(error) => return Err(DeskError::invalid(error.to_string())),
             };
             let stream = tls::connect_trusted(
                 &address.ip().to_string(),

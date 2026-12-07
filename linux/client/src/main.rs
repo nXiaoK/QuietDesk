@@ -26,9 +26,11 @@ QuietDesk for Linux
   quietdesk account login USERNAME
   quietdesk account status
   quietdesk account logout
+  quietdesk account probe UUID
 
 LAN probe reads a pairing code from stdin and checks the host handshake.
 Account login reads a password and an optional second line with the TOTP.
+Account probe reads the host's unattended password and checks the handshake with that device.
 Pipe secrets on stdin to keep them out of process arguments and terminal echo.";
 
 #[derive(Deserialize)]
@@ -38,8 +40,17 @@ struct Version {
 }
 
 fn version() -> Version {
-    serde_json::from_str(include_str!("../../../version.json"))
-        .expect("valid repository version.json")
+    let mut version: Version = serde_json::from_str(include_str!("../../../version.json"))
+        .expect("valid repository version.json");
+    // A release build is given the version allocated to it.
+    if let Some(release) = option_env!("QUIETDESK_VERSION") {
+        version.version = release.into();
+    }
+    if let Some(build) = option_env!("QUIETDESK_BUILD_NUMBER").and_then(|build| build.parse().ok())
+    {
+        version.build = build;
+    }
+    version
 }
 
 fn secret(input: &mut impl BufRead, limit: u64) -> Result<String> {
@@ -153,7 +164,8 @@ fn run(args: &[&str]) -> Result<()> {
             println!("{USAGE}");
             #[cfg(feature = "desktop")]
             println!(
-                "\n  quietdesk [workbench]\n  quietdesk view --terminal-menu\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
+                "\n  quietdesk [workbench]\n  quietdesk view --terminal-menu\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin.\n\n{}",
+                share::unattended::USAGE
             );
         }
         ["--version"] => {
@@ -161,6 +173,8 @@ fn run(args: &[&str]) -> Result<()> {
             println!("QuietDesk {} ({})", version.version, version.build);
         }
         ["lan", "probe", host, port] => lan_probe(host, port)?,
+        #[cfg(feature = "desktop")]
+        ["unattended", args @ ..] => share::unattended::run(args)?,
         #[cfg(feature = "desktop")]
         ["share", args @ ..] => share::run(args)?,
         #[cfg(feature = "desktop")]
@@ -170,12 +184,27 @@ fn run(args: &[&str]) -> Result<()> {
         #[cfg(feature = "desktop")]
         ["workbench-account-state"] => workbench::account_state()?,
         #[cfg(not(feature = "desktop"))]
-        ["view" | "share", ..] => {
+        ["view" | "share" | "unattended", ..] => {
             return Err("此版本仅包含命令行工具。请安装桌面版。".into());
         }
-        ["account", "server", url] | ["account", "server", url, _] => {
-            let fingerprint = args.get(3).unwrap_or(&"");
-            let response = account::Bridge::open()?.request(
+        #[cfg(feature = "desktop")]
+        ["account", "probe", id] => desktop::probe(id)?,
+        ["account", "server" | "login" | "status" | "logout", ..] => {
+            account_command(&args[1..], &account::Bridge::open()?)?
+        }
+        _ => return Err(INVALID.into()),
+    }
+    Ok(())
+}
+
+const INVALID: &str = "无效命令。请参阅 quietdesk --help。";
+
+/// The account commands, on the account `bridge` holds open.
+fn account_command(args: &[&str], bridge: &account::Bridge) -> Result<()> {
+    match args {
+        ["server", url] | ["server", url, _] => {
+            let fingerprint = args.get(2).unwrap_or(&"");
+            let response = bridge.request(
                 "account.server.set",
                 json!({ "url": url, "fingerprint": fingerprint }),
             )?;
@@ -190,14 +219,14 @@ fn run(args: &[&str]) -> Result<()> {
                 json!({"name": response["name"], "registration": response["registration"]})
             );
         }
-        ["account", "login", username] => {
+        ["login", username] => {
             let mut input = secret_input()?;
             let password = secret(&mut input, 512)?;
             let totp = secret(&mut input, 32)?;
-            login(&account::Bridge::open()?, username, password, totp)?;
+            login(bridge, username, password, totp)?;
         }
-        ["account", "status"] => {
-            let state = account::Bridge::open()?.request("account.state", json!({}))?;
+        ["status"] => {
+            let state = bridge.request("account.state", json!({}))?;
             println!(
                 "{}",
                 json!({
@@ -208,11 +237,11 @@ fn run(args: &[&str]) -> Result<()> {
                 })
             );
         }
-        ["account", "logout"] => {
-            account::Bridge::open()?.request("account.logout", json!({}))?;
+        ["logout"] => {
+            bridge.request("account.logout", json!({}))?;
             println!("已退出账号");
         }
-        _ => return Err("无效命令。请参阅 quietdesk --help。".into()),
+        _ => return Err(INVALID.into()),
     }
     Ok(())
 }

@@ -88,7 +88,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(dependencies)
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
-            ["release-version", "relay-docker", "account-server", "linux-packages", "windows-installer",
+            ["release-version", "relay-docker", "account-server", "linux-packages", "linux-client", "windows-installer",
              "macos-checks", "macos-package", "ios-package", "android-package"],
         )
         self.assertIn("github.ref == 'refs/heads/main'", release)
@@ -230,6 +230,25 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn(f"name: {artifact}-{version}", package)
                 self.assertIn(f'--name "{artifact}-$RELEASE_VERSION" --dir outputs/{target}', download)
                 self.assertIn(f"cd outputs/{target} && shasum -a 256 -c", download)
+
+    def test_linux_desktop_client_is_built_for_both_architectures_and_gates_the_release(self):
+        client = self.jobs["linux-client"]
+        release = self.jobs["release"]
+        self.assertIn("needs.release-version.outputs.linux == 'true'", client)
+        for architecture, runner in (("amd64", "ubuntu-24.04"), ("arm64", "ubuntu-24.04-arm")):
+            self.assertRegex(client, rf"architecture: {architecture}\n\s+runner: {runner}\n")
+        self.assertIn("QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}", client)
+        self.assertIn("QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}", client)
+        self.assertIn("./scripts/build-linux-client.sh ${{ matrix.architecture }}", client)
+        self.assertIn(
+            "needs.linux-client.result == 'success' || (needs.release-version.outputs.linux != 'true' && needs.linux-client.result == 'skipped')",
+            release,
+        )
+        download = release[release.index("name: Download verified Linux desktop client packages"):release.index("name: Download verified macOS packages")]
+        self.assertIn('--name "QuietDesk-Linux-Client-$RELEASE_VERSION-$architecture" --dir outputs/linux-client', download)
+        self.assertIn("cd outputs/linux-client && shasum -a 256 -c", download)
+        draft = release[release.index("gh release create"):release.index("name: Upload Linux account service packages to draft release")]
+        self.assertIn('"outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_$architecture.deb"', draft)
 
 
 class CICodeSigningScriptTests(unittest.TestCase):

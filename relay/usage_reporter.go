@@ -48,13 +48,29 @@ func newUsageReporter(cfg Config) (*usageReporter, error) {
 	return &usageReporter{cfg.NodeID, cfg.UsageURL, bytes.Clone(cfg.UsageKey), boot, client}, nil
 }
 
-func (r *usageReporter) run(ctx context.Context, book *meterBook) {
+const (
+	heartbeatInterval = 30 * time.Second
+	heartbeatBackoff  = 5 * time.Minute
+)
+
+func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Snapshot) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	beat := time.NewTimer(time.Second)
+	defer beat.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-beat.C:
+			request, cancel := context.WithTimeout(ctx, 10*time.Second)
+			// An account server that predates heartbeats is asked again only occasionally.
+			if r.heartbeat(request, load(), false) == nil {
+				beat.Reset(heartbeatInterval)
+			} else {
+				beat.Reset(heartbeatBackoff)
+			}
+			cancel()
 		case <-ticker.C:
 			report, cancel := context.WithTimeout(ctx, 50*time.Second)
 			_ = r.report(report, book)
@@ -81,17 +97,27 @@ func (r *usageReporter) report(ctx context.Context, book *meterBook) error {
 	return nil
 }
 
+func (r *usageReporter) heartbeat(ctx context.Context, load Snapshot, draining bool) error {
+	return r.post(ctx, strings.TrimSuffix(r.url, UsagePath)+HeartbeatPath, heartbeatMACLabel, Heartbeat{Version: 1, Boot: r.boot,
+		Devices: min(load.OnlineDevices, heartbeatMaxCount), Tunnels: min(load.ActiveTunnels+load.DatagramSessions, heartbeatMaxCount),
+		Draining: draining})
+}
+
 func (r *usageReporter) send(ctx context.Context, report UsageReport) error {
-	body, err := json.Marshal(report)
+	return r.post(ctx, r.url, usageMACLabel, report)
+}
+
+func (r *usageReporter) post(ctx context.Context, target, label string, payload any) error {
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, r.url, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	if err := signUsage(request.Header, r.key, body, r.node, time.Now()); err != nil {
+	if err := signUsage(request.Header, label, r.key, body, r.node, time.Now()); err != nil {
 		return err
 	}
 	response, err := r.client.Do(request)

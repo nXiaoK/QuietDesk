@@ -14,6 +14,7 @@ import (
 
 const (
 	UsagePath     = "/api/v1/relay/usage"
+	HeartbeatPath = "/api/v1/relay/heartbeat"
 	UsageWindow   = 5 * time.Minute
 	UsageMaxBody  = 128 << 10
 	UsageMaxBatch = 256
@@ -33,6 +34,27 @@ type UsageRecord struct {
 	TCP     int64  `json:"tcp"`
 	UDP     int64  `json:"udp"`
 	Seconds int64  `json:"seconds"`
+}
+
+// Heartbeat is the node's own account of its load, sent with the usage key to HeartbeatPath.
+// Account servers without that route answer 404 and keep relying on their outbound probe.
+type Heartbeat struct {
+	Version  int    `json:"v"`
+	Boot     string `json:"boot"`
+	Devices  int    `json:"devices"`
+	Tunnels  int    `json:"tunnels"`
+	Draining bool   `json:"draining,omitempty"`
+}
+
+const heartbeatMaxCount = 1 << 20
+
+func DecodeHeartbeat(body []byte) (Heartbeat, error) {
+	var beat Heartbeat
+	if len(body) > 1024 || json.Unmarshal(body, &beat) != nil || beat.Version != 1 || !ValidUsageID(beat.Boot) ||
+		beat.Devices < 0 || beat.Devices > heartbeatMaxCount || beat.Tunnels < 0 || beat.Tunnels > heartbeatMaxCount {
+		return Heartbeat{}, ErrUsageFormat
+	}
+	return beat, nil
 }
 
 type UsageAuth struct {
@@ -88,18 +110,28 @@ func (a UsageAuth) ValidAt(now time.Time) bool {
 	return a.Time >= now.Add(-UsageWindow).Unix() && a.Time <= now.Add(UsageWindow).Unix()
 }
 
+const (
+	usageMACLabel     = "QuietDesk relay usage v1"
+	heartbeatMACLabel = "QuietDesk relay heartbeat v1"
+)
+
 func (a UsageAuth) Verify(key, body []byte) bool {
-	return hmac.Equal(a.mac, usageMAC(key, body, a.Node, strconv.FormatInt(a.Time, 10), a.Nonce))
+	return hmac.Equal(a.mac, usageMAC(usageMACLabel, key, body, a.Node, strconv.FormatInt(a.Time, 10), a.Nonce))
 }
 
-func usageMAC(key, body []byte, node, at, nonce string) []byte {
+// VerifyHeartbeat uses its own label so a usage report can never be replayed as a heartbeat.
+func (a UsageAuth) VerifyHeartbeat(key, body []byte) bool {
+	return hmac.Equal(a.mac, usageMAC(heartbeatMACLabel, key, body, a.Node, strconv.FormatInt(a.Time, 10), a.Nonce))
+}
+
+func usageMAC(label string, key, body []byte, node, at, nonce string) []byte {
 	digest := sha256.Sum256(body)
 	h := hmac.New(sha256.New, key)
-	h.Write([]byte("QuietDesk relay usage v1\n" + node + "\n" + at + "\n" + nonce + "\n" + hex.EncodeToString(digest[:])))
+	h.Write([]byte(label + "\n" + node + "\n" + at + "\n" + nonce + "\n" + hex.EncodeToString(digest[:])))
 	return h.Sum(nil)
 }
 
-func signUsage(headers http.Header, key, body []byte, node string, now time.Time) error {
+func signUsage(headers http.Header, label string, key, body []byte, node string, now time.Time) error {
 	nonce, err := NewUsageID()
 	if err != nil {
 		return err
@@ -108,7 +140,7 @@ func signUsage(headers http.Header, key, body []byte, node string, now time.Time
 	headers.Set("X-QD-Relay-Node", node)
 	headers.Set("X-QD-Relay-Time", at)
 	headers.Set("X-QD-Relay-Nonce", nonce)
-	headers.Set("X-QD-Relay-Auth", ticketB64.EncodeToString(usageMAC(key, body, node, at, nonce)))
+	headers.Set("X-QD-Relay-Auth", ticketB64.EncodeToString(usageMAC(label, key, body, node, at, nonce)))
 	return nil
 }
 

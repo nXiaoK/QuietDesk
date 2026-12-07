@@ -58,7 +58,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 				}
 			}
 			if node.ID == "" {
-				node, err = s.Relay.Ready(ctx, tx, "")
+				node, err = s.Relay.Ready(ctx, tx, "", actor.DeviceUUID)
 				if errors.Is(err, sql.ErrNoRows) {
 					return relayUnavailable
 				}

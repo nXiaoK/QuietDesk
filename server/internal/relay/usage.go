@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 	"time"
@@ -114,46 +115,78 @@ func DeleteAccountUsage(ctx context.Context, tx *sql.Tx, account string) error {
 	return err
 }
 
+// admit authenticates a node request with its usage key and records its nonce.
+// decode runs between the two so a malformed body does not consume the nonce.
+func (s *Service) admit(ctx context.Context, tx *sql.Tx, identity protocol.UsageAuth, body []byte,
+	verify func(protocol.UsageAuth, []byte, []byte) bool, decode func() error) error {
+	now := s.Ring.Clock.Now()
+	if !identity.ValidAt(now) {
+		return ErrUsageSignature
+	}
+	var encrypted []byte
+	err := tx.QueryRowContext(ctx, "SELECT usage_key_ciphertext FROM relay_nodes WHERE id=?", identity.Node).Scan(&encrypted)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && len(encrypted) == 0 {
+		return ErrUsageSignature
+	}
+	if err != nil {
+		return err
+	}
+	key, err := s.Ring.Cipher.Open(encrypted, secret.RelayUsageKeyAAD(identity.Node))
+	if err != nil || len(key) != 32 {
+		return ErrUsageSignature
+	}
+	defer clear(key)
+	if !verify(identity, key, body) {
+		return ErrUsageSignature
+	}
+	if decode() != nil {
+		return errUsageFormat
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM relay_usage_nonces WHERE valid_until<?", now.Unix()); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO relay_usage_nonces(node,nonce,valid_until) VALUES(?,?,?) ON CONFLICT DO NOTHING`,
+		identity.Node, identity.Nonce, identity.Time+int64(protocol.UsageWindow/time.Second))
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return errUsageReplay
+	}
+	return nil
+}
+
+// AcceptHeartbeat stores the load a node reports about itself for Ready to weigh.
+func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) error {
+	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		var beat protocol.Heartbeat
+		if err := s.admit(ctx, tx, identity, body, protocol.UsageAuth.VerifyHeartbeat, func() (err error) {
+			beat, err = protocol.DecodeHeartbeat(body)
+			return err
+		}); err != nil {
+			return err
+		}
+		raw, err := json.Marshal(Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining})
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=?", string(raw), identity.Node)
+		return err
+	})
+}
+
 func (s *Service) AcceptUsage(ctx context.Context, identity protocol.UsageAuth, body []byte) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-		now := s.Ring.Clock.Now()
-		if !identity.ValidAt(now) {
-			return ErrUsageSignature
-		}
-		var encrypted []byte
-		err := tx.QueryRowContext(ctx, "SELECT usage_key_ciphertext FROM relay_nodes WHERE id=?", identity.Node).Scan(&encrypted)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && len(encrypted) == 0 {
-			return ErrUsageSignature
-		}
-		if err != nil {
+		var report protocol.UsageReport
+		if err := s.admit(ctx, tx, identity, body, protocol.UsageAuth.Verify, func() (err error) {
+			report, err = protocol.DecodeUsageReport(body, identity)
 			return err
-		}
-		key, err := s.Ring.Cipher.Open(encrypted, secret.RelayUsageKeyAAD(identity.Node))
-		if err != nil || len(key) != 32 {
-			return ErrUsageSignature
-		}
-		defer clear(key)
-		if !identity.Verify(key, body) {
-			return ErrUsageSignature
-		}
-		report, err := protocol.DecodeUsageReport(body, identity)
-		if err != nil {
-			return errUsageFormat
-		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM relay_usage_nonces WHERE valid_until<?", now.Unix()); err != nil {
+		}); err != nil {
 			return err
-		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO relay_usage_nonces(node,nonce,valid_until) VALUES(?,?,?) ON CONFLICT DO NOTHING`,
-			identity.Node, identity.Nonce, identity.Time+int64(protocol.UsageWindow/time.Second))
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if count == 0 {
-			return errUsageReplay
 		}
 		for _, row := range report.Records {
 			if err := addUsageRecord(ctx, tx, identity.Node, report.Boot, row); err != nil {

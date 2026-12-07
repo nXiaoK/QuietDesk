@@ -18,6 +18,8 @@ final class RelayOpaqueProxy: @unchecked Sendable {
     private var downlinkFreeAt: DispatchTime = .now()
     var port: UInt16? { listener.port?.rawValue }
     var droppedRecords: Int { lock.withLock { dropped } }
+    private var accepted = 0
+    var acceptedConnections: Int { lock.withLock { accepted } }
     var onReady: (() -> Void)?
 
     init(target: UInt16, abortFirstHandshake: Bool = false, downlinkBytesPerSecond: Double? = nil) throws {
@@ -34,6 +36,7 @@ final class RelayOpaqueProxy: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             let id = UUID()
+            self.lock.withLock { self.accepted += 1 }
             let pipe = Pipe(incoming: connection, target: self.target, queue: self.queue)
             if let rate = self.downlinkBytesPerSecond {
                 pipe.scheduleDownlink = { [weak self] bytes, send in
@@ -52,6 +55,13 @@ final class RelayOpaqueProxy: @unchecked Sendable {
             pipe.start()
         }
         listener.start(queue: queue)
+    }
+    /// Closes every connection as a network change would; the listener keeps accepting.
+    func cut() {
+        queue.async { [self] in
+            let current = Array(pipes.values); pipes.removeAll()
+            for pipe in current { pipe.close() }
+        }
     }
     func stop() {
         queue.async { [self] in

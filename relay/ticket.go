@@ -105,6 +105,8 @@ func (ticket relayTicket) allows(message Message) bool {
 		return ticket.Kind == "host" && ticket.Device == message.DeviceID
 	case "connect", "datagram":
 		return ticket.Kind == "viewer" && ticket.targetDevice == message.DeviceID
+	case "mux":
+		return true
 	case "info":
 		return message.DeviceID == "" || devicePattern.MatchString(message.DeviceID)
 	default:

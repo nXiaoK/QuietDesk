@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http"
 
 	"quietdesk/account/wire"
@@ -10,6 +11,14 @@ import (
 )
 
 func (s *Services) relayUsage(w http.ResponseWriter, r *http.Request) {
+	s.relayReport(w, r, s.Relay.AcceptUsage)
+}
+
+func (s *Services) relayHeartbeat(w http.ResponseWriter, r *http.Request) {
+	s.relayReport(w, r, s.Relay.AcceptHeartbeat)
+}
+
+func (s *Services) relayReport(w http.ResponseWriter, r *http.Request, accept func(context.Context, protocol.UsageAuth, []byte) error) {
 	if r.URL.RawQuery != "" || r.URL.ForceQuery {
 		s.reply(w, 0, nil, badRequest())
 		return
@@ -25,5 +34,5 @@ func (s *Services) relayUsage(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, badRequest())
 		return
 	}
-	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, s.Relay.AcceptUsage(r.Context(), identity, body))
+	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, accept(r.Context(), identity, body))
 }

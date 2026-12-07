@@ -370,14 +370,14 @@ func (s *Service) actAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x *
 
 func (s *Service) approveAssist(ctx context.Context, tx *sql.Tx, c assistCaller, x *assistInvite,
 	permission wire.AssistDecision, now int64, settings config.Settings) error {
-	node, err := s.Relay.Ready(ctx, tx, "")
-	if errors.Is(err, sql.ErrNoRows) {
-		return relayUnavailable
-	}
+	host, err := auth.NewUUID()
 	if err != nil {
 		return err
 	}
-	host, err := auth.NewUUID()
+	node, err := s.Relay.Ready(ctx, tx, "", host)
+	if errors.Is(err, sql.ErrNoRows) {
+		return relayUnavailable
+	}
 	if err != nil {
 		return err
 	}

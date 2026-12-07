@@ -23,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod android_trust;
 #[cfg(target_os = "android")]
 pub use android_trust::install_android_relay_system_anchors;
+mod mux;
 #[cfg(windows)]
 mod windows_trust;
 
@@ -42,6 +43,7 @@ pub const RELAY_VERSION: u8 = 1;
 pub const MAX_RELAY_MESSAGE_BYTES: usize = 8_192;
 pub const MAX_DATAGRAM_PAYLOAD: usize = 1_152;
 pub const DATAGRAM_OVERHEAD: usize = 64;
+pub const SHORT_DATAGRAM_OVERHEAD: usize = 39;
 pub const MAX_LOCAL_CANDIDATES: usize = 4;
 pub const MAX_PEER_CANDIDATES: usize = 8;
 pub const MAX_CERT_BYTES: usize = 65_536;
@@ -430,6 +432,8 @@ pub enum RelayOp {
     NodeInfo,
     Assist,
     PeerCandidates,
+    Mux,
+    MuxReady,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -468,6 +472,14 @@ pub struct RelayMessage {
     pub capabilities: Option<Vec<String>>,
     #[serde(rename = "deviceOnline", default, skip_serializing_if = "Option::is_none")]
     pub device_online: Option<bool>,
+    /// Multiplexed sessions: the node issues both; the client returns both to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub resume: Option<Vec<u8>>,
+    /// A viewer's hint on `connect`, passed to the host with `incoming`: the circuit carries bulk traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<bool>,
 }
 
 impl fmt::Debug for RelayMessage {
@@ -497,6 +509,9 @@ impl RelayMessage {
             server_version: None,
             capabilities: None,
             device_online: None,
+            session: None,
+            resume: None,
+            bulk: None,
         }
     }
 
@@ -516,7 +531,7 @@ impl RelayMessage {
     }
 }
 
-async fn write_relay_message(stream: &mut SslStream<TcpStream>, msg: &RelayMessage) -> Result<()> {
+async fn write_relay_message<S: AsyncWrite + Unpin>(stream: &mut S, msg: &RelayMessage) -> Result<()> {
     if msg.ticket.as_ref().is_some_and(|ticket| !(1..=MAX_RELAY_TICKET_BYTES).contains(&ticket.len())) {
         return Err(DeskError::invalid("账号中继票据长度无效"));
     }
@@ -532,17 +547,38 @@ async fn write_relay_message(stream: &mut SslStream<TcpStream>, msg: &RelayMessa
     Ok(())
 }
 
-async fn read_relay_message(stream: &mut SslStream<TcpStream>, timeout_dur: Duration) -> Result<RelayMessage> {
+async fn read_relay_message<S: AsyncRead + Unpin>(stream: &mut S, timeout_dur: Duration) -> Result<RelayMessage> {
+    read_relay_message_into(stream, &mut Vec::new(), timeout_dur).await
+}
+
+/// Reads one message without taking a byte beyond it. A read abandoned midway resumes from `partial`,
+/// which matters on a session stream, where a message's prefix and body may arrive a reconnect apart.
+async fn read_relay_message_into<S: AsyncRead + Unpin>(stream: &mut S, partial: &mut Vec<u8>, timeout_dur: Duration) -> Result<RelayMessage> {
     let fut = async {
-        let mut prefix = [0u8; 4];
-        stream.read_exact(&mut prefix).await?;
-        let len = u32::from_be_bytes(prefix) as usize;
-        if len == 0 || len > MAX_RELAY_MESSAGE_BYTES {
-            return Err(DeskError::invalid("中继响应长度无效"));
+        loop {
+            let wanted = match partial.first_chunk::<4>() {
+                None => 4,
+                Some(prefix) => {
+                    let len = u32::from_be_bytes(*prefix) as usize;
+                    if len == 0 || len > MAX_RELAY_MESSAGE_BYTES {
+                        return Err(DeskError::invalid("中继响应长度无效"));
+                    }
+                    4 + len
+                }
+            };
+            if wanted > 4 && partial.len() == wanted {
+                break;
+            }
+            let mut chunk = [0u8; 1024];
+            let room = (wanted - partial.len()).min(chunk.len());
+            let count = stream.read(&mut chunk[..room]).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            partial.extend_from_slice(&chunk[..count]);
         }
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).await?;
-        let decoded: RelayMessage = serde_json::from_slice(&body).map_err(|_| DeskError::invalid("中继响应 JSON 无效"))?;
+        let body = std::mem::take(partial);
+        let decoded: RelayMessage = serde_json::from_slice(&body[4..]).map_err(|_| DeskError::invalid("中继响应 JSON 无效"))?;
         if decoded.version != RELAY_VERSION {
             return Err(DeskError::invalid("中继协议版本不受支持"));
         }
@@ -586,6 +622,13 @@ impl RelayCredential {
         reply_timeout: Duration,
     ) -> Result<(SslStream<TcpStream>, RelayMessage)> {
         let mut stream = connect_relay_tls(endpoint, trust).await?;
+        self.authorize(&mut message).await?;
+        write_relay_message(&mut stream, &message).await?;
+        let response = read_relay_message(&mut stream, reply_timeout).await?;
+        Ok((stream, response))
+    }
+
+    async fn authorize(&self, message: &mut RelayMessage) -> Result<()> {
         match self {
             Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
             Self::Ticket(provider) => {
@@ -594,9 +637,36 @@ impl RelayCredential {
                 message.ticket = Some(ticket);
             }
         }
-        write_relay_message(&mut stream, &message).await?;
-        let response = read_relay_message(&mut stream, reply_timeout).await?;
-        Ok((stream, response))
+        Ok(())
+    }
+
+    /// Sends a request on the link's session when the node offers `mux1`, else on a connection of its own.
+    async fn open_on(
+        &self,
+        link: &RelayLink,
+        endpoint: &RelayEndpoint,
+        trust: &RelayTrust,
+        message: RelayMessage,
+        reply_timeout: Duration,
+    ) -> Result<(RelayStream, RelayMessage)> {
+        if let Some(mut stream) = link.stream(self, endpoint, trust).await {
+            let mut request = message.clone();
+            let exchange = async {
+                self.authorize(&mut request).await?;
+                write_relay_message(&mut stream, &request).await?;
+                read_relay_message(&mut stream, reply_timeout).await
+            };
+            match exchange.await {
+                Ok(response) => return Ok((RelayStream::Mux(stream), response)),
+                Err(DeskError::Network(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (stream, response) = self.open(endpoint, trust, message, reply_timeout).await?;
+        if response.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+            remember_mux_support(endpoint, trust);
+        }
+        Ok((RelayStream::Tls(stream), response))
     }
 
     fn require_capability(&self, reply: &RelayMessage) -> Result<()> {
@@ -613,6 +683,119 @@ impl RelayCredential {
             RelayMessage::error_description(code)
         };
         DeskError::Pairing(message)
+    }
+}
+
+/// A request's connection to the node: its own TLS connection or a stream of a shared session.
+enum RelayStream {
+    Tls(SslStream<TcpStream>),
+    Mux(DuplexStream),
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Nodes seen advertising `mux1`; a node that later refuses a session is forgotten.
+static MUX_SUPPORT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn mux_support_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> String {
+    let pin = match trust {
+        RelayTrust::System => String::new(),
+        RelayTrust::Fingerprint(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        RelayTrust::Certificate(certificate) => certificate.fingerprint_sha256(),
+    };
+    format!("{}:{}#{pin}", endpoint.host, endpoint.port)
+}
+
+fn remember_mux_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    let key = mux_support_key(endpoint, trust);
+    let mut known = MUX_SUPPORT.lock().unwrap();
+    if !known.contains(&key) {
+        if known.len() >= 32 {
+            known.remove(0);
+        }
+        known.push(key);
+    }
+}
+
+type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
+
+/// The sessions one viewer bridge or host registration shares among its requests. Bulk circuits get a
+/// session of their own so their loss recovery cannot stall signaling and control.
+#[derive(Clone, Default)]
+struct RelayLink {
+    session: RelaySession,
+    bulk: RelaySession,
+}
+
+impl RelayLink {
+    /// The same link with requests placed on its bulk session.
+    fn bulk(&self) -> Self {
+        Self { session: self.bulk.clone(), bulk: self.bulk.clone() }
+    }
+
+    async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {
+        let key = mux_support_key(endpoint, trust);
+        if !MUX_SUPPORT.lock().unwrap().contains(&key) {
+            return None;
+        }
+        let mut session = self.session.lock().await;
+        if let Some(stream) = session.as_ref().and_then(mux::MuxClient::open) {
+            return Some(stream);
+        }
+        *session = None;
+        match mux::MuxClient::connect(endpoint, trust, credential).await {
+            Ok(client) => {
+                let stream = client.open();
+                *session = Some(client);
+                stream
+            }
+            Err(error) => {
+                if !matches!(error, DeskError::Network(_)) {
+                    MUX_SUPPORT.lock().unwrap().retain(|entry| *entry != key);
+                }
+                None
+            }
+        }
+    }
+
+    fn network_changed(&self) {
+        for session in [&self.session, &self.bulk] {
+            if let Ok(session) = session.try_lock()
+                && let Some(client) = session.as_ref()
+            {
+                client.network_changed();
+            }
+        }
     }
 }
 
@@ -798,6 +981,9 @@ pub async fn inspect_relay_node(
     match resp.op {
         RelayOp::NodeInfo => {
             credential.require_capability(&resp)?;
+            if resp.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+                remember_mux_support(endpoint, trust);
+            }
             Ok(RelayNodeInspection {
                 latency_ms,
                 server_version: resp.server_version,
@@ -901,7 +1087,62 @@ pub struct RelayDatagram {
     pub payload: Vec<u8>,
 }
 
+/// A lease's datagram key and whether the node declared `udp2`, the short form this side then sends.
+#[derive(Clone, Copy)]
+pub struct LeaseKey {
+    pub key: [u8; 32],
+    pub short: bool,
+}
+
+impl std::ops::Deref for LeaseKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
 impl RelayDatagram {
+    pub fn is_short(data: &[u8]) -> bool {
+        data.len() >= SHORT_DATAGRAM_OVERHEAD && data[0] & 0xfc == 0xa0
+    }
+
+    /// Marker and flags, lease ID, 48-bit sequence, payload and a 16-byte tag.
+    pub fn encode_for(&self, key: &LeaseKey) -> Result<Vec<u8>> {
+        if !key.short || self.sequence >= 1 << 48 {
+            return self.encode(key);
+        }
+        if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报字段无效"));
+        }
+        let mut out = Vec::with_capacity(SHORT_DATAGRAM_OVERHEAD + self.payload.len());
+        out.push(0xa0 | self.side << 1 | u8::from(self.downstream));
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.sequence.to_be_bytes()[2..]);
+        out.extend_from_slice(&self.payload);
+        let tag = hmac_sha256(&key.key, &out);
+        out.extend_from_slice(&tag[..16]);
+        Ok(out)
+    }
+
+    fn decode_short(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if data.len() > SHORT_DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
+        }
+        let (body, tag) = data.split_at(data.len() - 16);
+        if !memcmp::eq(&hmac_sha256(key, body)[..16], tag) {
+            return Err(DeskError::Pairing("QDR1 数据报鉴权失败".into()));
+        }
+        let mut sequence = [0u8; 8];
+        sequence[2..].copy_from_slice(&body[17..23]);
+        let sequence = u64::from_be_bytes(sequence);
+        if sequence == 0 {
+            return Err(DeskError::invalid("QDR1 数据报序号无效"));
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&body[1..17]);
+        Ok(Self { side: body[0] >> 1 & 1, downstream: body[0] & 1 == 1, sequence, id, payload: body[23..].to_vec() })
+    }
+
     pub fn encode(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
         if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
             return Err(DeskError::invalid("QDR1 数据报字段无效"));
@@ -920,6 +1161,9 @@ impl RelayDatagram {
     }
 
     pub fn decode(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if Self::is_short(data) {
+            return Self::decode_short(data, key);
+        }
         if data.len() < DATAGRAM_OVERHEAD || data.len() > DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD || &data[..4] != b"QDR1" || data[4] > 1 || data[5] > 1 {
             return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
         }
@@ -1621,18 +1865,62 @@ fn bound_loopback_tcp() -> Result<TcpSocket> {
     Ok(socket)
 }
 
+/// Nodes confirmed for tickets recently; each confirmation costs one TLS handshake before the bridge opens.
+static TICKET_SUPPORT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+const TICKET_SUPPORT_TTL: Duration = Duration::from_secs(600);
+
+fn ticket_support_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<String> {
+    let pin = match trust {
+        RelayTrust::System => String::new(),
+        RelayTrust::Fingerprint(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        RelayTrust::Certificate(_) => return None,
+    };
+    Some(format!("{}:{}#{pin}", endpoint.host, endpoint.port))
+}
+
+fn ticket_support_known(endpoint: &RelayEndpoint, trust: &RelayTrust) -> bool {
+    let Some(key) = ticket_support_key(endpoint, trust) else { return false };
+    let mut known = TICKET_SUPPORT.lock().unwrap();
+    known.retain(|(_, confirmed)| confirmed.elapsed() < TICKET_SUPPORT_TTL);
+    known.iter().any(|(entry, _)| *entry == key)
+}
+
+fn remember_ticket_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    let Some(key) = ticket_support_key(endpoint, trust) else { return };
+    let mut known = TICKET_SUPPORT.lock().unwrap();
+    known.retain(|(entry, _)| *entry != key);
+    if known.len() >= 32 {
+        known.remove(0);
+    }
+    known.push((key, std::time::Instant::now()));
+}
+
+fn forget_ticket_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    if let Some(key) = ticket_support_key(endpoint, trust) {
+        TICKET_SUPPORT.lock().unwrap().retain(|(entry, _)| *entry != key);
+    }
+}
+
 pub struct RelayViewerBridge {
     local_port: u16,
     signal_tx: mpsc::UnboundedSender<LeaseSignal>,
     stop_tx: watch::Sender<bool>,
     last_error: Arc<Mutex<Option<String>>>,
     setups: Arc<ViewerSetups>,
+    link: RelayLink,
 }
 
 impl RelayViewerBridge {
     pub async fn start(config: RelayViewerConfig) -> Result<Self> {
-        if config.credential.uses_ticket() {
+        if config.credential.uses_ticket() && !ticket_support_known(&config.endpoint, &config.trust) {
             inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
+            remember_ticket_support(&config.endpoint, &config.trust);
+        } else if !config.credential.uses_ticket() && !MUX_SUPPORT.lock().unwrap().contains(&mux_support_key(&config.endpoint, &config.trust)) {
+            // No reply an access-key viewer otherwise sees lists capabilities; this bridge's first circuits do not wait for the answer.
+            let probe = config.clone();
+            tokio::spawn(async move {
+                let _ = inspect_relay_node(&probe.endpoint, &probe.credential, &probe.trust, None).await;
+            });
         }
         let mut bound_pair = None;
         for _ in 0..4 {
@@ -1655,12 +1943,16 @@ impl RelayViewerBridge {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let last_error = Arc::new(Mutex::new(None));
         let setups = Arc::new(ViewerSetups::default());
+        let link = RelayLink::default();
 
         let cfg_tcp = config.clone();
         let err_tcp = last_error.clone();
         let pending = setups.clone();
+        let link_tcp = link.clone();
         tokio::spawn(async move {
             let mut forwarders = JoinSet::new();
+            // The session dials control first; a circuit opened while one is live is video, bulk or a mapping.
+            let mut light = None;
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -1678,11 +1970,24 @@ impl RelayViewerBridge {
                         }
                         let c = cfg_tcp.clone();
                         let e = err_tcp.clone();
-                        forwarders.spawn(async move {
-                            forward_viewer_tcp(local_stream, &c, setup, &e).await;
+                        let link = link_tcp.clone();
+                        let bulk = light.is_some();
+                        let task = forwarders.spawn(async move {
+                            forward_viewer_tcp(local_stream, &c, &link, bulk, setup, &e).await;
                         });
+                        if !bulk {
+                            light = Some(task.id());
+                        }
                     }
-                    Some(_) = forwarders.join_next(), if !forwarders.is_empty() => {}
+                    Some(done) = forwarders.join_next_with_id(), if !forwarders.is_empty() => {
+                        let id = match done {
+                            Ok((id, ())) => id,
+                            Err(error) => error.id(),
+                        };
+                        if light == Some(id) {
+                            light = None;
+                        }
+                    }
                 }
             }
             forwarders.abort_all();
@@ -1691,14 +1996,15 @@ impl RelayViewerBridge {
         if let Some(local_udp) = udp_socket {
             let stop_udp = stop_tx.subscribe();
             let err_udp = last_error.clone();
+            let link_udp = link.clone();
             tokio::spawn(async move {
-                if let Err(err) = run_viewer_udp_lease(local_udp, config, signal_rx, stop_udp).await {
+                if let Err(err) = run_viewer_udp_lease(local_udp, config, link_udp, signal_rx, stop_udp).await {
                     *err_udp.lock().unwrap() = Some(err.to_string());
                 }
             });
         }
 
-        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups })
+        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups, link })
     }
 
     pub fn local_port(&self) -> u16 {
@@ -1733,6 +2039,7 @@ impl RelayViewerBridge {
     }
 
     pub fn notify_network_changed(&self) {
+        self.link.network_changed();
         let _ = self.signal_tx.send(LeaseSignal::NetworkChanged);
     }
 
@@ -1747,10 +2054,12 @@ impl Drop for RelayViewerBridge {
     }
 }
 
-async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>> {
+async fn open_viewer_tcp(cfg: &RelayViewerConfig, link: &RelayLink, bulk: bool) -> Result<RelayStream> {
     let mut req = RelayMessage::new(RelayOp::Connect);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
-    let (remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
+    req.bulk = bulk.then_some(true);
+    let link = &if bulk { link.bulk() } else { link.clone() };
+    let (remote, reply) = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
         RelayOp::Ready => Ok(remote),
         RelayOp::Error => {
@@ -1760,15 +2069,25 @@ async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>
                 Some("offline") => DeskError::RelayOffline(message),
                 Some("capacity") => DeskError::RelayCapacity(message),
                 Some("timeout" | "storage") => DeskError::Network(message),
-                _ => cfg.credential.rejection(code),
+                _ => {
+                    forget_ticket_support(&cfg.endpoint, &cfg.trust);
+                    cfg.credential.rejection(code)
+                }
             })
         }
         _ => Err(DeskError::invalid("中继连接握手返回意外状态")),
     }
 }
 
-async fn forward_viewer_tcp(mut local: TcpStream, cfg: &RelayViewerConfig, mut setup: Option<oneshot::Sender<Result<()>>>, last_error: &Mutex<Option<String>>) {
-    let opening = open_viewer_tcp(cfg);
+async fn forward_viewer_tcp(
+    mut local: TcpStream,
+    cfg: &RelayViewerConfig,
+    link: &RelayLink,
+    bulk: bool,
+    mut setup: Option<oneshot::Sender<Result<()>>>,
+    last_error: &Mutex<Option<String>>,
+) {
+    let opening = open_viewer_tcp(cfg, link, bulk);
     let result = if let Some(waiter) = &mut setup {
         tokio::select! {
             _ = waiter.closed() => return,
@@ -1803,6 +2122,7 @@ async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> 
 async fn run_viewer_udp_lease(
     local_udp: UdpSocket,
     cfg: RelayViewerConfig,
+    link: RelayLink,
     mut signal_rx: mpsc::UnboundedReceiver<LeaseSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -1831,9 +2151,10 @@ async fn run_viewer_udp_lease(
     }
     let (mut tls, ready) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
+        reply = cfg.credential.open_on(&link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
     };
     if ready.op == RelayOp::Error {
+        forget_ticket_support(&cfg.endpoint, &cfg.trust);
         return Err(cfg.credential.rejection(ready.error.as_deref()));
     }
     if ready.op != RelayOp::DatagramReady {
@@ -1851,6 +2172,7 @@ async fn run_viewer_udp_lease(
     lease_id.copy_from_slice(&id_vec);
     let mut lease_key = [0u8; 32];
     lease_key.copy_from_slice(&key_vec);
+    let lease_key = LeaseKey { key: lease_key, short: ready.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2")) };
 
     let mut qdr_seq: u64 = 0;
     let mut qdr_replay = RelayReplayWindow::default();
@@ -1862,7 +2184,7 @@ async fn run_viewer_udp_lease(
 
     for pkt in pending_first.drain(..) {
         qdr_seq += 1;
-        if let Ok(framed) = (RelayDatagram { side: 0, downstream: false, sequence: qdr_seq, id: lease_id, payload: pkt }).encode(&lease_key) {
+        if let Ok(framed) = (RelayDatagram { side: 0, downstream: false, sequence: qdr_seq, id: lease_id, payload: pkt }).encode_for(&lease_key) {
             let _ = net_udp.send_to(&framed, relay_udp_addr).await;
         }
     }
@@ -1872,6 +2194,7 @@ async fn run_viewer_udp_lease(
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut net_buf = [0u8; 2048];
 
+    let mut partial = Vec::new();
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
@@ -1984,7 +2307,7 @@ async fn run_viewer_udp_lease(
                         id: lease_id,
                         payload: inner.to_vec(),
                     })
-                    .encode(&lease_key)
+                    .encode_for(&lease_key)
                     {
                         let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                     }
@@ -1994,7 +2317,7 @@ async fn run_viewer_udp_lease(
                 let Ok((n, src)) = net_pkt else { break };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") {
+                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
                     if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
                         && dgram.side == 0
                         && dgram.downstream
@@ -2038,7 +2361,7 @@ async fn run_viewer_udp_lease(
                     }
                 }
             }
-            ctrl_msg = read_relay_message(&mut tls, Duration::from_secs(60)) => {
+            ctrl_msg = read_relay_message_into(&mut tls, &mut partial, Duration::from_secs(60)) => {
                 let Ok(msg) = ctrl_msg else { break };
                 match msg.op {
                     RelayOp::PeerCandidates => {
@@ -2101,7 +2424,7 @@ async fn dispatch_peer_actions(
     relay_udp_addr: SocketAddr,
     qdr_seq: &mut u64,
     lease_id: &[u8; 16],
-    lease_key: &[u8; 32],
+    lease_key: &LeaseKey,
     on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
 ) {
     dispatch_peer_actions_for_side(0, actions, net_udp, relay_udp_addr, qdr_seq, lease_id, lease_key, on_peer_path).await;
@@ -2115,7 +2438,7 @@ async fn dispatch_peer_actions_for_side(
     relay_udp_addr: SocketAddr,
     qdr_seq: &mut u64,
     lease_id: &[u8; 16],
-    lease_key: &[u8; 32],
+    lease_key: &LeaseKey,
     on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
 ) {
     for action in actions {
@@ -2125,7 +2448,7 @@ async fn dispatch_peer_actions_for_side(
             }
             PeerAction::SendViaRelay(pkt) => {
                 *qdr_seq += 1;
-                if let Ok(framed) = (RelayDatagram { side, downstream: false, sequence: *qdr_seq, id: *lease_id, payload: pkt }).encode(lease_key) {
+                if let Ok(framed) = (RelayDatagram { side, downstream: false, sequence: *qdr_seq, id: *lease_id, payload: pkt }).encode_for(lease_key) {
                     let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                 }
             }
@@ -2192,15 +2515,32 @@ impl RelayHostRegistration {
         tokio::spawn(async move {
             let mut backoff_ms: u64 = 1_000;
             let mut latest_secret: Option<[u8; 32]> = None;
+            let mut routes = HostRoutes::default();
+            let link = RelayLink::default();
+            let mut route = RouteWatch::new(&config.endpoint);
             loop {
                 if *stop_rx.borrow() {
                     break;
                 }
                 report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Connecting);
-                let run_res =
-                    run_host_registration_once(&config, &ctrl_sender, &mut ctrl_rx, &mut stop_rx, &mut latest_secret, &status_ref, &forward_endpoints).await;
+                let run_res = run_host_registration_once(
+                    &config,
+                    &link,
+                    &ctrl_sender,
+                    &mut ctrl_rx,
+                    &mut stop_rx,
+                    &mut latest_secret,
+                    &status_ref,
+                    &forward_endpoints,
+                    &mut routes,
+                    &mut route,
+                )
+                .await;
                 if *stop_rx.borrow() {
                     break;
+                }
+                if routes.registered_at.take().is_some_and(|at| at.elapsed() >= Duration::from_secs(30)) {
+                    backoff_ms = 1_000;
                 }
                 if let Err(err) = run_res {
                     report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Failed(err.to_string()));
@@ -2208,14 +2548,23 @@ impl RelayHostRegistration {
                         break;
                     }
                 }
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() { break; }
+                let retry = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                tokio::pin!(retry);
+                loop {
+                    let expiry = routes.retained_until;
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        _ = &mut retry => break,
+                        // A new network is the moment to retry, not the end of the backoff.
+                        _ = route.changed() => { backoff_ms = 500; break; }
+                        _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => routes.close(),
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
                 backoff_ms = (backoff_ms * 2).min(15_000);
             }
+            routes.close();
         });
 
         Self { ctrl_tx, stop_tx, status, local_endpoints }
@@ -2257,14 +2606,99 @@ fn report_host_status(slot: &Mutex<RelayHostStatus>, cb: Option<&Arc<dyn Fn(Rela
     }
 }
 
+/// Forwards that may outlive one registration when the node advertises `retain`.
+#[derive(Default)]
+struct HostRoutes {
+    tcp_circuits: JoinSet<()>,
+    udp_leases: HashMap<[u8; 16], mpsc::UnboundedSender<HostLeaseSignal>>,
+    retained_until: Option<tokio::time::Instant>,
+    registered_at: Option<tokio::time::Instant>,
+}
+
+impl HostRoutes {
+    fn close(&mut self) {
+        self.retained_until = None;
+        self.tcp_circuits.abort_all();
+        for (_, tx) in self.udp_leases.drain() {
+            let _ = tx.send(HostLeaseSignal::Close);
+        }
+    }
+}
+
+const RELAY_HOST_RETAIN_GRACE: Duration = Duration::from_secs(30);
+
+/// Notices that the system now reaches the node from another local address, as after a move
+/// between Wi-Fi and cellular. Connecting a UDP socket only asks for the route and sends nothing.
+struct RouteWatch {
+    host: String,
+    port: u16,
+    poll: tokio::time::Interval,
+    /// The local IPv4 and IPv6 addresses last seen, since the connection may use either family.
+    local: Option<[Option<IpAddr>; 2]>,
+}
+
+impl RouteWatch {
+    fn new(endpoint: &RelayEndpoint) -> Self {
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self { host: endpoint.host.clone(), port: endpoint.port, poll, local: None }
+    }
+
+    async fn local_addresses(&self) -> [Option<IpAddr>; 2] {
+        let probe = async {
+            let mut local = [None; 2];
+            // A name the proxy is to resolve must not reach the system resolver.
+            let targets: Vec<SocketAddr> = match self.host.parse::<IpAddr>() {
+                Ok(ip) => vec![(ip, self.port).into()],
+                Err(_) if outbound_proxy::required(Scope::Relay) => Vec::new(),
+                Err(_) => lookup_host((self.host.as_str(), self.port)).await.map(Iterator::collect).unwrap_or_default(),
+            };
+            for address in targets {
+                let (family, bind): (usize, SocketAddr) =
+                    if address.is_ipv4() { (0, (Ipv4Addr::UNSPECIFIED, 0).into()) } else { (1, (Ipv6Addr::UNSPECIFIED, 0).into()) };
+                if local[family].is_some() {
+                    continue;
+                }
+                let Ok(socket) = UdpSocket::bind(bind).await else { continue };
+                if socket.connect(address).await.is_ok() {
+                    local[family] = socket.local_addr().ok().map(|local| local.ip());
+                }
+            }
+            local
+        };
+        tokio::time::timeout(Duration::from_secs(1), probe).await.unwrap_or_default()
+    }
+
+    /// Resolves when the local addresses that reach the node change and some route remains.
+    async fn changed(&mut self) {
+        loop {
+            self.poll.tick().await;
+            let now = self.local_addresses().await;
+            if self.observe(now) {
+                return;
+            }
+        }
+    }
+
+    fn observe(&mut self, now: [Option<IpAddr>; 2]) -> bool {
+        let before = self.local.replace(now);
+        // Losing one family while the other remains may have taken the connection with it.
+        before.is_some_and(|before| before != now) && now.iter().any(Option::is_some)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_host_registration_once(
     cfg: &RelayHostConfig,
+    link: &RelayLink,
     ctrl_sender: &mpsc::UnboundedSender<HostControlSignal>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<HostControlSignal>,
     stop_rx: &mut watch::Receiver<bool>,
     latest_secret: &mut Option<[u8; 32]>,
     status_slot: &Mutex<RelayHostStatus>,
     local_endpoints: &Arc<Mutex<HashSet<SocketAddr>>>,
+    routes: &mut HostRoutes,
+    route: &mut RouteWatch,
 ) -> Result<()> {
     let mut reg_msg = RelayMessage::new(RelayOp::Register);
     reg_msg.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2274,7 +2708,7 @@ async fn run_host_registration_once(
     }
     let (mut tls, reply) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, reg_msg, Duration::from_secs(12)) => reply?,
+        reply = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, reg_msg, Duration::from_secs(12)) => reply?,
     };
     if reply.op == RelayOp::Error {
         return Err(cfg.credential.rejection(reply.error.as_deref()));
@@ -2283,6 +2717,8 @@ async fn run_host_registration_once(
         return Err(DeskError::invalid("中继注册响应无效"));
     }
     cfg.credential.require_capability(&reply)?;
+    let retains = reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "retain"));
+    let short_datagrams = reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2"));
     let Some(registration) = reply.registration.filter(|s| s.len() == 64) else {
         return Err(DeskError::invalid("中继注册令牌无效"));
     };
@@ -2292,15 +2728,38 @@ async fn run_host_registration_once(
     }
     report_host_status(status_slot, cfg.on_status.as_ref(), RelayHostStatus::Online);
 
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    // A node without `retain` already dropped whatever the previous registration carried.
+    if !retains {
+        routes.close();
+    }
+    routes.retained_until = None;
+    routes.registered_at = Some(tokio::time::Instant::now());
+    let HostRoutes { tcp_circuits, udp_leases, .. } = &mut *routes;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
-    let mut tcp_circuits = JoinSet::new();
-    let mut udp_leases: HashMap<[u8; 16], mpsc::UnboundedSender<HostLeaseSignal>> = HashMap::new();
+    let mut last_received = tokio::time::Instant::now();
+    let mut partial = Vec::new();
+    // A session watches its own transport and resumes it; only then does the stream end.
+    let watched = matches!(tls, RelayStream::Tls(_));
+    // After the route changes, the node must answer a ping by this time or the connection is redialed.
+    let mut answer_by: Option<tokio::time::Instant> = None;
 
     let outcome: Result<()> = loop {
         tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() { break Ok(()); }
+            }
+            _ = route.changed() => {
+                link.network_changed();
+                if watched {
+                    if let Err(e) = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await {
+                        break Err(e);
+                    }
+                    answer_by = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                }
+            }
+            _ = async { tokio::time::sleep_until(answer_by.unwrap()).await }, if answer_by.is_some() => {
+                break Err(DeskError::Network("中继登记连接无响应".into()));
             }
             Some(_) = tcp_circuits.join_next(), if !tcp_circuits.is_empty() => {}
             maybe_sig = ctrl_rx.recv() => {
@@ -2324,15 +2783,20 @@ async fn run_host_registration_once(
                 }
             }
             _ = heartbeat.tick() => {
+                if watched && last_received.elapsed() > Duration::from_secs(12) {
+                    break Err(DeskError::Network("中继登记连接无响应".into()));
+                }
                 if let Err(e) = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await {
                     break Err(e);
                 }
             }
-            incoming_msg = read_relay_message(&mut tls, Duration::from_secs(50)) => {
+            incoming_msg = read_relay_message_into(&mut tls, &mut partial, Duration::from_secs(50)) => {
                 let msg = match incoming_msg {
                     Ok(m) => m,
                     Err(e) => break Err(e),
                 };
+                last_received = tokio::time::Instant::now();
+                answer_by = None;
                 match msg.op {
                     RelayOp::Pong => {}
                     RelayOp::Ping => {
@@ -2345,8 +2809,9 @@ async fn run_host_registration_once(
                             let c = cfg.clone();
                             let reg_tok = registration.clone();
                             let local_endpoints = local_endpoints.clone();
+                            let link = if msg.bulk == Some(true) { link.bulk() } else { link.clone() };
                             tcp_circuits.spawn(async move {
-                                let _ = forward_host_tcp(c, reg_tok, circuit_id, &local_endpoints).await;
+                                let _ = forward_host_tcp(c, &link, reg_tok, circuit_id, &local_endpoints).await;
                             });
                         }
                     }
@@ -2362,6 +2827,7 @@ async fn run_host_registration_once(
                             if let std::collections::hash_map::Entry::Vacant(e) = udp_leases.entry(lease_id) {
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
+                                let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
                                 let server_assist = msg.assist == Some(true);
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
                                 if let Some(sec) = *latest_secret {
@@ -2405,9 +2871,11 @@ async fn run_host_registration_once(
         }
     };
 
-    tcp_circuits.abort_all();
-    for (_, tx) in udp_leases {
-        let _ = tx.send(HostLeaseSignal::Close);
+    let transient = matches!(outcome, Err(DeskError::Network(_)));
+    if retains && transient && !*stop_rx.borrow() && !(routes.tcp_circuits.is_empty() && routes.udp_leases.is_empty()) {
+        routes.retained_until = Some(tokio::time::Instant::now() + RELAY_HOST_RETAIN_GRACE);
+    } else {
+        routes.close();
     }
     outcome
 }
@@ -2423,12 +2891,18 @@ impl Drop for LocalCircuit<'_> {
     }
 }
 
-async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id: String, local_endpoints: &Mutex<HashSet<SocketAddr>>) -> Result<()> {
+async fn forward_host_tcp(
+    cfg: RelayHostConfig,
+    link: &RelayLink,
+    registration: String,
+    circuit_id: String,
+    local_endpoints: &Mutex<HashSet<SocketAddr>>,
+) -> Result<()> {
     let mut accept = RelayMessage::new(RelayOp::Accept);
     accept.device_id = Some(cfg.device_id.hyphenated().to_string());
     accept.registration = Some(registration);
     accept.circuit_id = Some(circuit_id);
-    let (mut remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, accept, Duration::from_secs(12)).await?;
+    let (mut remote, reply) = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, accept, Duration::from_secs(12)).await?;
     if reply.op != RelayOp::Ready {
         if cfg.credential.uses_ticket() && reply.op == RelayOp::Error {
             return Err(cfg.credential.rejection(reply.error.as_deref()));
@@ -2448,7 +2922,7 @@ async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id
 async fn run_host_udp_lease(
     cfg: RelayHostConfig,
     lease_id: [u8; 16],
-    lease_key: [u8; 32],
+    lease_key: LeaseKey,
     server_assist: bool,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
@@ -2470,7 +2944,7 @@ async fn run_host_udp_lease(
     let mut pending_relay_qdp: VecDeque<Vec<u8>> = VecDeque::new();
 
     // Immediately announce side=1 UDP binding to the relay node so viewer's initial DTLS ClientHello can flow downstream.
-    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode(&lease_key) {
+    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
         let _ = net_udp.send_to(&initial, relay_udp_addr).await;
     }
 
@@ -2590,7 +3064,7 @@ async fn run_host_udp_lease(
                         id: lease_id,
                         payload: inner.to_vec(),
                     })
-                    .encode(&lease_key)
+                    .encode_for(&lease_key)
                     {
                         let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                     }
@@ -2600,7 +3074,7 @@ async fn run_host_udp_lease(
                 let Ok((n, src)) = net_pkt else { break };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") {
+                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
                     if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
                         && dgram.side == 1
                         && dgram.downstream
@@ -2651,7 +3125,7 @@ async fn run_host_udp_lease(
             }
             _ = keepalive.tick() => {
                 qdr_seq += 1;
-                if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode(&lease_key) {
+                if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
                     let _ = net_udp.send_to(&ka, relay_udp_addr).await;
                 }
             }
@@ -2679,6 +3153,25 @@ async fn run_host_udp_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn route_watch_reports_only_a_route_from_another_address() {
+        let mut watch = RouteWatch::new(&RelayEndpoint { host: "127.0.0.1".into(), port: 9 });
+        assert_eq!(watch.local_addresses().await, [Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None]);
+        let wifi = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
+        let cellular = Some(IpAddr::V4(Ipv4Addr::new(10, 40, 3, 7)));
+        let v6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+        // The first observation is the baseline, and with no route left there is nothing to redial.
+        assert!(!watch.observe([wifi, v6]));
+        assert!(!watch.observe([wifi, v6]));
+        assert!(!watch.observe([None, None]));
+        assert!(watch.observe([wifi, v6]));
+        // Either family may carry the connection, so a change or loss in one is enough.
+        assert!(watch.observe([cellular, v6]));
+        assert!(watch.observe([None, v6]));
+        assert!(!watch.observe([None, v6]));
+        assert!(watch.observe([cellular, v6]));
+    }
 
     #[test]
     fn relay_messages_omit_absent_tickets_and_redact_credential_fields() {
@@ -2732,6 +3225,22 @@ mod tests {
         assert_eq!(RelayDatagram::decode(&wire, &key).unwrap(), pkt);
         wire[33] ^= 0x01;
         assert!(RelayDatagram::decode(&wire, &key).is_err());
+
+        // The node's `udp2` vector.
+        let mut id = [0u8; 16];
+        id[15] = 7;
+        let pkt = RelayDatagram { side: 1, downstream: true, sequence: 0x0102_0304_0506, id, payload: vec![0, 128, 255] };
+        let short = LeaseKey { key: [0; 32], short: true };
+        let wire = pkt.encode_for(&short).unwrap();
+        let hex: String = wire.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1");
+        assert_eq!(RelayDatagram::decode(&wire, &short).unwrap(), pkt);
+        for index in 0..wire.len() {
+            let mut changed = wire.clone();
+            changed[index] ^= 0x10;
+            assert!(RelayDatagram::decode(&changed, &short).is_err());
+        }
+        assert_eq!(pkt.encode_for(&LeaseKey { key: [0; 32], short: false }).unwrap().len(), DATAGRAM_OVERHEAD + 3);
     }
 
     #[test]

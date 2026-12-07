@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -37,10 +39,15 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	IdleTimeout      time.Duration
 	TunnelTimeout    time.Duration
-	UsageURL         string
-	UsageKey         []byte
-	ticketNow        func() time.Time
-	usageClient      *http.Client
+	// RegistrationGrace keeps established circuits and datagram leases after their
+	// host registration drops, so a host that registers again can keep them.
+	RegistrationGrace time.Duration
+	// DatagramReadyTimeout bounds the wait for a host's first authenticated datagram.
+	DatagramReadyTimeout time.Duration
+	UsageURL             string
+	UsageKey             []byte
+	ticketNow            func() time.Time
+	usageClient          *http.Client
 }
 
 type Snapshot struct {
@@ -58,20 +65,23 @@ type Snapshot struct {
 }
 
 type Server struct {
-	cfg             Config
-	ticketTCPIdle   time.Duration
-	mu              sync.RWMutex
-	persistMu       sync.Mutex
-	storageFault    string
-	hosts           map[string]*host
-	ticketHosts     map[string]*host
-	owners          map[string]string
-	pendingOwners   map[string]bool
-	circuits        map[string]*circuit
-	datagrams       map[[16]byte]*datagramLease
-	connections     map[net.Conn]struct{}
-	listener        net.Listener
-	udp             net.PacketConn
+	cfg           Config
+	ticketTCPIdle time.Duration
+	mu            sync.RWMutex
+	persistMu     sync.Mutex
+	storageFault  string
+	hosts         map[string]*host
+	ticketHosts   map[string]*host
+	owners        map[string]string
+	pendingOwners map[string]bool
+	circuits      map[string]*circuit
+	datagrams     map[[16]byte]*datagramLease
+	connections   map[net.Conn]struct{}
+	muxes         map[string]*muxSession
+	listener      net.Listener
+	udp           net.PacketConn
+	// Further sockets on the main UDP port, each read by its own goroutine.
+	udpShards       []net.PacketConn
 	probeUDP        net.PacketConn
 	closed          bool
 	slots           chan struct{}
@@ -96,6 +106,7 @@ type host struct {
 	writeMu      sync.Mutex
 	done         chan struct{}
 	assist       bool
+	ticket       bool
 }
 
 type circuit struct {
@@ -111,9 +122,12 @@ type datagramLease struct {
 	mu        sync.Mutex
 	host      *host
 	keys      [2][32]byte
+	macs      [2]hash.Hash
+	macMu     [2]sync.Mutex
 	addresses [2]net.Addr
 	replay    [2]ReplayWindow
 	sequences [2]uint64
+	short     [2]bool
 	viewer    net.Conn
 	viewerMu  sync.Mutex
 	hostReady chan struct{}
@@ -191,7 +205,14 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.TunnelTimeout == 0 {
 		cfg.TunnelTimeout = 10 * time.Second
 	}
-	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 {
+	if cfg.RegistrationGrace == 0 {
+		cfg.RegistrationGrace = 30 * time.Second
+	}
+	if cfg.DatagramReadyTimeout == 0 {
+		cfg.DatagramReadyTimeout = 6 * time.Second
+	}
+	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 ||
+		cfg.RegistrationGrace < 0 || cfg.DatagramReadyTimeout < 0 {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
@@ -201,7 +222,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	cfg.UsageKey = nil
 	s := &Server{cfg: cfg, ticketTCPIdle: ticketTCPIdle, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
-		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}),
+		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}), muxes: make(map[string]*muxSession),
 		slots: make(chan struct{}, cfg.MaxConnections), reporter: reporter, closedDone: make(chan struct{}),
 		meters: meterBook{limit: max(1024, 4*cfg.MaxConnections), meters: make(map[[32]byte]*ticketMeter)}}
 	if len(cfg.AccessKey) != 0 && cfg.StatePath != "" {
@@ -243,6 +264,18 @@ func (s *Server) Serve(listener net.Listener, udp net.PacketConn) error {
 
 // ServeWithProbe optionally listens on a second UDP port for assisted address observations.
 func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probeUDP net.PacketConn) error {
+	if udp == nil {
+		return s.ServeDatagrams(listener, nil, probeUDP)
+	}
+	return s.ServeDatagrams(listener, []net.PacketConn{udp}, probeUDP)
+}
+
+// ServeDatagrams serves every socket of udp, which must share one port (see ListenDatagrams).
+func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn, probeUDP net.PacketConn) error {
+	var udp net.PacketConn
+	if len(sockets) != 0 {
+		udp = sockets[0]
+	}
 	s.mu.Lock()
 	if s.closed || s.listener != nil {
 		s.mu.Unlock()
@@ -250,21 +283,27 @@ func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probe
 	}
 	s.listener = listener
 	s.udp = udp
+	if udp != nil {
+		s.udpShards = sockets[1:]
+	}
 	s.probeUDP = probeUDP
 	primaryPort, probePort := datagramPort(udp), datagramPort(probeUDP)
 	serveProbe := primaryPort != 0 && probePort != 0 && primaryPort != probePort
 	if udp != nil {
-		s.wg.Add(1)
+		s.wg.Add(len(sockets))
 	}
 	if serveProbe {
 		s.wg.Add(1)
 	}
 	if s.reporter != nil {
-		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters) })
+		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters, s.Snapshot) })
 	}
 	s.mu.Unlock()
 	if udp != nil {
 		go func() { defer s.wg.Done(); s.serveUDP(udp) }()
+		for _, shard := range sockets[1:] {
+			go func() { defer s.wg.Done(); s.serveUDP(shard) }()
+		}
 	}
 	if serveProbe {
 		go func() { defer s.wg.Done(); s.serveProbeUDP(probeUDP) }()
@@ -312,10 +351,14 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
-	listener, udp, probeUDP := s.listener, s.udp, s.probeUDP
+	listener, udp, probeUDP, shards := s.listener, s.udp, s.probeUDP, s.udpShards
 	connections := make([]net.Conn, 0, len(s.connections))
 	for conn := range s.connections {
 		connections = append(connections, conn)
+	}
+	sessions := make([]*muxSession, 0, len(s.muxes))
+	for _, session := range s.muxes {
+		sessions = append(sessions, session)
 	}
 	s.mu.Unlock()
 	s.cancel()
@@ -326,17 +369,25 @@ func (s *Server) Close() error {
 	if udp != nil {
 		udp.Close()
 	}
+	for _, shard := range shards {
+		shard.Close()
+	}
 	if probeUDP != nil {
 		probeUDP.Close()
 	}
 	for _, conn := range connections {
 		conn.Close()
 	}
+	for _, session := range sessions {
+		session.kill(net.ErrClosed)
+	}
 	s.wg.Wait()
 	if s.reporter != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = s.reporter.report(ctx, &s.meters)
+		// Tells the account server to stop assigning this node at once instead of waiting for a failed probe.
+		_ = s.reporter.heartbeat(ctx, Snapshot{}, true)
 		s.reporter.client.CloseIdleConnections()
 	}
 	return nil
@@ -386,10 +437,27 @@ func (s *Server) handle(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	s.serve(conn, true)
+}
+
+// serve handles one request on a TLS connection or, when direct is false, on a stream of a mux session.
+func (s *Server) serve(conn net.Conn, direct bool) {
 	conn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 	message, err := ReadMessage(conn)
 	if err != nil {
 		return
+	}
+	if message.Op == "mux" {
+		if !direct {
+			WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
+			return
+		}
+		// The resume secret was issued to an authenticated client and stands in for its credential,
+		// which may have expired since.
+		if message.Session != "" {
+			s.resumeMux(conn, message)
+			return
+		}
 	}
 	ticketAuth := message.Ticket != nil && len(s.cfg.TicketKeys) != 0
 	hosts := s.hosts
@@ -421,7 +489,7 @@ func (s *Server) handle(conn net.Conn) {
 			return
 		}
 		message.DeviceID = strings.ToLower(message.DeviceID)
-		if (message.Op != "info" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
+		if (message.Op != "info" && message.Op != "mux" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
 			WriteMessage(conn, Message{Op: "error", Error: "protocol"})
 			return
 		}
@@ -446,23 +514,117 @@ func (s *Server) handle(conn net.Conn) {
 		s.openDatagram(conn, message, hosts, meter)
 	case "info":
 		s.nodeInfo(conn, message, hosts, ticketAuth)
+	case "mux":
+		s.openMux(conn)
 	default:
 		WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
+	}
+}
+
+// openMux turns an authenticated connection into the first transport of a new session.
+func (s *Server) openMux(conn net.Conn) {
+	id, err := randomHex()
+	secret := make([]byte, 32)
+	if _, secretErr := rand.Read(secret); err != nil || secretErr != nil {
+		return
+	}
+	session := newMuxSession(id, secret, false)
+	session.ended = func() { s.mu.Lock(); delete(s.muxes, id); s.mu.Unlock() }
+	session.accept = func(stream *muxStream) {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			stream.reset()
+			return
+		}
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			s.mu.Unlock()
+			stream.reset()
+			return
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer s.wg.Done()
+			defer func() { stream.Close(); <-s.slots }()
+			s.serve(stream, false)
+		}()
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.muxes[id] = session
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() { defer s.wg.Done(); session.write() }()
+	if WriteMessage(conn, Message{Op: "muxReady", Session: id, Resume: secret,
+		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil {
+		session.kill(errMuxExpired)
+		return
+	}
+	s.serveMux(session, conn, false)
+}
+
+func (s *Server) resumeMux(conn net.Conn, message Message) {
+	s.mu.RLock()
+	session := s.muxes[message.Session]
+	s.mu.RUnlock()
+	if session == nil || subtle.ConstantTimeCompare(message.Resume, session.secret) != 1 {
+		WriteMessage(conn, Message{Op: "error", Error: "expired"})
+		return
+	}
+	if WriteMessage(conn, Message{Op: "muxReady", Session: session.id}) == nil {
+		s.serveMux(session, conn, true)
+	}
+}
+
+// serveMux reads one transport of a session. A session left without a transport for the
+// registration grace is closed together with all of its streams; one that holds no stream
+// has nothing to resume and is closed at once.
+func (s *Server) serveMux(session *muxSession, conn net.Conn, resume bool) {
+	attached := session.attach(conn, resume)
+	if attached == 0 {
+		return
+	}
+	conn.SetDeadline(time.Time{})
+	session.read(conn, s.cfg.IdleTimeout)
+	expire := func() {
+		session.mu.Lock()
+		expired := session.attached == attached && session.conn == nil
+		session.mu.Unlock()
+		if expired {
+			session.kill(errMuxExpired)
+		}
+	}
+	session.mu.Lock()
+	empty := len(session.streams) == 0
+	session.mu.Unlock()
+	if empty {
+		expire()
+	} else {
+		time.AfterFunc(s.cfg.RegistrationGrace, expire)
 	}
 }
 
 func (s *Server) capabilities() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	capabilities := []string{"tcp", "info"}
+	capabilities := []string{"tcp", "info", "mux1"}
 	if s.udp != nil {
-		capabilities = append(capabilities, "udp", "assist")
+		capabilities = append(capabilities, "udp", "assist", "udp2")
 	}
 	if s.probeUDP != nil {
 		capabilities = append(capabilities, "dualProbe")
 	}
 	if len(s.cfg.TicketKeys) != 0 {
 		capabilities = append(capabilities, "ticket")
+	}
+	if s.cfg.RegistrationGrace > 0 {
+		capabilities = append(capabilities, "retain")
 	}
 	return capabilities
 }
@@ -612,7 +774,7 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 	if err != nil {
 		return
 	}
-	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist}
+	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist, ticket: ticketAuth}
 	var code string
 	if ticketAuth {
 		code = s.addTicketHost(h)
@@ -627,27 +789,49 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		WriteMessage(conn, Message{Op: "error", Error: code})
 		return
 	}
+	s.adoptOrphans(h)
 	defer func() {
 		close(h.done)
 		s.mu.Lock()
 		if hosts[h.id] == h {
 			delete(hosts, h.id)
 		}
+		// Established circuits and leases outlive a registration blip for a bounded grace.
+		retained := false
 		var closeConnections []net.Conn
 		for _, pending := range s.circuits {
-			if pending.host == h {
+			if pending.host != h {
+				continue
+			}
+			if pending.active && !s.closed {
+				retained = true
+			} else {
 				closeConnections = append(closeConnections, pending.viewer)
 			}
 		}
 		for id, lease := range s.datagrams {
-			if lease.host == h {
+			if lease.host != h {
+				continue
+			}
+			lease.mu.Lock()
+			established := lease.addresses[1] != nil
+			lease.mu.Unlock()
+			if established && !s.closed {
+				retained = true
+			} else {
 				delete(s.datagrams, id)
 				closeConnections = append(closeConnections, lease.viewer)
 			}
 		}
+		if retained {
+			s.wg.Add(1)
+		}
 		s.mu.Unlock()
 		for _, connection := range closeConnections {
 			connection.Close()
+		}
+		if retained {
+			go func() { defer s.wg.Done(); s.releaseOrphans(h) }()
 		}
 	}()
 	if h.send(Message{Op: "registered", Registration: registration,
@@ -671,6 +855,68 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		default:
 			return
 		}
+	}
+}
+
+// mac returns the reusable keyed MAC of one side; the caller holds macMu[side].
+func (l *datagramLease) mac(side byte) hash.Hash {
+	if l.macs[side] == nil {
+		l.macs[side] = hmac.New(sha256.New, l.keys[side][:])
+	}
+	return l.macs[side]
+}
+
+// adoptOrphans moves circuits and leases retained from this device's previous registration to h.
+func (s *Server) adoptOrphans(h *host) {
+	orphan := func(previous *host) bool {
+		if previous == h || previous.id != h.id || previous.ticket != h.ticket {
+			return false
+		}
+		select {
+		case <-previous.done:
+			return true
+		default:
+			return false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pending := range s.circuits {
+		if orphan(pending.host) {
+			pending.host = h
+		}
+	}
+	for _, lease := range s.datagrams {
+		if orphan(lease.host) {
+			lease.host = h
+		}
+	}
+}
+
+// releaseOrphans closes what a departed registration still owns once the grace has passed.
+func (s *Server) releaseOrphans(h *host) {
+	timer := time.NewTimer(s.cfg.RegistrationGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-s.lifetime.Done():
+	}
+	s.mu.Lock()
+	var closeConnections []net.Conn
+	for _, pending := range s.circuits {
+		if pending.host == h {
+			closeConnections = append(closeConnections, pending.viewer)
+		}
+	}
+	for id, lease := range s.datagrams {
+		if lease.host == h {
+			delete(s.datagrams, id)
+			closeConnections = append(closeConnections, lease.viewer)
+		}
+	}
+	s.mu.Unlock()
+	for _, connection := range closeConnections {
+		connection.Close()
 	}
 }
 
@@ -774,7 +1020,7 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host,
 	s.circuits[id] = pending
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.circuits, id); s.mu.Unlock(); close(pending.done) }()
-	if h.send(Message{Op: "incoming", CircuitID: id}) != nil {
+	if h.send(Message{Op: "incoming", CircuitID: id, Bulk: message.Bulk}) != nil {
 		return
 	}
 	select {
@@ -876,9 +1122,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	defer func() {
 		s.mu.Lock()
 		delete(s.datagrams, id)
+		current := lease.host
 		s.mu.Unlock()
 		close(lease.done)
-		h.send(Message{Op: "datagramClosed", DatagramID: id[:]})
+		current.send(Message{Op: "datagramClosed", DatagramID: id[:]})
 	}()
 	if h.send(Message{Op: "incomingDatagram", DatagramID: id[:], DatagramKey: lease.keys[1][:], UDPPort: port, ProbeUDPPort: lease.probePort, Assist: lease.assist}) != nil {
 		return
@@ -887,7 +1134,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	case <-lease.hostReady:
 	case <-h.done:
 		return
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(s.cfg.DatagramReadyTimeout):
 		WriteMessage(conn, Message{Op: "error", Error: "timeout"})
 		return
 	}
@@ -930,7 +1177,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 				return
 			}
 		case request.Op == "assist" && lease.assist && bytes.Equal(request.DatagramID, id[:]):
-			if !s.acceptAssist(h, request.DatagramID, 0, request.Candidates) {
+			s.mu.RLock()
+			current := lease.host
+			s.mu.RUnlock()
+			if !s.acceptAssist(current, request.DatagramID, 0, request.Candidates) {
 				return
 			}
 		default:
@@ -991,18 +1241,24 @@ func (s *Server) serveProbeUDP(conn net.PacketConn) {
 
 func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead+1)
+	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
 	for {
 		n, address, err := conn.ReadFrom(buffer)
 		if err != nil {
 			return
 		}
-		if n < DatagramOverhead || n > MaxDatagramPayload+DatagramOverhead || buffer[4] > 1 || buffer[5] != 0 {
+		var id [16]byte
+		var side byte
+		if n >= ShortDatagramOverhead && buffer[0]&^2 == shortDatagramMarker {
+			copy(id[:], buffer[1:17])
+			side = buffer[0] >> 1 & 1
+		} else if n < DatagramOverhead || n > MaxDatagramPayload+DatagramOverhead || buffer[4] > 1 || buffer[5] != 0 {
 			s.rejected.Add(1)
 			continue
+		} else {
+			copy(id[:], buffer[14:30])
+			side = buffer[4]
 		}
-		var id [16]byte
-		copy(id[:], buffer[14:30])
-		side := buffer[4]
 		s.mu.RLock()
 		lease := s.datagrams[id]
 		if lease == nil || probeOnly && lease.probePort == 0 {
@@ -1010,9 +1266,10 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			s.rejected.Add(1)
 			continue
 		}
-		sideKey := lease.keys[side]
 		s.mu.RUnlock()
-		packet, err := DecodeDatagram(buffer[:n], sideKey[:])
+		lease.macMu[side].Lock()
+		packet, err := decodeDatagram(buffer[:n], lease.mac(side))
+		lease.macMu[side].Unlock()
 		observed := observedUDPAddress(address)
 		if err != nil || !observed.IsValid() {
 			s.rejected.Add(1)
@@ -1057,6 +1314,8 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		}
 		shouldWake := consented && previous != observed
 		lease.addresses[side] = address
+		// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
+		lease.short[side] = packet.Short
 		other := byte(1) - side
 		destination := lease.addresses[other]
 		if destination == nil || len(packet.Payload) == 0 || lease.sequences[other] == ^uint64(0) {
@@ -1080,7 +1339,7 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		meter.reference(1)
 		lease.sequences[other]++
 		outSeq := lease.sequences[other]
-		otherKey := lease.keys[other]
+		packet.Short = lease.short[other] && outSeq <= shortDatagramSequence
 		lease.mu.Unlock()
 		s.mu.RUnlock()
 		if shouldWake {
@@ -1089,7 +1348,9 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		packet.Side = other
 		packet.Downstream = true
 		packet.Sequence = outSeq
-		outgoing, err := EncodeDatagram(packet, otherKey[:])
+		lease.macMu[other].Lock()
+		outgoing, err := appendDatagram(scratch, packet, lease.mac(other))
+		lease.macMu[other].Unlock()
 		if err == nil {
 			if n, err := conn.WriteTo(outgoing, destination); err == nil && n == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))

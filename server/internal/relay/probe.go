@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -29,23 +30,45 @@ var errProbe = errors.New("relay info probe failed")
 var ErrInvalidNode = errors.New("invalid relay node configuration")
 
 // Enroll probes an unpublished candidate and inserts it without replacing existing nodes.
-func (s *Service) Enroll(ctx context.Context, node Node) error {
+// It returns the node's one-time usage key.
+func (s *Service) Enroll(ctx context.Context, node Node) (string, error) {
 	node, err := normalize(node)
 	if err != nil || node.CertSHA256 == nil {
-		return ErrInvalidNode
+		return "", ErrInvalidNode
 	}
 	health, err := s.probe(ctx, node)
 	if err != nil {
-		return err
+		return "", err
 	}
 	health.CheckedAt = s.Ring.Clock.Now().Unix()
 	raw, err := json.Marshal(health)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = s.DB.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json)
-		VALUES(?,?,?,?,?,1,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw))
-	return err
+	var usageKey string
+	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json)
+			VALUES(?,?,?,?,?,1,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw)); err != nil {
+			return err
+		}
+		usageKey, err = s.provisionUsage(ctx, tx, node.ID)
+		return err
+	})
+	return usageKey, err
+}
+
+// NewNodeID returns a random identifier for a node whose operator did not choose one.
+func NewNodeID() (string, error) {
+	const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+	id := make([]byte, 11)
+	if _, err := rand.Read(id); err != nil {
+		return "", err
+	}
+	id[0] = 'r'
+	for i := 1; i < len(id); i++ {
+		id[i] = alphabet[int(id[i])%len(alphabet)]
+	}
+	return string(id), nil
 }
 
 func verifyPinnedLeaf(leaf *x509.Certificate, pin []byte, host string, now time.Time) error {

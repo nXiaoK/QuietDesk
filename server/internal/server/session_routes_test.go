@@ -4,8 +4,10 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -117,8 +119,8 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 		t.Fatal("healthy relay did not activate route features")
 	}
 	hostTicket := signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, http.StatusOK)
-	claims, err := wire.VerifyRelayTicket(hostTicket.Ticket, keys, f.issuer, "r2", f.clock())
-	if err != nil || hostTicket.DeviceID != host.Device.UUID || claims.Kind != wire.TicketHost || hostTicket.Exp != f.clock().Add(24*time.Hour).Unix() {
+	claims, err := wire.VerifyRelayTicket(hostTicket.Ticket, keys, f.issuer, hostTicket.Node, f.clock())
+	if err != nil || hostTicket.Node != "r2" && hostTicket.Node != "r3" || hostTicket.DeviceID != host.Device.UUID || claims.Kind != wire.TicketHost || hostTicket.Exp != f.clock().Add(24*time.Hour).Unix() {
 		t.Fatal("host ticket claims or node selection are incorrect")
 	}
 	viewerOnly := f.device()
@@ -430,4 +432,54 @@ func TestHeadscaleRequiresMatchingInstanceAndPublicNetworkPermission(t *testing.
 	}
 	fail(t, viewer, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: same.Device.NID}, wire.CodeNoRoute)
 	assertScalar(t, f, `SELECT count(*) FROM hs_grants`, 0)
+}
+
+func TestReadyRelaySpreadsHostsAcrossUsableNodes(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	ids := []string{"ra", "rb", "rc"}
+	for _, id := range ids {
+		address, pin, _ := startPlatformRelayFixture(t, f, id)
+		if _, _, err := f.service.Relay.Register(t.Context(), relay.Node{ID: id, Name: id, Address: address, CertSHA256: &pin, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.Relay.Check(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready := func(preferred, host string) string {
+		node, err := f.service.Relay.Ready(t.Context(), f.db, preferred, host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return node.ID
+	}
+	hosts := map[string]int{}
+	for i := range 90 {
+		host := "host-" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		chosen := ready("", host)
+		if chosen != ready("", host) {
+			t.Fatal("a host moved between nodes while the usable set was unchanged")
+		}
+		hosts[chosen]++
+	}
+	for _, id := range ids {
+		if hosts[id] < 10 {
+			t.Fatalf("node %s received %d of 90 hosts", id, hosts[id])
+		}
+	}
+	if ready("rb", "host-aa") != "rb" {
+		t.Fatal("a live registration did not keep its node")
+	}
+	if err := f.service.Relay.SetEnabled(t.Context(), "rb", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.Relay.Ready(t.Context(), f.db, "rb", "host-aa"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("a disabled node was still selected")
+	}
+	for i := range 26 {
+		if ready("", "host-"+string(rune('a'+i))+"a") == "rb" {
+			t.Fatal("a disabled node was still selected")
+		}
+	}
 }

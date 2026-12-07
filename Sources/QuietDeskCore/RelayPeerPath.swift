@@ -1171,6 +1171,8 @@ final class RelayAssistedPipe {
     private let timing: RelayPeerAgent.Timing
     private let interfaceCandidates: Bool
     private let serverAssistSupported: Bool
+    /// The node declared `udp2`: send the short form. Either form is read.
+    private let shortDatagrams: Bool
     private let probePort: UInt16?
     private var mode: RelayPeerAssistMode
     private var socket: RelayPeerSocket?
@@ -1207,8 +1209,9 @@ final class RelayAssistedPipe {
     /// Without `interfaceCandidates` only the node-observed mapping is tried; no interface address is shared.
     init(endpoint: RelayEndpoint, id: Data, key: Data, side: UInt8, mode: RelayPeerAssistMode, queue: DispatchQueue,
          counter: RelayPeerTrafficCounter, probePort: UInt16? = nil, interfaceCandidates: Bool = true,
-         serverAssistSupported: Bool = true, timing: RelayPeerAgent.Timing = .init()) throws {
+         serverAssistSupported: Bool = true, shortDatagrams: Bool = false, timing: RelayPeerAgent.Timing = .init()) throws {
         guard id.count == 16, key.count == 32, side <= 1 else { throw RelayServiceError.invalid }
+        self.shortDatagrams = shortDatagrams
         self.endpoint = endpoint; self.id = id; self.key = key; self.side = side; self.mode = mode
         self.queue = queue; self.counter = counter; self.interfaceCandidates = interfaceCandidates; self.timing = timing
         self.serverAssistSupported = serverAssistSupported
@@ -1460,7 +1463,7 @@ final class RelayAssistedPipe {
 
     private func receive(_ data: Data, from source: RelayPeerAddress, on receivingSocket: RelayPeerSocket, relayAddress: RelayPeerAddress) {
         guard !closed else { return }
-        if data.starts(with: Self.relayMagic) {
+        if data.starts(with: Self.relayMagic) || RelayDatagram.isShort(data) {
             guard let packet = try? RelayDatagram.decode(data, key: key), packet.id == id, packet.side == side, packet.downstream,
                   replay.accept(packet.sequence), !packet.payload.isEmpty else { return }
             relayRegistered = true
@@ -1531,7 +1534,8 @@ final class RelayAssistedPipe {
     private func sendRelay(_ payload: Data, observeMappings: Bool = false, recordMedia: Bool = false) -> Bool {
         guard ready, sequence < .max else { return false }
         sequence += 1
-        guard let data = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: payload).encode(key: key) else {
+        guard let data = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: payload,
+                                              short: shortDatagrams && sequence < 1 << 48).encode(key: key) else {
             finish(RelayTransportError.network); return false
         }
         for _ in relayChoices.indices {
@@ -1558,7 +1562,8 @@ final class RelayAssistedPipe {
         guard sequence < .max, let alternate = resolvedRelays.first(where: { (IPv4Address($0.host) != nil) != activeIsIPv4 }) else { return }
         // The other family uses the main listener and therefore its shared sequence space.
         sequence += 1
-        guard let packet = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: Data()).encode(key: key) else { return }
+        guard let packet = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: Data(),
+                                                short: shortDatagrams && sequence < 1 << 48).encode(key: key) else { return }
         _ = socket.send(packet, to: alternate)
     }
 

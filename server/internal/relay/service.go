@@ -4,10 +4,13 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
 	"time"
 
@@ -22,9 +25,13 @@ import (
 )
 
 const (
-	healthInterval  = time.Minute
-	healthLifetime  = 2 * healthInterval
-	hostTicketTTL   = 24 * time.Hour
+	healthInterval = time.Minute
+	healthLifetime = 2 * healthInterval
+	hostTicketTTL  = 24 * time.Hour
+	// Three missed heartbeats make a node's own report too old to act on.
+	heartbeatLifetime = 90 * time.Second
+	// Sixty-four devices and tunnels halve a node's share of new hosts.
+	loadHalving     = 64
 	viewerTicketTTL = 5 * time.Minute
 )
 
@@ -38,11 +45,22 @@ type Health struct {
 	SignerKID    string   `json:"signerKID,omitempty"`
 }
 
+// Beat is the last load a node reported about itself.
+type Beat struct {
+	At       int64 `json:"at,omitempty"`
+	Devices  int   `json:"devices,omitempty"`
+	Tunnels  int   `json:"tunnels,omitempty"`
+	Draining bool  `json:"draining,omitempty"`
+}
+
+func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }
+
 type Node struct {
 	ID, Name, Address, Region string
 	CertSHA256                *string
 	Enabled                   bool
 	Health                    Health
+	Beat                      Beat
 	UsageConfigured           bool
 }
 
@@ -60,6 +78,8 @@ func (n Node) State(now time.Time) string {
 		return "unchecked"
 	case n.Health.CheckedAt <= now.Add(-healthLifetime).Unix():
 		return "stale"
+	case n.Health.Ticket && n.Beat.Draining && n.Beat.Fresh(now):
+		return "draining"
 	case n.Health.Ticket:
 		return "ready"
 	case n.Health.Info || n.Health.Version != "":
@@ -74,14 +94,17 @@ func (s *Service) TicketKeys(ctx context.Context) ([]wire.SigningKey, error) {
 	return tickets, err
 }
 
-const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,usage_key_ciphertext IS NOT NULL`
+const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL`
 
 type scanner interface{ Scan(...any) error }
 
 func readNode(row scanner) (Node, error) {
 	var node Node
-	var raw []byte
-	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &node.UsageConfigured); err != nil {
+	var raw, beat []byte
+	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured); err != nil {
+		return node, err
+	}
+	if err := json.Unmarshal(beat, &node.Beat); err != nil {
 		return node, err
 	}
 	return node, json.Unmarshal(raw, &node.Health)
@@ -218,15 +241,50 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error
 	})
 }
 
-// Ready finds the lowest usable node or a specific node containing a live registration.
-func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred string) (Node, error) {
-	return readNode(db.QueryRowContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
+// Ready finds a specific usable node, or with no preference spreads hosts across the usable nodes,
+// sending fewer to nodes that report more load. A node that announced its shutdown is not usable.
+// A host keeps its node while the usable nodes and their reported load are unchanged.
+func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred, host string) (Node, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
 		WHERE enabled=1 AND json_extract(health_json,'$.ticket')=1 AND json_extract(health_json,'$.checkedAt')>?
-		AND (?='' OR id=?) ORDER BY id LIMIT 1`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred))
+		AND (?='' OR id=?) ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred)
+	if err != nil {
+		return Node{}, err
+	}
+	defer rows.Close()
+	now := s.Ring.Clock.Now()
+	var chosen Node
+	var best float64
+	for rows.Next() {
+		node, err := readNode(rows)
+		if err != nil {
+			return Node{}, err
+		}
+		share := 1.0
+		if node.Beat.Fresh(now) {
+			if node.Beat.Draining {
+				continue
+			}
+			share = loadHalving / float64(loadHalving+node.Beat.Devices+node.Beat.Tunnels)
+		}
+		// Weighted rendezvous hashing: each node wins a host with probability proportional to its share.
+		digest := sha256.Sum256([]byte(node.ID + "\x00" + host))
+		draw := (float64(binary.BigEndian.Uint64(digest[:8])>>11) + 0.5) / (1 << 53)
+		if score := -share / math.Log(draw); chosen.ID == "" || score > best {
+			chosen, best = node, score
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Node{}, err
+	}
+	if chosen.ID == "" {
+		return Node{}, sql.ErrNoRows
+	}
+	return chosen, nil
 }
 
 func (s *Service) Available(ctx context.Context) (bool, error) {
-	_, err := s.Ready(ctx, s.DB, "")
+	_, err := s.Ready(ctx, s.DB, "", "")
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

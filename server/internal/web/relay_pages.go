@@ -19,6 +19,7 @@ type relayRow struct {
 	relay.Node
 	State, Command  string
 	CheckCurrentKey bool
+	BeatFresh       bool
 	Usage           relay.DailyUsage
 }
 
@@ -54,7 +55,7 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 			urlArgument := "'" + strings.ReplaceAll(origin+protocol.UsagePath, "'", "'\\''") + "'"
 			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt"
 		}
-		rows = append(rows, relayRow{Node: node, State: node.State(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
+		rows = append(rows, relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
 			Command: command, Usage: usage})
 	}
 	return rows, nil

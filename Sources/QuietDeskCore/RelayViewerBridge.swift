@@ -19,9 +19,16 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
+    /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
+    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+        [endpoint, queue, authorities, trustedCertificate, leafPin] in
+        try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                            trustedCertificate: trustedCertificate, leafPin: leafPin)
+    }
     private let udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
+    private var lightCircuits: Set<UUID> = []
     private var peerAssist: RelayPeerAssistMode
     private let peerInterfaceCandidates: Bool
     private var peerPath = RelayPeerPathState.relay
@@ -137,7 +144,32 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
     }
 
+    // A node confirmed for tickets recently is not asked again: each preflight costs one TLS handshake.
+    private struct TicketSupport {
+        let endpoint: RelayEndpoint, authorities: [Data], certificate: RelayNodeCertificate?, leafPin: RelayLeafPin?
+        let serverVersion: String?, capabilities: [String], expires: DispatchTime
+    }
+    private static let ticketSupportLock = NSLock()
+    nonisolated(unsafe) private static var ticketSupport: [TicketSupport] = []
+
+    private func knownTicketSupport(forget: Bool = false) -> TicketSupport? {
+        Self.ticketSupportLock.withLock {
+            let now = DispatchTime.now()
+            Self.ticketSupport.removeAll { $0.expires <= now }
+            let index = Self.ticketSupport.firstIndex {
+                $0.endpoint == endpoint && $0.authorities == authorities && $0.certificate == trustedCertificate && $0.leafPin == leafPin
+            }
+            guard let index else { return nil }
+            return forget ? Self.ticketSupport.remove(at: index) : Self.ticketSupport[index]
+        }
+    }
+
     private func confirmTicketSupport() {
+        if let known = knownTicketSupport() {
+            onServerInfo?(known.serverVersion, known.capabilities)
+            startTCPListener()
+            return
+        }
         ticketPreflight = Task { [weak self, endpoint, credential, authorities, trustedCertificate, leafPin] in
             let result: Result<RelayMessage, Error>
             do {
@@ -151,6 +183,15 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 self.ticketPreflight = nil
                 switch result {
                 case .success(let reply):
+                    if reply.op == .nodeInfo {
+                        let entry = TicketSupport(endpoint: self.endpoint, authorities: self.authorities, certificate: self.trustedCertificate,
+                                                  leafPin: self.leafPin, serverVersion: reply.serverVersion,
+                                                  capabilities: reply.capabilities ?? [], expires: .now() + 600)
+                        Self.ticketSupportLock.withLock {
+                            if Self.ticketSupport.count >= 32 { Self.ticketSupport.removeFirst() }
+                            Self.ticketSupport.append(entry)
+                        }
+                    }
                     self.onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
                     self.startTCPListener()
                 case .failure(let error): self.fail(error)
@@ -235,10 +276,14 @@ public final class RelayViewerBridge: @unchecked Sendable {
             let id = UUID()
             let routeOwned = credential.usesTicket
             if !routeOwned, primary == nil { primary = id }
-            let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
-            let forwarder = RelayTCPForwarder(local: connection, channel: channel,
-                request: RelayMessage(.connect, deviceID: deviceID), credential: credential)
+            // The session dials control first; a circuit opened while one is live is video, bulk or a mapping.
+            let bulk = !lightCircuits.isEmpty
+            if !bulk { lightCircuits.insert(id) }
+            let channel = try link.channel(bulk: bulk) ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                          trustedCertificate: trustedCertificate, leafPin: leafPin)
+            var request = RelayMessage(.connect, deviceID: deviceID)
+            if bulk { request.bulk = true }
+            let forwarder = RelayTCPForwarder(local: connection, channel: channel, request: request, credential: credential)
             forwarders[id] = forwarder
             if routeOwned {
                 forwarder.onForwarding = { [weak self] in
@@ -249,6 +294,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
             forwarder.onClose = { [weak self, weak forwarder] error in
                 guard let self else { return }
                 self.forwarders.removeValue(forKey: id)
+                self.lightCircuits.remove(id)
                 guard !self.stopped else { return }
                 let failedInSetup = forwarder?.hasForwarded != true
                 if self.primary == id {
@@ -275,8 +321,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
         connection.start(queue: queue)
         do {
-            let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
+            let channel = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                trustedCertificate: trustedCertificate, leafPin: leafPin)
             datagramChannel = channel
             channel.onReady = { [weak self, weak channel] in
                 guard let self, let channel, self.datagramGeneration == token, !self.stopped else { return }
@@ -300,7 +346,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
                                                          queue: self.queue, counter: self.peerTraffic,
                                                          probePort: serverAssistSupported ? message.probePort(relativeTo: self.endpoint) : nil,
                                                          interfaceCandidates: self.peerInterfaceCandidates,
-                                                         serverAssistSupported: serverAssistSupported)
+                                                         serverAssistSupported: serverAssistSupported,
+                                                         shortDatagrams: message.capabilities?.contains("udp2") == true)
                         if serverAssistSupported {
                             pipe.onConsent = { [weak self, weak channel] candidates in
                                 guard let self, let channel, self.datagramGeneration == token else { return }
@@ -412,6 +459,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
 
     private func fail(_ error: Error, serviceSetup: Bool = true) {
         guard !stopped else { return }
+        if credential.usesTicket { _ = knownTicketSupport(forget: true) }
         failureLock.withLock { failure = error; serviceSetupFailure = serviceSetup }
         closeAll(); onClose?(error)
     }
@@ -424,6 +472,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
         closeDatagram()
         let active = Array(forwarders.values); forwarders.removeAll()
         for forwarder in active { forwarder.close() }
+        link.close()
     }
 
     public func stop() { queue.async { [self] in closeAll() } }

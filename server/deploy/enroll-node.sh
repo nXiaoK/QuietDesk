@@ -17,10 +17,12 @@ case "$kind" in
         ;;
     relay)
         [ "$#" -eq 7 ] || fail 'Invalid relay arguments.'
-        node=$4 issuer=$5 ip=$6 port=$7
+        node=$4 issuer=$5 host=$6 port=$7
         case "$node" in r[0-9a-z]*) ;; *) fail 'Invalid relay node ID.' ;; esac
         case "$node" in *[!0-9a-z]*) fail 'Invalid relay node ID.' ;; esac
-        case "$ip" in ''|*[!0-9a-fA-F:.]*) fail 'Invalid relay IP.' ;; esac
+        case "$host" in ''|-*|.*|*[!0-9a-zA-F:.-]*) fail 'Invalid relay host.' ;; esac
+        # IPv6 literals contain a colon and IPv4 literals only digits and dots; anything else is a DNS name.
+        case "$host" in *:*) named= ;; *[!0-9.]*) named=1 ;; *) named= ;; esac
         case "$port" in ''|*[!0-9]*) fail 'Invalid relay port.' ;; esac
         project="quietdesk-enrolled-relay-$node"
         ;;
@@ -47,6 +49,21 @@ start_existing() {
     [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project" 2>/dev/null)" = "$project" ] ||
         fail 'A container with this name is not owned by this installer.'
     docker start "$project" >/dev/null
+}
+
+# With a stored usage key the relay reports traffic to the account server, which enables rate and quota policies.
+run_relay() {
+    set -- --name "$project" --label "local.quietdesk.enrollment=$project" --restart unless-stopped \
+        --read-only --cap-drop ALL --security-opt no-new-privileges \
+        --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
+        -p "$port:7443/tcp" -p "$port:7443/udp" \
+        -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay:ro" "$image"
+    if [ -f "$root/usage" ]; then
+        set -- "$@" --listen :7443 --cert /etc/quietdesk-relay/fullchain.pem --key /etc/quietdesk-relay/privkey.pem \
+            --ticket-key-file /etc/quietdesk-relay/tickets.conf --ticket-issuer "$issuer" --node-id "$node" \
+            --usage-url "$origin/api/v1/relay/usage" --usage-key-file /var/lib/quietdesk-relay/usage.key
+    fi
+    docker run -d "$@" >/dev/null
 }
 
 wait_healthy() {
@@ -89,8 +106,15 @@ wait_headscale_https() {
     fail 'The container passed its local health check. Check DNS, HTTPS certificate, and reverse proxy routing to 127.0.0.1:8080. The installer did not redeem the ticket; retry the same command before the ticket expires.'
 }
 
+image='ghcr.io/nxiaok/quietdesk-relay:latest'
 if [ -f "$root/enrolled" ]; then
-    start_existing
+    # An interrupted switch to usage reporting leaves no container behind.
+    if [ "$kind" = relay ] && ! docker container inspect "$project" >/dev/null 2>&1; then
+        [ ! -s "$root/image" ] || image="$(cat "$root/image")"
+        run_relay
+    else
+        start_existing
+    fi
     wait_healthy
     printf '%s\n' 'Node already enrolled and healthy.'
     exit 0
@@ -118,21 +142,35 @@ elif [ "$kind" = headscale ]; then
         -v "$root/headscale.yaml:/etc/headscale/config.yaml:ro" -v "$project-data:/var/lib/headscale" \
         "$image" serve >/dev/null
 else
-    image_tag='ghcr.io/nxiaok/quietdesk-relay:latest'
+    image_tag="$image"
     docker pull "$image_tag" || fail "Could not pull $image_tag. The enrollment ticket has not been redeemed."
     image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+    printf '%s\n' "$image" >"$root/image"
     https "$origin/node-enrollment/relay-keys" -o "$work/ticket.keys"
-    tar -cf "$work/keys.tar" -C "$work" ticket.keys
+    if [ -n "$named" ]; then
+        # The image only self-signs for an IP, so a named node gets its pinned certificate here.
+        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 -e "RELAY_HOST=$host" --entrypoint sh "$image" -c '
+            umask 077; cd /tmp && openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
+                -subj "/CN=QuietDesk Relay" -addext "subjectAltName=DNS:$RELAY_HOST" \
+                -addext "basicConstraints=critical,CA:FALSE" \
+                -addext "keyUsage=critical,digitalSignature,keyEncipherment" \
+                -addext "extendedKeyUsage=serverAuth" \
+                -keyout privkey.pem -out fullchain.pem 2>/dev/null && tar -cf - fullchain.pem privkey.pem' >"$work/tls.tar" ||
+            fail 'Could not generate the relay certificate.'
+        tar -xf "$work/tls.tar" -C "$work" fullchain.pem privkey.pem
+        tar -cf "$work/keys.tar" -C "$work" fullchain.pem privkey.pem ticket.keys
+        set --
+    else
+        tar -cf "$work/keys.tar" -C "$work" ticket.keys
+        set -- --ip "$host"
+    fi
     docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
         -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay" \
         --entrypoint /usr/local/bin/provision-relay "$image" \
-        --ticket-issuer "$issuer" --node-id "$node" --no-access-key --ip "$ip" <"$work/keys.tar" >/dev/null
-    docker run -d --name "$project" --label "local.quietdesk.enrollment=$project" --restart unless-stopped \
-        --read-only --cap-drop ALL --security-opt no-new-privileges \
-        --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
-        -p "$port:7443/tcp" -p "$port:7443/udp" \
-        -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay:ro" "$image" >/dev/null
+        --ticket-issuer "$issuer" --node-id "$node" --no-access-key "$@" <"$work/keys.tar" >/dev/null
+    run_relay
 fi
 
 wait_healthy
@@ -152,8 +190,8 @@ fi
 
 redeem_url="$origin/node-enrollment/redeem"
 if status="$(https --no-fail --data-urlencode "ticket@$work/ticket" --data-urlencode "kind=$kind" \
-    --data-urlencode "credential@$credential" -D "$work/redeem-headers" -o /dev/null -w '%{http_code}' "$redeem_url")"; then
-    if [ "$status" != 204 ]; then
+    --data-urlencode "credential@$credential" -D "$work/redeem-headers" -o "$work/redeem-body" -w '%{http_code}' "$redeem_url")"; then
+    if [ "$status" != 204 ] && { [ "$kind" != relay ] || [ "$status" != 200 ]; }; then
         printf 'Enrollment confirmation failed: POST %s (HTTP %s).\n' "$redeem_url" "$status" >&2
         if [ "$status" = 502 ]; then
             reason="$(awk '
@@ -178,4 +216,18 @@ else
 fi
 touch "$root/enrolled"
 rm -f "$root/headscale.key"
+if [ "$kind" = relay ] && [ "$status" = 200 ]; then
+    # The node is already on the line; a failure below only leaves it without usage reporting.
+    if grep -Eqx '[0-9a-f]{64}' "$work/redeem-body" &&
+        docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -v "$project-state:/var/lib/quietdesk-relay" --entrypoint sh "$image" \
+            -c 'umask 077; cat >/var/lib/quietdesk-relay/usage.key' <"$work/redeem-body"; then
+        touch "$root/usage"
+        docker rm -f "$project" >/dev/null
+        run_relay
+        wait_healthy
+    else
+        printf '%s\n' 'Usage key was not installed; the node runs without usage reporting.' >&2
+    fi
+fi
 printf '%s\n' 'Node is healthy and enrolled.'

@@ -15,6 +15,7 @@ func (s *Services) mountSessions(mux *http.ServeMux) {
 	mux.Handle("POST "+wire.APIPrefix+"/sessions/{id}/end", s.Guard.Device(http.HandlerFunc(s.endSession)))
 	mux.Handle("POST "+wire.APIPrefix+"/relay/tickets", s.Guard.Device(http.HandlerFunc(s.relayTicket)))
 	mux.HandleFunc("POST "+wire.APIPrefix+"/relay/usage", s.relayUsage)
+	mux.HandleFunc("POST "+wire.APIPrefix+"/relay/heartbeat", s.relayHeartbeat)
 	mux.Handle("POST "+wire.APIPrefix+wire.SessionNotesPath, s.Guard.Device(deviceJSONHandler(s, s.Sessions.SessionNotes)))
 	ctx := s.options.Lifecycle
 	if ctx == nil {

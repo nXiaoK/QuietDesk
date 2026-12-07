@@ -378,19 +378,21 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         bridge.enable_peer_assist([77; 32]);
         let _ = paths.wait_for(|state| matches!(state, RelayPeerPathState::Direct(_))).await.unwrap();
 
+        // Opened beside control, so it rides the bridge's second session; that session takes a ticket too.
+        let mut video = tls::connect_trusted_auxiliary(bridge_addr, credential.id, &credential.key, AuxiliaryRole::Video).await.unwrap();
+        echo(&mut video, b"new video circuit").await;
         viewer.use_next(NextTicket::Expired);
         reject_circuit(&bridge).await;
         echo(&mut control, b"control still open").await;
-        let mut video = tls::connect_trusted_auxiliary(bridge_addr, credential.id, &credential.key, AuxiliaryRole::Video).await.unwrap();
-        echo(&mut video, b"new video circuit").await;
+        echo(&mut video, b"video still open").await;
         viewer.use_next(NextTicket::WrongTarget);
         let error = bridge.connect_tcp().await.unwrap_err();
         assert_eq!(error.to_string(), "中继节点不支持或未接受账号票据");
         media.send(b"lease still open").await.unwrap();
         let count = media.recv(&mut received).await.unwrap();
         assert_eq!(&received[..count], b"lease still open");
-        assert_eq!(viewer.count(), 7, "info, QDAX, control, datagram, expired, video, wrong target");
-        assert_eq!(host.count(), 5, "expired registration, refreshed registration and three successful accepts");
+        assert_eq!(viewer.count(), 9, "info, session, QDAX, control, datagram, bulk session, video, expired, wrong target");
+        assert_eq!(host.count(), 7, "expired registration, refreshed registration, two sessions and three successful accepts");
 
         drop(video);
         drop(control);
@@ -472,4 +474,187 @@ async fn authenticated_node_info_without_the_ticket_capability_fails_before_publ
     let result = RelayViewerBridge::start(viewer_config(endpoint, identity.pin(), viewer.credential, target)).await;
     assert_eq!(result.err().unwrap().to_string(), "此中继节点不支持账号票据，请升级节点");
     timeout(WAIT, node).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn established_circuit_survives_a_dropped_host_registration() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(WAIT, async {
+        // Only the host's connections cross this proxy; its first one is the registration.
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxied = RelayEndpoint { host: endpoint.host.clone(), port: proxy.local_addr().unwrap().port() };
+        let upstream = (Ipv4Addr::LOCALHOST, endpoint.port);
+        let (first, registration_link) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut first = Some(first);
+            while let Ok((mut inbound, _)) = proxy.accept().await {
+                let link = tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+                if let Some(first) = first.take() {
+                    let _ = first.send(link);
+                }
+            }
+        });
+        let host_id = Uuid::new_v4();
+        let credential = RelayCredential::AccessKey([0x42; 32]);
+        let (listener, _udp) = desktop_listeners().await;
+        let (status, mut statuses) = watch::channel(0usize);
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: proxied,
+            credential: credential.clone(),
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                if state == RelayHostStatus::Online {
+                    status.send_modify(|count| *count += 1);
+                }
+            })),
+            on_peer_path: None,
+        });
+        statuses.wait_for(|count| *count == 1).await.unwrap();
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
+        config.udp_enabled = false;
+        let bridge = RelayViewerBridge::start(config).await.unwrap();
+        let mut viewer = bridge.connect_tcp().await.unwrap();
+        let (mut desktop, _) = listener.accept().await.unwrap();
+        viewer.write_all(b"before").await.unwrap();
+        let mut received = [0; 6];
+        desktop.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"before");
+
+        registration_link.await.unwrap().abort();
+        statuses.wait_for(|count| *count == 2).await.unwrap();
+        desktop.write_all(b"after!").await.unwrap();
+        viewer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"after!");
+        bridge.stop();
+        registration.stop();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(WAIT, async {
+        // Only the host's connections cross this proxy, which counts them and can cut them all.
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxied = RelayEndpoint { host: endpoint.host.clone(), port: proxy.local_addr().unwrap().port() };
+        let upstream = (Ipv4Addr::LOCALHOST, endpoint.port);
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (accepted, counted) = (links.clone(), opened.clone());
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = proxy.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                accepted.lock().unwrap().push(tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }));
+            }
+        });
+        let host_id = Uuid::new_v4();
+        let credential = RelayCredential::AccessKey([0x42; 32]);
+        let (listener, _udp) = desktop_listeners().await;
+        let (status, mut statuses) = watch::channel(0usize);
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: proxied,
+            credential: credential.clone(),
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                if state == RelayHostStatus::Online {
+                    status.send_modify(|count| *count += 1);
+                }
+            })),
+            on_peer_path: None,
+        });
+        statuses.wait_for(|count| *count == 1).await.unwrap();
+        // The node's info reply tells the viewer about sessions; the host learnt it when registering.
+        inspect_relay_node(&endpoint, &credential, &identity.pin(), None).await.unwrap();
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
+        config.udp_enabled = false;
+        let bridge = RelayViewerBridge::start(config).await.unwrap();
+        let mut circuits = Vec::new();
+        for _ in 0..2 {
+            let mut viewer = bridge.connect_tcp().await.unwrap();
+            let (mut desktop, _) = listener.accept().await.unwrap();
+            viewer.write_all(b"before").await.unwrap();
+            let mut received = [0; 6];
+            desktop.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"before");
+            circuits.push((viewer, desktop));
+        }
+        // The registration's own connection, a session for the first circuit and one for the circuit hinted as bulk.
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
+
+        for link in links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+        // More than one window, written while the host has no connection to the node.
+        let payload: Vec<u8> = (0..600_000u32).map(|index| (index % 251) as u8).collect();
+        for (viewer, desktop) in &mut circuits {
+            let sent = payload.clone();
+            let (mut reader, mut writer) = viewer.split();
+            let (_, echoed) = tokio::join!(
+                async {
+                    writer.write_all(&sent).await.unwrap();
+                },
+                async {
+                    let mut arrived = vec![0; payload.len()];
+                    desktop.read_exact(&mut arrived).await.unwrap();
+                    desktop.write_all(b"after!").await.unwrap();
+                    arrived
+                }
+            );
+            assert!(echoed == payload, "bytes were lost, repeated or reordered across the resume");
+            let mut received = [0; 6];
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"after!");
+        }
+        statuses.wait_for(|count| *count == 2).await.unwrap();
+        // One connection resumed each session; the new registration is a stream on the first.
+        assert_eq!(opened.load(Ordering::SeqCst), 5);
+        let mut viewer = bridge.connect_tcp().await.unwrap();
+        let (mut desktop, _) = listener.accept().await.unwrap();
+        viewer.write_all(b"again!").await.unwrap();
+        let mut received = [0; 6];
+        desktop.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"again!");
+        assert_eq!(opened.load(Ordering::SeqCst), 5);
+        bridge.stop();
+        registration.stop();
+        // Stopping releases the registration at once; the node would otherwise hold it for its grace.
+        let (status, mut statuses) = watch::channel(false);
+        let again = RelayHostRegistration::start(RelayHostConfig {
+            endpoint,
+            credential,
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                status.send_replace(state == RelayHostStatus::Online);
+            })),
+            on_peer_path: None,
+        });
+        timeout(Duration::from_secs(3), statuses.wait_for(|online| *online)).await.unwrap().unwrap();
+        again.stop();
+    })
+    .await
+    .unwrap();
 }

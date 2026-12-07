@@ -13,7 +13,7 @@ LATEST_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class NodeEnrollmentTests(unittest.TestCase):
-    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False):
+    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body=""):
         installer = directory / "install.sh"
         source = (ROOT / "server/deploy/enroll-node.sh").read_text()
         installer.write_text(source.replace("/var/lib/quietdesk-node-enrollment/$project",
@@ -32,6 +32,10 @@ case "$1 $2" in
         echo "$LATEST_IMAGE_ID" >"$FIXTURE/image-id"
         ;;
     'image inspect') cat "$FIXTURE/image-id" ;;
+    'rm -f') rm -f "$FIXTURE/container" ;;
+    'run --rm')
+        case "$*" in *usage.key*) cat >"$FIXTURE/usage.key" ;; esac
+        ;;
     'run -d')
         touch "$FIXTURE/container"
         echo 'Status: Downloaded newer image' >&2
@@ -79,6 +83,7 @@ case "$url" in
     */redeem)
         printf 'HTTP/2 %s\r\nx-quietdesk-enrollment-reason: %s\r\n\r\n' \
             "$REDEEM_STATUS" "$REDEEM_REASON" >"$headers"
+        [ -z "$REDEEM_BODY" ] || printf '%s\n' "$REDEEM_BODY" >"$out"
         printf '%s' "$REDEEM_STATUS"
         ;;
     *) exit 99 ;;
@@ -93,7 +98,7 @@ esac
         environment = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
                        "FIXTURE": str(directory), "TMPDIR": str(directory),
                        "REDEEM_STATUS": str(redeem_status), "HEALTHY": str(int(healthy)),
-                       "REDEEM_REASON": reason, "LATEST_IMAGE_ID": LATEST_IMAGE_ID}
+                       "REDEEM_REASON": reason, "REDEEM_BODY": redeem_body, "LATEST_IMAGE_ID": LATEST_IMAGE_ID}
         args = ["headscale", ADMIN, HEADSCALE]
         if relay:
             args = ["relay", ADMIN, "tls://192.0.2.1:7443", "r1", "fixture-issuer", "192.0.2.1", "7443"]
@@ -102,6 +107,8 @@ esac
                                 text=True, timeout=10)
         self.assertNotIn("fake-ticket", result.stderr + result.stdout)
         self.assertNotIn("fake-management-key", result.stderr + result.stdout)
+        if redeem_body:
+            self.assertNotIn(redeem_body, result.stderr + result.stdout)
         return result
 
     def test_relay_uses_pulled_image_for_both_containers_and_can_restart_offline(self):
@@ -125,6 +132,33 @@ esac
             calls = docker_log.read_text().splitlines()
             self.assertIn("start quietdesk-enrolled-relay-r1", calls)
             self.assertFalse(any(call.startswith(("pull ", "run ")) for call in calls))
+
+    def test_relay_installs_issued_usage_key_and_restarts_with_usage_reporting(self):
+        with tempfile.TemporaryDirectory() as fixture:
+            directory = Path(fixture)
+            usage_key = "5a" * 32
+            result = self.run_installer(directory, redeem_status=200, relay=True, redeem_body=usage_key)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((directory / "usage.key").read_text().strip(), usage_key)
+            calls = (directory / "docker-calls").read_text()
+            self.assertNotIn(usage_key, calls)
+            started = [call for call in calls.splitlines() if call.startswith("run -d ")]
+            self.assertEqual(len(started), 2)
+            self.assertNotIn("--usage-url", started[0])
+            self.assertIn(f" {LATEST_IMAGE_ID} --listen :7443 ", started[1])
+            self.assertIn(f"--usage-url {ADMIN}/api/v1/relay/usage "
+                          "--usage-key-file /var/lib/quietdesk-relay/usage.key", started[1])
+            self.assertIn("--ticket-issuer fixture-issuer --node-id r1 ", started[1])
+
+            # A run interrupted between removing and recreating the container resumes with the same image.
+            (directory / "container").unlink()
+            (directory / "registry-offline").touch()
+            (directory / "docker-calls").write_text("")
+            result = self.run_installer(directory, relay=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            resumed = [call for call in (directory / "docker-calls").read_text().splitlines() if call.startswith("run ")]
+            self.assertEqual(len(resumed), 1)
+            self.assertIn(f" {LATEST_IMAGE_ID} --listen :7443 ", resumed[0])
 
     def test_relay_pull_failure_stops_before_provisioning_or_redeeming(self):
         with tempfile.TemporaryDirectory() as fixture:

@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"quietdesk/account/wire"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/testheadscale"
@@ -80,11 +82,23 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	claim(failed, "relay", pin, http.StatusForbidden)
 	valid := ticket(relayMint, "/admin/relays", input)
 	claim(valid, "headscale", pin, http.StatusForbidden)
-	claim(valid, "relay", pin, http.StatusNoContent)
+	enrolled := anonymous.post(redeem, url.Values{"ticket": {valid}, "kind": {"relay"}, "credential": {pin}}, http.StatusOK)
+	if key, err := hex.DecodeString(strings.TrimSpace(enrolled.body)); err != nil || len(key) != 32 ||
+		enrolled.header.Get("Cache-Control") != "no-store" {
+		t.Fatal("enrolled relay did not privately receive its usage key")
+	}
 	claim(valid, "relay", pin, http.StatusForbidden)
 	node, err := f.service.Relay.Get(t.Context(), "rdocker")
-	if err != nil || node.State(f.clock()) != "ready" {
-		t.Fatal("healthy relay was not enabled")
+	if err != nil || node.State(f.clock()) != "ready" || !node.UsageConfigured {
+		t.Fatal("healthy relay was not enabled with usage reporting")
+	}
+	root.post(relayMint, url.Values{"name": {"Bad host"}, "address": {"tls://Relay.Example.com:7443"},
+		"csrf": {hidden(t, root.get("/admin/relays", http.StatusOK).body, "csrf")}}, http.StatusBadRequest)
+	ticket(relayMint, "/admin/relays", url.Values{"name": {"Named relay"}, "address": {"tls://relay.example.com:7443"}})
+	var generated string
+	if err := f.db.QueryRowContext(t.Context(), "SELECT node_id FROM docker_node_enrollments WHERE name='Named relay'").Scan(&generated); err != nil ||
+		!wire.ValidRelayNodeID(generated) || len(generated) != 11 {
+		t.Fatal("named relay without an ID did not receive a generated one")
 	}
 	headscaleTicket := ticket("/admin/node-enrollment/headscale", "/admin/networks",
 		url.Values{"name": {"Docker Headscale"}, "address": {"https://headscale.example"}})

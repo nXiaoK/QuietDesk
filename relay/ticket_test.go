@@ -102,7 +102,7 @@ func TestRelayTicketVectorsAndStatusScope(t *testing.T) {
 	f := newFixture(t, cfg)
 	host, viewer := vectors.Valid["host"], vectors.Valid["viewer"]
 	trusted := requestRelayInfo(t, f, Message{Ticket: &host, DeviceID: ticketHostDevice})
-	assertNodeMetadata(t, trusted, []string{"tcp", "info", "udp", "assist", "ticket"})
+	assertNodeMetadata(t, trusted, []string{"tcp", "info", "mux1", "udp", "assist", "udp2", "ticket", "retain"})
 	if trusted.DeviceOnline == nil || *trusted.DeviceOnline {
 		t.Fatal("authorized host status did not report offline")
 	}
@@ -268,7 +268,7 @@ func TestAccessOnlyFramingAndTicketFallback(t *testing.T) {
 	f := newFixture(t, Config{})
 	unusedTicket := "ignored by access-only node"
 	reply := requestRelayInfo(t, f, Message{AccessKey: f.access, Ticket: &unusedTicket})
-	assertNodeMetadata(t, reply, []string{"tcp", "info", "udp", "assist"})
+	assertNodeMetadata(t, reply, []string{"tcp", "info", "mux1", "udp", "assist", "udp2", "retain"})
 	var frame bytes.Buffer
 	write(t, &frame, Message{Op: "info", AccessKey: []byte{1, 2, 3}})
 	if string(frame.Bytes()[4:]) != `{"version":1,"op":"info","accessKey":"AQID"}` {

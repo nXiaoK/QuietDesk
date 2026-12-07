@@ -269,7 +269,8 @@ private enum RelayTicketChecks {
         try await echo(control, payload: [17, 88])
         try requireTicket(localHost.roles.read().contains(.control), "After QDPX EOF, QDPT did not reach account control on the same bridge")
         let first = sources.counts
-        try requireTicket(first.host == 3 && first.viewer == 3, "Ticket providers were not invoked for each registration, inspection and initial circuit")
+        try requireTicket(first.host == 4 && first.viewer == 4,
+                          "Ticket providers were not invoked for each registration, inspection, session and initial circuit: \(first)")
         print("PASS ticket registration, accept, real QDAX EOF and QDPT control survive on one bridge")
 
         try Data(String(start + 16).utf8).write(to: directory.appendingPathComponent("ticket-clock"), options: .atomic)
@@ -284,9 +285,10 @@ private enum RelayTicketChecks {
         defer { extra.close() }
         try await echo(extra, payload: [39, 91])
         let fresh = sources.counts
-        try requireTicket(fresh.host == first.host + 1 && fresh.viewer == first.viewer + 1
+        // Opened beside control, the circuit rides a second session on each side, which takes a ticket too.
+        try requireTicket(fresh.host == first.host + 2 && fresh.viewer == first.viewer + 2
                           && localHost.roles.read().contains(.bulk),
-                          "Fresh viewer and host tickets were not acquired for the new bulk circuit")
+                          "Fresh viewer and host tickets were not acquired for the new bulk circuit and its session: \(fresh)")
         sources.useWrongTarget()
         let rejected = try? await connect(bridgePort, key: token.pairingKey, role: .video)
         rejected?.close()

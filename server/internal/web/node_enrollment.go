@@ -47,12 +47,32 @@ func nodeEnrollmentInput(kind, id, name, address string) (nodeEnrollment, bool) 
 			endpoint.ForceQuery || endpoint.RawQuery != "" || strings.Contains(address, "#") {
 			return item, false
 		}
-		ip, err := netip.ParseAddr(endpoint.Hostname())
 		port, portErr := strconv.ParseUint(endpoint.Port(), 10, 16)
-		return item, wire.ValidRelayNodeID(id) && err == nil && ip.Zone() == "" && portErr == nil && port != 0
+		// An empty ID is replaced with a generated one when the ticket is minted.
+		return item, (id == "" || wire.ValidRelayNodeID(id)) && validRelayHost(endpoint.Hostname()) && portErr == nil && port != 0
 	default:
 		return item, false
 	}
+}
+
+// validRelayHost accepts an IP literal or a lowercase DNS name; the installer receives it as a shell argument.
+func validRelayHost(host string) bool {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Zone() == ""
+	}
+	labels := strings.Split(host, ".")
+	if len(host) > 253 || len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' ||
+			strings.ContainsFunc(label, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' }) {
+			return false
+		}
+	}
+	// A numeric last label would be an IPv4 literal that failed to parse.
+	last := labels[len(labels)-1]
+	return last[0] < '0' || last[0] > '9'
 }
 
 func (w *Web) nodeEnrollmentOrigin(ctx context.Context) (string, error) {
@@ -80,6 +100,9 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		return
 	}
 	token, err := auth.RandomToken()
+	if err == nil && item.Kind == "relay" && item.ID == "" {
+		item.ID, err = relay.NewNodeID()
+	}
 	if err != nil {
 		http.Error(response, "Cannot issue enrollment ticket", http.StatusServiceUnavailable)
 		return
@@ -194,13 +217,14 @@ func (w *Web) redeemNodeEnrollment(response http.ResponseWriter, request *http.R
 		http.Error(response, "Cannot redeem enrollment ticket", http.StatusServiceUnavailable)
 		return
 	}
+	var usageKey string
 	if item.Kind == "headscale" {
 		cfg := defaultInstance()
 		expiry := w.Clock.Now().Add(89 * 24 * time.Hour).Unix()
 		cfg.Name, cfg.ControlURL, cfg.APIKey, cfg.APIKeyExpiresAt = item.Name, item.Address, credential, &expiry
 		_, err = w.Lines.UpsertInstance(ctx, cfg, false)
 	} else {
-		err = w.Relay.Enroll(ctx, relay.Node{ID: item.ID, Name: item.Name, Address: item.Address, CertSHA256: &credential})
+		usageKey, err = w.Relay.Enroll(ctx, relay.Node{ID: item.ID, Name: item.Name, Address: item.Address, CertSHA256: &credential})
 	}
 	outcome := "success"
 	var detail map[string]any
@@ -222,7 +246,13 @@ func (w *Web) redeemNodeEnrollment(response http.ResponseWriter, request *http.R
 		http.Error(response, "Node did not pass enrollment: "+reason, http.StatusBadGateway)
 		return
 	}
-	response.WriteHeader(http.StatusNoContent)
+	if usageKey == "" {
+		response.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// The relay installer stores this one-time key so the node can report usage.
+	response.Header().Set("Cache-Control", "no-store")
+	nodeAsset(response, usageKey+"\n")
 }
 
 func nodeEnrollmentFailure(kind string, err error) string {

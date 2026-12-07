@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	relay "quietdesk/relay"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -104,15 +105,24 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 		return err
 	}
 	defer listener.Close()
-	udp, err := net.ListenPacket("udp", listener.Addr().String())
+	// Only Linux spreads the flows of a shared port across its sockets.
+	shards := 1
+	if runtime.GOOS == "linux" {
+		shards = min(runtime.NumCPU(), 8)
+	}
+	sockets, err := relay.ListenDatagrams(listener.Addr().String(), shards)
 	if err != nil {
 		return err
 	}
-	defer udp.Close()
+	for _, socket := range sockets {
+		defer socket.Close()
+		if udpConn, ok := socket.(*net.UDPConn); ok {
+			_ = udpConn.SetReadBuffer(4 << 20)
+			_ = udpConn.SetWriteBuffer(4 << 20)
+		}
+	}
 	var probeUDP net.PacketConn
-	if udpConn, ok := udp.(*net.UDPConn); ok {
-		_ = udpConn.SetReadBuffer(4 << 20)
-		_ = udpConn.SetWriteBuffer(4 << 20)
+	if udpConn, ok := sockets[0].(*net.UDPConn); ok {
 		probeAddress := *udpConn.LocalAddr().(*net.UDPAddr)
 		if probeAddress.Port < 65535 {
 			probeAddress.Port++
@@ -149,5 +159,5 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 	}
 	go func() { <-ctx.Done(); server.Close() }()
 	fmt.Fprintln(os.Stdout, "QuietDesk relay listening on", listener.Addr())
-	return server.ServeWithProbe(listener, udp, probeUDP)
+	return server.ServeDatagrams(listener, sockets, probeUDP)
 }

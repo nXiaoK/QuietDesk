@@ -68,7 +68,7 @@ private func relayPacket(_ sequence: UInt32, idr: Bool, payloadBytes: Int = 2) -
 private func exerciseNodeInspection(_ fixture: Fixture) throws {
     let certificate = try RelayNodeCertificate(data: fixture.authorities[0])
     let endpoint = try fixture.endpoint, deviceID = UUID()
-    let expectedCapabilities: Set<String> = ["tcp", "info", "udp", "assist"]
+    let expectedCapabilities: Set<String> = ["tcp", "info", "udp", "assist", "udp2", "retain", "mux1"]
     func inspect(target: UUID?, accessKey: Data) throws -> RelayNodeInspector.Info {
         let completed = DispatchSemaphore(value: 0)
         let result = RelayBox<Result<RelayNodeInspector.Info, Error>?>(nil)
@@ -663,6 +663,103 @@ private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
     try requireRelay(error.read() as? RelayServiceError == expected, "Node failure was misclassified")
 }
 
+/// The host reaches the node through a proxy that can cut its connections; the viewer connects directly.
+private func exerciseSessionResume(_ fixture: Fixture) throws {
+    let queue = DispatchQueue(label: "checks.relay.session-resume")
+    let proxy = try RelayOpaqueProxy(target: fixture.endpoint.port)
+    let listening = DispatchSemaphore(value: 0)
+    proxy.onReady = { listening.signal() }
+    proxy.start(); defer { proxy.stop() }
+    try waitRelay(listening, "Session proxy did not start")
+    let endpoint = try RelayEndpoint(address: "tls://127.0.0.1:\(proxy.port!)")
+    let certificate = try RelayNodeCertificate(data: fixture.authorities[0])
+
+    // The desktop side of each circuit keeps what it receives and answers once the payload is complete.
+    let payload = Data((0..<600_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) })
+    let desktops = RelayBox<[NWConnection]>([]), arrived = RelayBox<[Data]>([])
+    let greeted = DispatchSemaphore(value: 0), answered = DispatchSemaphore(value: 0)
+    let parameters = NWParameters.tcp
+    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+    let listener = try NWListener(using: parameters)
+    let bound = DispatchSemaphore(value: 0)
+    listener.stateUpdateHandler = { if case .ready = $0 { bound.signal() } }
+    listener.newConnectionHandler = { connection in
+        var slot = 0
+        desktops.update { $0.append(connection) }
+        arrived.update { $0.append(Data()); slot = $0.count - 1 }
+        let index = slot
+        func read() {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, error in
+                guard error == nil, let data, !data.isEmpty else { return }
+                var total = 0
+                arrived.update { $0[index].append(data); total = $0[index].count }
+                if total == 6 { greeted.signal() }
+                if total == 6 + payload.count {
+                    connection.send(content: Data("after!".utf8), completion: .contentProcessed { _ in })
+                }
+                read()
+            }
+        }
+        connection.start(queue: queue); read()
+    }
+    listener.start(queue: queue); defer { listener.cancel(); desktops.read().forEach { $0.cancel() } }
+    try waitRelay(bound, "Session desktop listener did not bind")
+
+    let device = UUID(), online = DispatchSemaphore(value: 0), ownerKey = try PairingKey.generate().data
+    let host = try RelayHostRegistration(endpoint: endpoint, accessKey: fixture.accessKey, deviceID: device,
+        ownerKey: ownerKey, localPort: listener.port!.rawValue, trustedCertificate: certificate)
+    host.onStatus = { if case .online = $0 { online.signal() } }
+    host.start(); defer { host.stop() }
+    try waitRelay(online, "Session host did not register")
+
+    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: device,
+        udpEnabled: false, trustedCertificate: certificate)
+    let ready = DispatchSemaphore(value: 0), bridgePort = RelayBox<UInt16>(0)
+    bridge.onReady = { port in bridgePort.update { $0 = port }; ready.signal() }
+    bridge.start(); defer { bridge.stop() }
+    try waitRelay(ready, "Session bridge did not bind")
+
+    var viewers: [NWConnection] = []
+    defer { viewers.forEach { $0.cancel() } }
+    for _ in 0..<2 {
+        let viewer = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: bridgePort.read())!, using: .tcp)
+        viewer.start(queue: queue); viewers.append(viewer)
+        viewer.send(content: Data("before".utf8), completion: .contentProcessed { _ in })
+        try waitRelay(greeted, "A circuit accepted on the session carried no data")
+    }
+    // The registration's own connection, a session for the first circuit and one for the circuit hinted as bulk.
+    try requireRelay(proxy.acceptedConnections == 3, "The bulk circuit did not get a session of its own: \(proxy.acceptedConnections)")
+
+    proxy.cut()
+    for viewer in viewers {
+        // More than one window, written while the host has no connection to the node.
+        viewer.send(content: payload, completion: .contentProcessed { _ in })
+        var reply = Data()
+        func read() {
+            viewer.receive(minimumIncompleteLength: 1, maximumLength: 64) { data, _, _, error in
+                guard error == nil, let data else { return }
+                reply.append(data)
+                if reply.count >= 6 { answered.signal() } else { read() }
+            }
+        }
+        read()
+    }
+    for _ in viewers { try waitRelay(answered, "A circuit did not survive the cut connection", seconds: 20) }
+    try requireRelay(arrived.read().allSatisfy { Data($0.dropFirst(6)) == payload }, "Bytes were lost, repeated or reordered across the resume")
+    try waitRelay(online, "Session host did not register again", seconds: 20)
+    // One connection resumed each session; the new registration is a stream on the first.
+    try requireRelay(proxy.acceptedConnections == 5, "Recovery opened \(proxy.acceptedConnections - 3) connections instead of two")
+
+    // Stopping releases the registration at once; the node would otherwise hold it for its grace.
+    host.stop()
+    let again = try RelayHostRegistration(endpoint: endpoint, accessKey: fixture.accessKey, deviceID: device,
+        ownerKey: ownerKey, localPort: listener.port!.rawValue, trustedCertificate: certificate)
+    let restarted = DispatchSemaphore(value: 0)
+    again.onStatus = { if case .online = $0 { restarted.signal() } }
+    again.start(); defer { again.stop() }
+    try waitRelay(restarted, "A stopped host kept its registration on the node", seconds: 4)
+}
+
 #if !RELAY_TICKET_CHECKS
 @main private struct RelayInteropChecks {
     static func main() {
@@ -693,6 +790,9 @@ private func rejectedRelay(_ fixture: Fixture, wrongKey: Bool) throws {
             } else {
             run("Authenticated relay inspection reads node version and capabilities and follows device registration") {
                 try exerciseNodeInspection(fixture)
+            }
+            run("A host's requests share one session that resumes on a new connection without losing bytes") {
+                try exerciseSessionResume(fixture)
             }
             run("A stalled relay reader gets bounded grace without losing its missing-response timeout") {
                 let queue = DispatchQueue(label: "checks.relay.stalled-read")

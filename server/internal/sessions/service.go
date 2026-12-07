@@ -92,7 +92,7 @@ func (s *Service) readyRelay(ctx context.Context, tx *sql.Tx, online presence.On
 	if online.Relay == nil || !online.Relay.Online {
 		return relay.Node{}, sql.ErrNoRows
 	}
-	return s.Relay.Ready(ctx, tx, online.Relay.Node)
+	return s.Relay.Ready(ctx, tx, online.Relay.Node, "")
 }
 
 func (s *Service) Create(ctx context.Context, actor auth.Actor, target int) (wire.SessionOffer, error) {

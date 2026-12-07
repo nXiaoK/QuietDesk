@@ -199,6 +199,10 @@ func TestUsageReporterRetainsCumulativeDataAfterFailedPush(t *testing.T) {
 		defer received.Unlock()
 		data, err := io.ReadAll(req.Body)
 		auth, authErr := ReadUsageAuth(req.Header)
+		if req.URL.Path == HeartbeatPath {
+			io.WriteString(w, `{"ok":true}`)
+			return
+		}
 		report, reportErr := DecodeUsageReport(data, auth)
 		if err != nil || authErr != nil || !auth.ValidAt(time.Now()) || !auth.Verify(cfg.UsageKey, data) || reportErr != nil || len(report.Records) != 1 {
 			t.Error("unverifiable usage report")
@@ -240,5 +244,51 @@ func TestUsageReporterRetainsCumulativeDataAfterFailedPush(t *testing.T) {
 	}
 	if attempts.Load() != 2 {
 		t.Fatal("cumulative snapshot was not delivered exactly twice")
+	}
+}
+
+func TestHeartbeatReportsLoadAndAnnouncesShutdown(t *testing.T) {
+	cfg, host, _ := testMeterTickets(t, 0, true)
+	cfg.UsageKey = randomKey(t)
+	beats := make(chan Heartbeat, 8)
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		data, err := io.ReadAll(req.Body)
+		auth, authErr := ReadUsageAuth(req.Header)
+		if req.URL.Path != HeartbeatPath {
+			io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		beat, beatErr := DecodeHeartbeat(data)
+		if err != nil || authErr != nil || !auth.ValidAt(time.Now()) || !auth.VerifyHeartbeat(cfg.UsageKey, data) ||
+			auth.Verify(cfg.UsageKey, data) || beatErr != nil {
+			t.Error("unverifiable heartbeat")
+			http.Error(w, "bad envelope", http.StatusBadRequest)
+			return
+		}
+		beats <- beat
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(receiver.Close)
+	cfg.UsageURL, cfg.usageClient = receiver.URL+UsagePath, receiver.Client()
+	f := newFixture(t, cfg)
+	registerMeterHost(t, f, host)
+	if err := f.server.reporter.heartbeat(context.Background(), f.server.Snapshot(), false); err != nil {
+		t.Fatal(err)
+	}
+	if beat := <-beats; beat.Devices != 1 || beat.Tunnels != 0 || beat.Draining {
+		t.Fatalf("heartbeat reported %+v for one registered host", beat)
+	}
+	if err := f.server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case beat := <-beats:
+			if beat.Draining {
+				return
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a closing node did not announce that it is draining")
+		}
 	}
 }

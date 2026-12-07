@@ -31,7 +31,10 @@ public final class RelayTLSChannel: @unchecked Sendable {
     public var onReady: (() -> Void)?
     public var onClose: ((Error) -> Void)?
     public let queue: DispatchQueue
-    private let connection: NWConnection
+    private let connection: NWConnection?
+    /// Set instead of `connection` when the channel is one stream of a multiplexed session.
+    private let stream: RelayMuxStream?
+    private let endpoint: RelayEndpoint?
     private let usesProxy: Bool
     private var started = false
     private var ready = false
@@ -67,7 +70,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
 
     public init(endpoint: RelayEndpoint, queue: DispatchQueue, certificateAuthorities: [Data] = [],
                 trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil) throws {
-        self.queue = queue
+        self.queue = queue; self.endpoint = endpoint; stream = nil
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
@@ -116,6 +119,28 @@ public final class RelayTLSChannel: @unchecked Sendable {
         connection = NWConnection(to: upstream, using: parameters)
     }
 
+    init(stream: RelayMuxStream, queue: DispatchQueue) {
+        self.queue = queue; self.stream = stream; connection = nil; endpoint = nil; usesProxy = false
+    }
+
+    var multiplexed: Bool { stream != nil }
+    private var transportFailure: Error { stream?.failure ?? RelayTransportError.network }
+
+    private func transportSend(_ data: Data, completion: @escaping (Bool) -> Void) {
+        if let stream { stream.send(data, completion: completion) }
+        else { connection?.send(content: data, completion: .contentProcessed { completion($0 == nil) }) }
+    }
+
+    /// Completes with received bytes and whether they are the last, or nil when the transport failed or ended.
+    private func transportReceive(maximumLength: Int, completion: @escaping (Data?, Bool) -> Void) {
+        if let stream { stream.receive(maximumLength: maximumLength) { completion($0, false) } }
+        else {
+            connection?.receive(minimumIncompleteLength: 1, maximumLength: maximumLength) { data, _, ended, error in
+                completion(error == nil ? data : nil, ended)
+            }
+        }
+    }
+
     private func connectionFailure(_ error: NWError) -> Error {
         let failure = Self.failure(for: error)
         if usesProxy, failure == .network, !ready { return OutboundProxy.Failure(transportError: error) }
@@ -126,6 +151,10 @@ public final class RelayTLSChannel: @unchecked Sendable {
         queue.async { [self] in
             guard !started, !closed else { return }
             started = true
+            guard let connection else {
+                // The session carries the stream; requests wait in it until the session is up.
+                ready = true; onReady?(); return
+            }
             let id = UUID(); handshakeID = id
             handshakeDeadline = SessionClock.uptime + 10
             handshakeGrace = LocalSchedulingGrace()
@@ -215,6 +244,26 @@ public final class RelayTLSChannel: @unchecked Sendable {
         catch { queue.async { [weak self] in completion(false); self?.finish(error) } }
     }
 
+    /// Raw bytes after the message exchange, for a session's frames.
+    func sendRaw(_ data: Data, completion: @escaping (Bool) -> Void) { sendBytes(data, completion: completion) }
+
+    func receiveRaw(_ handler: @escaping (Data) -> Void) {
+        queue.async { [self] in
+            guard ready, !closed, !raw, readID == nil else { finish(RelayServiceError.invalid); return }
+            raw = true
+            receiveRawBytes(handler)
+        }
+    }
+
+    private func receiveRawBytes(_ handler: @escaping (Data) -> Void) {
+        transportReceive(maximumLength: 65_536) { [weak self] data, ended in
+            guard let self, !self.closed else { return }
+            guard let data, !data.isEmpty else { self.finish(RelayTransportError.network); return }
+            handler(data)
+            if ended { self.finish(RelayTransportError.network) } else { self.receiveRawBytes(handler) }
+        }
+    }
+
     private func sendBytes(_ data: Data, completion: @escaping (Bool) -> Void) {
         let accepted = credit.withLock { () -> Bool in
             guard !creditClosed, !data.isEmpty, data.count <= 65_536,
@@ -229,12 +278,12 @@ public final class RelayTLSChannel: @unchecked Sendable {
             guard ready, !closed else { credit.withLock { reservedBytes -= data.count }; completion(false); return }
             let id = UUID()
             sends[id] = (data.count, completion)
-            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            transportSend(data) { [weak self] sent in
                 guard let self, let pending = self.sends.removeValue(forKey: id) else { return }
                 self.credit.withLock { self.reservedBytes -= pending.bytes }
-                pending.complete(error == nil && !self.closed)
-                if error != nil { self.finish(RelayTransportError.network) }
-            })
+                pending.complete(sent && !self.closed)
+                if !sent { self.finish(self.transportFailure) }
+            }
         }
     }
 
@@ -256,6 +305,9 @@ public final class RelayTLSChannel: @unchecked Sendable {
                         guard let self, self.readID == id else { return }
                         do {
                             let message = try RelayMessage.decode(body)
+                            if let endpoint = self.endpoint, message.capabilities?.contains("mux1") == true {
+                                RelayMuxSupport.remember(endpoint)
+                            }
                             let callback = self.readCompletion; self.readCompletion = nil; self.readID = nil; self.readDeadline = 0
                             callback?(.success(message))
                         } catch { self.finish(RelayServiceError.invalid) }
@@ -282,9 +334,9 @@ public final class RelayTLSChannel: @unchecked Sendable {
 
     private func readExactly(_ count: Int, id: UUID, data: Data = Data(), completion: @escaping (Data) -> Void) {
         guard readID == id, !closed else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: count - data.count) { [weak self] part, _, ended, error in
+        transportReceive(maximumLength: count - data.count) { [weak self] part, ended in
             guard let self, self.readID == id, !self.closed else { return }
-            guard error == nil, let part, !part.isEmpty else { self.finish(RelayTransportError.network); return }
+            guard let part, !part.isEmpty else { self.finish(self.transportFailure); return }
             var received = data; received.append(part)
             if received.count == count { completion(received) }
             else if ended { self.finish(RelayTransportError.network) }
@@ -302,9 +354,9 @@ public final class RelayTLSChannel: @unchecked Sendable {
 
     private func receiveRemoteBytes() {
         guard !closed, let local else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { [weak self] data, _, ended, error in
+        transportReceive(maximumLength: 32_768) { [weak self] data, ended in
             guard let self, !self.closed else { return }
-            guard error == nil, let data, !data.isEmpty else { self.finish(RelayTransportError.network); return }
+            guard let data, !data.isEmpty else { self.finish(RelayTransportError.network); return }
             local.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self, !self.closed else { return }
                 if error != nil || ended { self.finish(RelayTransportError.network) }
@@ -333,7 +385,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
         closed = true; ready = false; handshakeID = nil; handshakeDeadline = 0; readID = nil; readDeadline = 0
         ticketRequest?.cancel(); ticketRequest = nil
         credit.withLock { creditClosed = true }
-        connection.stateUpdateHandler = nil; connection.cancel()
+        connection?.stateUpdateHandler = nil; connection?.cancel(); stream?.cancel()
         local?.stateUpdateHandler = nil; local?.cancel(); local = nil
         let callback = readCompletion; readCompletion = nil
         let pending = Array(sends.values); sends.removeAll()
@@ -342,5 +394,9 @@ public final class RelayTLSChannel: @unchecked Sendable {
         callback?(.failure(error)); closedCallback?(error)
     }
 
-    deinit { ticketRequest?.cancel(); connection.cancel(); local?.cancel() }
+    deinit {
+        ticketRequest?.cancel(); connection?.cancel(); local?.cancel()
+        // A channel dropped without close() must not keep its stream's place in the session.
+        if let stream { queue.async { stream.cancel() } }
+    }
 }

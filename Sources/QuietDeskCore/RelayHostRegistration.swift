@@ -69,12 +69,26 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
+    /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
+    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+        [endpoint, queue, authorities, trustedCertificate, leafPin] in
+        try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                            trustedCertificate: trustedCertificate, leafPin: leafPin)
+    }
     private let queue: DispatchQueue
     private var channel: RelayTLSChannel?
     private var heartbeat: DispatchSourceTimer?
     private var registration: String?
     private var registeredWithAssist = false
     private var relayAdvertisesAssist = false
+    private var relayShortDatagrams = false
+    // A node advertising "retain" keeps established circuits and leases while this host registers again.
+    private var relayRetains = false
+    private var retained: DispatchWorkItem?
+    private var retryPending = false
+    private var lastReceived = DispatchTime.now()
+    private var pathMonitor: NWPathMonitor?
+    private var pathSeen = false
     private var started = false
     private var stopped = false
     private var generation = UUID()
@@ -194,16 +208,44 @@ public final class RelayHostRegistration: @unchecked Sendable {
     }
 
     public func start() {
-        queue.async { [self] in guard !started, !stopped else { return }; started = true; connect() }
+        queue.async { [self] in guard !started, !stopped else { return }; started = true; connect(); monitorPath() }
+    }
+
+    private static let retainGrace: TimeInterval = 30
+
+    private func monitorPath() {
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard let self, let monitor, self.pathMonitor === monitor, !self.stopped else { return }
+            guard self.pathSeen else { self.pathSeen = true; return }
+            guard path.status == .satisfied else { return }
+            self.link.networkChanged()
+            if let connection = self.channel {
+                // A registration bound to the previous network is found within seconds instead of at the idle timeout.
+                guard self.registration != nil, !connection.multiplexed else { return }
+                let sent = DispatchTime.now()
+                connection.send(RelayMessage(.ping))
+                self.queue.asyncAfter(deadline: .now() + 3) { [weak self, weak connection] in
+                    guard let self, let connection, self.channel === connection, self.lastReceived < sent else { return }
+                    self.disconnected(RelayTransportError.timeout, channel: connection)
+                }
+            } else if self.retryPending {
+                self.retryPending = false; self.retry.reset(); self.generation = UUID()
+                self.connect()
+            }
+        }
+        monitor.start(queue: queue)
     }
 
     private func connect() {
         guard !stopped, channel == nil else { return }
+        retryPending = false
         let token = UUID(); generation = token
         onStatus?(.connecting)
         do {
-            let connection = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                                 trustedCertificate: trustedCertificate, leafPin: leafPin)
+            let connection = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                   trustedCertificate: trustedCertificate, leafPin: leafPin)
             channel = connection
             connection.onReady = { [weak self, weak connection] in
                 guard let self, let connection, self.channel === connection, !self.stopped else { return }
@@ -222,12 +264,24 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         self.registration = registration
                         self.registeredWithAssist = requestedAssist
                         self.relayAdvertisesAssist = message.capabilities?.contains("assist") == true
+                        self.relayShortDatagrams = message.capabilities?.contains("udp2") == true
+                        self.relayRetains = message.capabilities?.contains("retain") == true
+                        if let pending = self.retained {
+                            pending.cancel(); self.retained = nil
+                            if !self.relayRetains { self.closeRoutes() }
+                        }
+                        self.lastReceived = .now()
                         if self.reregisterIfIdle() { return }
                         self.onServerInfo?(message.serverVersion, message.capabilities ?? [])
                         self.onStatus?(.online)
                         let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                        timer.schedule(deadline: .now() + 15, repeating: 15)
-                        timer.setEventHandler { [weak connection] in connection?.send(RelayMessage(.ping)) }
+                        timer.schedule(deadline: .now() + 5, repeating: 5)
+                        timer.setEventHandler { [weak self, weak connection] in
+                            guard let self, let connection, self.channel === connection else { return }
+                            // A session watches its own transport and resumes it; its stream ends only when that fails.
+                            if !connection.multiplexed, self.lastReceived + 12 < .now() { self.disconnected(RelayTransportError.timeout, channel: connection); return }
+                            connection.send(RelayMessage(.ping))
+                        }
                         self.heartbeat = timer; timer.resume()
                         self.readNext(connection)
                         self.queue.asyncAfter(deadline: .now() + 30) { [weak self, weak connection] in
@@ -253,14 +307,16 @@ public final class RelayHostRegistration: @unchecked Sendable {
             guard let self, let connection, self.channel === connection, !self.stopped else { return }
             do {
                 let message = try result.get()
+                self.lastReceived = .now()
                 switch message.op {
                 case .pong: break
                 case .incoming:
                     guard let circuit = message.circuitID, let registration = self.registration else { throw RelayServiceError.invalid }
                     if self.forwarders.count < 16 {
                         let id = UUID()
-                        let channel = try RelayTLSChannel(endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
-                                                          trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
+                        let channel = try self.link.channel(bulk: message.bulk == true) ?? RelayTLSChannel(
+                            endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
+                            trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
                         let local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.localPort)!, using: .tcp)
                         let forwarder = RelayTCPForwarder(local: local, channel: channel,
                             request: RelayMessage(.accept, deviceID: self.deviceID, registration: registration, circuitID: circuit),
@@ -283,12 +339,13 @@ public final class RelayHostRegistration: @unchecked Sendable {
                     if self.routes.count < 4, self.routes[id] == nil {
                         let route = try HostDatagramRoute(message: message, endpoint: self.endpoint, localPort: self.localPort, queue: self.queue,
                                                           mode: self.peerAssist, counter: self.peerTraffic,
-                                                          interfaceCandidates: self.peerInterfaceCandidates)
+                                                          interfaceCandidates: self.peerInterfaceCandidates,
+                                                          shortDatagrams: self.relayShortDatagrams)
                         self.routes[id] = route
                         if message.assist == true {
                             route.pipe.onConsent = { [weak self, weak connection] candidates in
-                                guard let self, let connection, self.channel === connection else { return }
-                                connection.send(RelayMessage(.assist, datagramID: id, candidates: candidates))
+                                guard let self, self.registration != nil else { return }
+                                self.channel?.send(RelayMessage(.assist, datagramID: id, candidates: candidates))
                             }
                         }
                         route.pipe.onDirectCandidates = { [weak self, weak route] id, candidates in
@@ -342,12 +399,25 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private func disconnected(_ error: Error, channel connection: RelayTLSChannel) {
         guard channel === connection else { return }
         generation = UUID()
+        let mayRetry = (error as? RelayServiceError)?.retryable ?? (error as? RelayTransportError)?.retryable ?? (error as? OutboundProxy.Failure)?.retryable ?? false
+        let retains = relayRetains && mayRetry && !stopped && !(forwarders.isEmpty && routes.isEmpty)
         closeRegistrationChannel()
-        closeRoutes()
+        if !retains {
+            retained?.cancel(); retained = nil
+            closeRoutes()
+        } else if retained == nil {
+            let expiry = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.retained = nil
+                if self.registration == nil { self.closeRoutes() }
+            }
+            retained = expiry
+            queue.asyncAfter(deadline: .now() + Self.retainGrace, execute: expiry)
+        }
         guard !stopped else { return }
         onStatus?(.failed(error))
-        let mayRetry = (error as? RelayServiceError)?.retryable ?? (error as? RelayTransportError)?.retryable ?? (error as? OutboundProxy.Failure)?.retryable ?? false
         guard mayRetry else { return }
+        retryPending = true
         let delay = retry.next(), token = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.generation == token, !self.stopped else { return }; self.connect()
@@ -362,6 +432,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
     }
 
     private func closeRoutes() {
+        retained?.cancel(); retained = nil
         selectPeerPathRoute(nil)
         let forwards = Array(forwarders.values); forwarders.removeAll()
         let datagrams = Array(routes.values); routes.removeAll()
@@ -374,12 +445,14 @@ public final class RelayHostRegistration: @unchecked Sendable {
     public func stop() {
         queue.async { [self] in
             guard !stopped else { return }; stopped = true; generation = UUID()
+            pathMonitor?.cancel(); pathMonitor = nil
             closeRegistrationChannel()
             closeRoutes()
+            link.close()
         }
     }
 
-    deinit { heartbeat?.cancel(); channel?.close() }
+    deinit { heartbeat?.cancel(); pathMonitor?.cancel(); channel?.close() }
 }
 
 private final class HostDatagramRoute {
@@ -395,7 +468,8 @@ private final class HostDatagramRoute {
     private var registeredLocalPort: UInt16?
 
     init(message: RelayMessage, endpoint: RelayEndpoint, localPort: UInt16, queue: DispatchQueue,
-         mode: RelayPeerAssistMode, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool) throws {
+         mode: RelayPeerAssistMode, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool,
+         shortDatagrams: Bool) throws {
         guard let id = message.datagramID, let key = message.datagramKey, message.udpPort != nil else { throw RelayServiceError.invalid }
         self.queue = queue
         let serverAssistSupported = message.assist == true
@@ -403,7 +477,8 @@ private final class HostDatagramRoute {
         pipe = try RelayAssistedPipe(endpoint: endpoint, id: id, key: key, side: 1, mode: mode, queue: queue,
                                      counter: counter,
                                      probePort: serverAssistSupported ? message.probePort(relativeTo: endpoint) : nil,
-                                     interfaceCandidates: interfaceCandidates, serverAssistSupported: serverAssistSupported)
+                                     interfaceCandidates: interfaceCandidates, serverAssistSupported: serverAssistSupported,
+                                     shortDatagrams: shortDatagrams)
         let parameters = NWParameters.udp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: localPort)!, using: parameters)

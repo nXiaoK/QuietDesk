@@ -145,6 +145,23 @@ func runRelayProtocolChecks() {
             _ = try RelayMessage(.register, ticket: accepted, deviceID: target).framed()
         }
     }
+    run("Short relay datagrams match the server wire vector and reject every modified byte") {
+        let key = Data(count: 32), id = Data(count: 15) + [7]
+        let packet = try RelayDatagram(side: 1, downstream: true, sequence: 0x0102_0304_0506, id: id, payload: Data([0, 128, 255]), short: true)
+        let encoded = try packet.encode(key: key)
+        try check(encoded.map { String(format: "%02x", $0) }.joined() == "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1",
+                  "Client/server short datagram contract diverged")
+        let decoded = try RelayDatagram.decode(encoded, key: key)
+        try check(decoded.short && decoded.id == id && decoded.sequence == packet.sequence && decoded.downstream && decoded.side == 1
+                  && decoded.payload == packet.payload, "Short datagram metadata changed")
+        for index in encoded.indices {
+            var changed = encoded; changed[index] ^= 0x10
+            try check((try? RelayDatagram.decode(changed, key: key)) == nil, "A modified short datagram was accepted at byte \(index)")
+        }
+        try rejects("A short datagram cannot carry a sequence beyond 48 bits") {
+            _ = try RelayDatagram(side: 0, sequence: 1 << 48, id: id, payload: Data(), short: true)
+        }
+    }
     run("Relay datagrams match the server wire vector and reject every modified byte") {
         let key = Data(0..<32), id = Data(0..<16)
         let packet = try RelayDatagram(side: 1, downstream: true, sequence: 17, id: id, payload: Data([0, 128, 255]))

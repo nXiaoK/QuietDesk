@@ -1,8 +1,8 @@
 {{define "relay-state"}}
-{{if eq .State "ready"}}可用{{else if eq .State "disabled"}}已停用{{else if eq .State "unchecked"}}待探测{{else if eq .State "stale"}}探测已过期{{else if eq .State "no-ticket"}}未报告票据支持{{else}}探测失败，票据支持未确认{{end}}
+{{if eq .State "ready"}}可用{{else if eq .State "draining"}}正在下线{{else if eq .State "disabled"}}已停用{{else if eq .State "unchecked"}}待探测{{else if eq .State "stale"}}探测已过期{{else if eq .State "no-ticket"}}未报告票据支持{{else}}探测失败，票据支持未确认{{end}}
 {{end}}
 
-{{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
+{{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale") (eq .State "draining")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
 
 {{define "relays"}}{{$d:=.Data}}
 {{if $d.Super}}{{template "relay-docker-enrollment" .}}{{end}}
@@ -29,6 +29,7 @@
 <td>{{template "relay-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
 {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
 {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
+{{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}
 {{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
 {{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}</td>
 <td class="cmd-cell"><div class="cmd-inline"><textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="1" wrap="off">{{.Command}}</textarea><button class="secondary btn-sm" type="button" data-copy="relay-flags-{{.ID}}">复制参数</button><small class="badge badge-neutral copy-status" role="status"></small></div></td>

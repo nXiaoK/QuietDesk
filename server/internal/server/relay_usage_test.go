@@ -241,3 +241,106 @@ func TestRelayUsageWebShowsSecretOnceAndAccountOverrides(t *testing.T) {
 		t.Fatal("personal usage view did not show today's bytes and effective limit")
 	}
 }
+
+func postHeartbeat(t *testing.T, f *fixture, node, label string, beat protocol.Heartbeat, nonce string, key []byte, expected int) {
+	t.Helper()
+	body, err := json.Marshal(beat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, f.test.URL+protocol.HeartbeatPath, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := strconv.FormatInt(f.clock().Unix(), 10)
+	digest := sha256.Sum256(body)
+	mac := hmac.New(sha256.New, key)
+	io.WriteString(mac, label+"\n"+node+"\n"+at+"\n"+nonce+"\n"+hex.EncodeToString(digest[:]))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-QD-Relay-Node", node)
+	req.Header.Set("X-QD-Relay-Time", at)
+	req.Header.Set("X-QD-Relay-Nonce", nonce)
+	req.Header.Set("X-QD-Relay-Auth", wire.EncodeB64U(mac.Sum(nil)))
+	response, err := f.test.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != expected {
+		t.Fatalf("heartbeat returned %d, expected %d", response.StatusCode, expected)
+	}
+}
+
+func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC).Unix())
+	const label = "QuietDesk relay heartbeat v1"
+	keys := map[string][]byte{}
+	for _, id := range []string{"ra", "rb"} {
+		_, text, err := f.service.Relay.Register(t.Context(), relay.Node{ID: id, Name: id, Address: "tls://relay.example:7443", Enabled: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[id], _ = hex.DecodeString(text)
+		health, _ := json.Marshal(relay.Health{CheckedAt: f.clock().Unix(), Ticket: true, Info: true})
+		if _, err := f.db.Exec("UPDATE relay_nodes SET health_json=? WHERE id=?", string(health), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	boot := reportNonce(t)
+	share := func() (first, second int) {
+		t.Helper()
+		for i := range 400 {
+			node, err := f.service.Relay.Ready(t.Context(), f.db, "", "host-"+strconv.Itoa(i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node.ID == "ra" {
+				first++
+			} else {
+				second++
+			}
+		}
+		return
+	}
+	if first, second := share(); first < 150 || second < 150 {
+		t.Fatalf("idle nodes split 400 hosts %d to %d", first, second)
+	}
+
+	busy := protocol.Heartbeat{Version: 1, Boot: boot, Devices: 400, Tunnels: 240}
+	postHeartbeat(t, f, "ra", label, busy, reportNonce(t), keys["rb"], http.StatusUnauthorized)
+	postHeartbeat(t, f, "ra", "QuietDesk relay usage v1", busy, reportNonce(t), keys["ra"], http.StatusUnauthorized)
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, Devices: -1}, reportNonce(t), keys["ra"], http.StatusBadRequest)
+	if first, second := share(); first < 150 || second < 150 {
+		t.Fatal("a rejected heartbeat changed node selection")
+	}
+	nonce := reportNonce(t)
+	postHeartbeat(t, f, "ra", label, busy, nonce, keys["ra"], http.StatusOK)
+	postHeartbeat(t, f, "ra", label, busy, nonce, keys["ra"], http.StatusConflict)
+	postHeartbeat(t, f, "rb", label, protocol.Heartbeat{Version: 1, Boot: boot}, reportNonce(t), keys["rb"], http.StatusOK)
+	// 640 reported devices and tunnels leave ra a 1/11 share against an idle rb.
+	if first, _ := share(); first < 10 || first > 80 {
+		t.Fatalf("a node reporting heavy load received %d of 400 new hosts", first)
+	}
+
+	postHeartbeat(t, f, "rb", label, protocol.Heartbeat{Version: 1, Boot: boot, Draining: true}, reportNonce(t), keys["rb"], http.StatusOK)
+	if first, second := share(); first != 400 || second != 0 {
+		t.Fatal("a node that announced its shutdown still received new hosts")
+	}
+	if _, err := f.service.Relay.Ready(t.Context(), f.db, "rb", "host"); err != sql.ErrNoRows {
+		t.Fatal("a draining node was offered for a new session")
+	}
+	if node, err := f.service.Relay.Get(t.Context(), "rb"); err != nil || node.State(f.clock()) != "draining" {
+		t.Fatal("a draining node is not shown as draining")
+	}
+
+	// Heartbeats that stop are forgotten; the outbound probe alone decides again.
+	f.now.Add(91)
+	health, _ := json.Marshal(relay.Health{CheckedAt: f.clock().Unix(), Ticket: true, Info: true})
+	if _, err := f.db.Exec("UPDATE relay_nodes SET health_json=?", string(health)); err != nil {
+		t.Fatal(err)
+	}
+	if first, second := share(); first < 150 || second < 150 {
+		t.Fatalf("stale heartbeats still steer selection: %d to %d", first, second)
+	}
+}

@@ -677,15 +677,32 @@ public final class MediaSession: @unchecked Sendable {
     public func resumeAfterConfiguration() {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
-            guard self.negotiated else { return }
-            self.configurationSuspended = false
-            self.refreshInteractiveDatagramAvailability()
-            self.livenessResumedAt = self.mediaTime
-            self.handleActions(self.policy.setPaused(self.paused, now: self.mediaTime))
-            if !self.paused {
-                self.requestedRecoveryAt = 0
-                self.requestRecovery()
+            self.resumeConfiguredStream()
+        }
+    }
+
+    /// Publish the result, release capture, and accept the viewer's first prepare in order on the media queue.
+    public func resumeAfterConfiguration(sending result: Message, releaseCapture: @escaping @Sendable () -> Void) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                defer { continuation.resume() }
+                guard !stopped else { return }
+                control.send(result)
+                releaseCapture()
+                resumeConfiguredStream()
             }
+        }
+    }
+
+    private func resumeConfiguredStream() {
+        guard negotiated else { return }
+        configurationSuspended = false
+        refreshInteractiveDatagramAvailability()
+        livenessResumedAt = mediaTime
+        handleActions(policy.setPaused(paused, now: mediaTime))
+        if !paused {
+            requestedRecoveryAt = 0
+            requestRecovery()
         }
     }
 

@@ -9613,19 +9613,26 @@ final class DeskModel: ObservableObject, Identifiable {
                 : host.paused ? "控制端空闲暂停，保留加密会话" : "画面传输已恢复")
             DiagnosticLog.shared.record(host.paused ? .sessionPaused : .sessionResumed, role: .host,
                 state: failure == nil ? .succeeded : .failed)
-            if let reply = try? Wire.json(.sessionPauseResult, SessionPauseResult(id: request.id, paused: host.paused, error: failure)) {
+            let result = SessionPauseResult(id: request.id, paused: host.paused, error: failure)
+            let reply: Message
+            do { reply = try Wire.json(.sessionPauseResult, result) }
+            catch { peer.close(error.localizedDescription); return }
+            let resumeCapture = !host.paused && failure == nil
+            host.media?.setPaused(host.paused || self.hostRoot.reversePlaybackOwner != nil)
+            if !host.paused, let media = host.media {
+                await media.resumeAfterConfiguration(sending: reply) {
+                    if resumeCapture { streamer.resumeAfterReconfiguration() }
+                }
+                guard self.generation == token, self.hostSession === host, self.peer === peer, !Task.isCancelled else { return }
+            } else {
                 peer.send(reply)
+                if resumeCapture { streamer.resumeAfterReconfiguration() }
             }
             host.camera.accessChanged()
             host.pdfPrint.accessChanged()
-            host.media?.setPaused(host.paused || self.hostRoot.reversePlaybackOwner != nil)
             host.audioSender?.setPaused(host.paused)
             if host.paused { host.cursorSampler?.stop() }
             else { self.startHostCursorSampler(host, peer: peer) }
-            if !host.paused {
-                if failure == nil { streamer.resumeAfterReconfiguration() }
-                host.media?.resumeAfterConfiguration()
-            }
         }
         syncHostInputGate(host)
         publishSessionPause()

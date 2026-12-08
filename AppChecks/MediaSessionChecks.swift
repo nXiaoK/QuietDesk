@@ -99,6 +99,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let streamPreparations = Box<[MediaStreamID]>([]), streamBindings = Box<[MediaStreamID]>([])
     let streamVideos = Box<[MediaStreamID]>([]), streamCommits = Box<[MediaStreamID]>([])
     let currentStream = Box<MediaStreamID?>(nil), hostControl = Box<Peer?>(nil)
+    let resumeResult = try Wire.json(.sessionPauseResult, SessionPauseResult(id: UUID(), paused: false))
+    let resumeResultSeen = Box(false)
+    let immediatePrepare = DispatchSemaphore(value: 0)
     let managedGate = Box<ManagedDesktopIdleLock?>(nil)
     let allowsManagedTraffic: @Sendable () -> Bool = {
         managedGate.modify { $0?.evaluate(at: .now) ?? true }
@@ -168,6 +171,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 peer.onMessageHandled={ message,resume in
                     // Before auxiliary binding finishes, reliable data legitimately uses control TCP.
                     if !session.receive(message) { receivedData(message) }
+                    if pauseResume, resumeResultSeen.get(), message.kind == .mediaControl,
+                       (try? MediaControl.read(message.payload))?.operation == .prepare {
+                        immediatePrepare.signal()
+                    }
                     resume()
                 }
                 session.start()
@@ -186,8 +193,13 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     client.onReady={
         if legacy {
             client.onMessageHandled={ message,resume in
-                if message.kind == .video {
+                if message.kind == .sessionPauseResult, message.payload == resumeResult.payload {
+                    resumeResultSeen.update { $0 = true }
+                } else if message.kind == .video {
                     do {
+                        if decoded.get().count == 2, !resumeResultSeen.get() {
+                            errors.update { $0.append("Legacy recovery IDR overtook the resume result") }
+                        }
                         let old=try VideoPacket.decode(message.payload)
                         if old.codec != (hevc ? .hevc : .h264) { errors.update{$0.append("legacy frame changed codec")} }
                         decoded.update{$0.append(UInt64(old.sequence))};committed.signal()
@@ -302,7 +314,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
             }
             session.onState={ state in states.update{$0.append(state)};if ["UDP 视频","TCP 视频","TCP 兼容模式"].contains(state) { pathStable.signal() };print("VIEWER",state) }
             client.onMessageHandled={ message,resume in
-                if managedIdle, message.kind == .controlStatus {
+                if pauseResume, message.kind == .sessionPauseResult, message.payload == resumeResult.payload {
+                    resumeResultSeen.update { $0 = true }
+                    session.setPaused(false)
+                } else if managedIdle, message.kind == .controlStatus {
                     do {
                         let status = try Wire.readJSON(ControlStatus.self, message.payload)
                         managedStatuses.update { $0.append(status) }
@@ -341,10 +356,17 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         try wait(committed,"Legacy video froze after configuration")
         hostSession.get()?.setPaused(true)
         hostSession.get()?.setPaused(false)
-        hostSession.get()?.resumeAfterConfiguration()
-        hostSession.get()?.sendVideo(nextPacket(true))
+        let resumedPacket = nextPacket(true)
+        if let host = hostSession.get() {
+            Task {
+                await host.resumeAfterConfiguration(sending: resumeResult) {
+                    host.sendVideo(resumedPacket)
+                }
+            }
+        }
         try wait(committed,"Legacy video froze after pause and resume")
         try require(prepared.get()==0 && decoded.get().count==3,"Legacy path invoked media recovery or lost frames")
+        try require(resumeResultSeen.get() && errors.get().isEmpty, "Legacy resume order failed: \(errors.get())")
         return
     }
     if stopCandidate {
@@ -497,12 +519,23 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         DispatchQueue.global().asyncAfter(deadline:.now()+1.2) { checked.signal() }
         try wait(checked,"Pause observation did not settle")
         try require(committedCount.get()==1,"Paused media switched paths or committed a candidate")
-        hostSession.get()?.setPaused(false)
-        hostSession.get()?.resumeAfterConfiguration()
-        viewerSession.get()?.setPaused(false)
+        guard let host = hostSession.get(), let before = currentStream.get() else {
+            throw Failure(message: "Missing paused host or committed stream")
+        }
+        host.setPaused(false)
+        Task {
+            await host.resumeAfterConfiguration(sending: resumeResult) {
+                // Hold this queue turn until the peer has submitted the viewer's response.
+                if immediatePrepare.wait(timeout: .now() + 2) != .success {
+                    errors.update { $0.append("Viewer did not prepare immediately after the resume result") }
+                }
+            }
+        }
         try wait(committed,"Resume did not recover with a fresh IDR")
         try wait(pathStable,"Resumed path state was not published")
         try wait(hostResumed,"Resumed host commit did not resume")
+        try require(currentStream.get()?.transportEpoch == before.transportEpoch + 1,
+                    "The first recovery transaction was rejected and retried")
         try require(states.get().last=="UDP 视频","Pause caused a false TCP fallback")
     }
     if pathFailure {

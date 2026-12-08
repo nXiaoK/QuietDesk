@@ -17,6 +17,27 @@ verify_apk_signature() {
     fi
 }
 
+write_unsigned_apk() {
+    python3 - "$@" <<'PY_APK'
+from pathlib import Path
+from shutil import copyfile
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+
+base, output, dex, tailnet_dir, variant, *native_inputs = sys.argv[1:]
+copyfile(base, output)
+with ZipFile(output, "a", compression=ZIP_DEFLATED) as apk:
+    apk.write(dex, "classes.dex")
+    licenses = ("LICENSE", "Resources/Tailnet-Licenses.txt", "windows/licenses/THIRD-PARTY-OPUS.txt")
+    apk.writestr("META-INF/LICENSE.txt", b"".join(Path(path).read_bytes() for path in licenses))
+    for abi, jni in zip(native_inputs[::2], native_inputs[1::2]):
+        if variant == "universal" or variant == abi:
+            # Android extracts these libraries on install. Stream them compressed for the 64 MiB updater limit.
+            for lib in (Path(jni), Path(tailnet_dir) / abi / "libquietdesk_tailnet.so"):
+                apk.write(lib, f"lib/{abi}/{lib.name}", compresslevel=9)
+PY_APK
+}
+
 [[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -74,8 +95,7 @@ fi
 #    with 16 KB ELF max-page-size alignment.
 QUIETDESK_ANDROID_WORK_DIR="$work_root" ./scripts/build-tailnet-mobile.sh android "$arch_mode"
 
-jni_stage="$work_root/jni-libs"
-rm -rf "$jni_stage"
+native_inputs=()
 for arch in "${targets[@]}"; do
     case "$arch" in
         arm64)
@@ -90,11 +110,7 @@ for arch in "${targets[@]}"; do
     (cd windows && cargo build --locked --release --target "$rust_triple" -p quietdesk-mobile-jni)
     so_path="$CARGO_TARGET_DIR/$rust_triple/release/libquietdesk_mobile_jni.so"
     "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-unneeded "$so_path"
-    mkdir -p "$jni_stage/$abi"
-    cp "$so_path" "$jni_stage/$abi/libquietdesk_mobile_jni.so"
-    if [[ -f "$work_root/tailnet-libs/$abi/libquietdesk_tailnet.so" ]]; then
-        cp "$work_root/tailnet-libs/$abi/libquietdesk_tailnet.so" "$jni_stage/$abi/libquietdesk_tailnet.so"
-    fi
+    native_inputs+=("$abi" "$so_path")
 done
 
 # 2. Compile Android resources, Java sources, and DEX bytecode.
@@ -179,31 +195,19 @@ fi
 
 signed_stage="$(mktemp -d "$output/.signed-apks.XXXXXX")"
 trap 'rm -rf "$signed_stage"' EXIT
+package_work="$(mktemp -d "$work_root/apk-work.XXXXXX")"
+trap 'rm -rf "$signed_stage" "$package_work"' EXIT
 
 package_apk() {
     local variant_name="$1"
-    shift
-    local abis=("$@")
-    local raw_apk="$work_root/unsigned-$variant_name.apk"
-    local aligned_apk="$work_root/aligned-$variant_name.apk"
+    local raw_apk="$package_work/unsigned.apk"
+    local aligned_apk="$package_work/aligned.apk"
     local final_apk="$signed_stage/QuietDesk-$version-Android-$variant_name.apk"
-    local stage="$work_root/apk-stage-$variant_name"
 
-    rm -rf "$stage" "$raw_apk" "$aligned_apk"
-    mkdir -p "$stage/META-INF"
-    cp "$work_root/base-resources.apk" "$raw_apk"
-    cp "$dex_dir/classes.dex" "$stage/classes.dex"
-    cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt > "$stage/META-INF/LICENSE.txt"
-    (cd "$stage" && zip -q "$raw_apk" classes.dex META-INF/LICENSE.txt)
-
-    for abi in "${abis[@]}"; do
-        mkdir -p "$stage/lib/$abi"
-        cp "$jni_stage/$abi/"*.so "$stage/lib/$abi/"
-        # Android extracts these 16 KB-aligned libraries at install time. Compress them to fit the updater's 64 MiB limit.
-        (cd "$stage" && zip -q -9 "$raw_apk" "lib/$abi/"*.so)
-    done
-
+    write_unsigned_apk "$work_root/base-resources.apk" "$raw_apk" "$dex_dir/classes.dex" \
+        "$work_root/tailnet-libs" "$variant_name" "${native_inputs[@]}"
     "$zipalign" -P 16 -f 4 "$raw_apk" "$aligned_apk"
+    rm -f "$raw_apk"
     QUIETDESK_ANDROID_KEYSTORE_PASS="$keystore_pass" "$apksigner" sign \
         --ks "$keystore_path" \
         --ks-key-alias "$key_alias" \
@@ -213,17 +217,18 @@ package_apk() {
         --v3-signing-enabled true \
         --out "$final_apk" \
         "$aligned_apk"
+    rm -f "$aligned_apk"
     "$zipalign" -c -P 16 4 "$final_apk"
     verify_apk_signature "$apksigner" "$final_apk" "$expected_signer"
 }
 
 if [[ "$arch_mode" == "all" ]]; then
-    package_apk "arm64-v8a" "arm64-v8a"
-    package_apk "universal" "arm64-v8a" "x86_64"
+    package_apk "arm64-v8a"
+    package_apk "universal"
 elif [[ "$arch_mode" == "arm64" ]]; then
-    package_apk "arm64-v8a" "arm64-v8a"
+    package_apk "arm64-v8a"
 else
-    package_apk "x86_64" "x86_64"
+    package_apk "x86_64"
 fi
 for apk in "$signed_stage"/*.apk; do
     name="${apk##*/}"

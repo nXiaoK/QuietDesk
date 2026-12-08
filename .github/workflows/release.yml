@@ -71,6 +71,23 @@ jobs:
             --github-output \
             --summary-file "$GITHUB_STEP_SUMMARY"
 
+  select-macos:
+    needs: release-version
+    if: >-
+      needs.release-version.outputs.macos == 'true'
+      || needs.release-version.outputs.windows == 'true'
+      || needs.release-version.outputs.ios == 'true'
+      || needs.release-version.outputs.android == 'true'
+    uses: ./.github/workflows/select-macos-runners.yml
+    with:
+      candidates: >-
+        ${{ needs.release-version.outputs.macos == 'true' && 'macos-checks macos-package:quietdesk-macos-signing' || '' }}
+        ${{ needs.release-version.outputs.windows == 'true' && 'windows-portable' || '' }}
+        ${{ needs.release-version.outputs.android == 'true' && 'android-package:quietdesk-android' || '' }}
+        ${{ needs.release-version.outputs.ios == 'true' && 'ios-package' || '' }}
+    secrets:
+      runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
+
   relay-docker:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.relay == 'true'
@@ -154,9 +171,11 @@ jobs:
           overwrite: true
           compression-level: 0
   windows-portable:
-    needs: release-version
-    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.windows == 'true'
-    runs-on: macos-26
+    needs: [release-version, select-macos]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.release-version.result == 'success' && needs.release-version.outputs.windows == 'true'
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -165,6 +184,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -320,15 +340,18 @@ jobs:
           if-no-files-found: error
           overwrite: true
   ios-package:
-    needs: release-version
-    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.ios == 'true'
-    runs-on: macos-26
+    needs: [release-version, select-macos]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.release-version.result == 'success' && needs.release-version.outputs.ios == 'true'
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').ios-package || 'macos-26' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -351,9 +374,11 @@ jobs:
             outputs/ios/SHA256SUMS-${{ needs.release-version.outputs.version }}-iOS.txt
           if-no-files-found: error
   android-package:
-    needs: release-version
-    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.android == 'true'
-    runs-on: macos-26
+    needs: [release-version, select-macos]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.release-version.result == 'success' && needs.release-version.outputs.android == 'true'
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -423,9 +448,11 @@ jobs:
           overwrite: true
           compression-level: 0
   macos-checks:
-    needs: release-version
-    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.macos == 'true'
-    runs-on: macos-26
+    needs: [release-version, select-macos]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || 'macos-26' }}
     timeout-minutes: 35
     permissions:
       contents: read
@@ -435,6 +462,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -454,9 +482,11 @@ jobs:
       - name: Run project checks
         run: ./scripts/run-all-checks.sh
   macos-package:
-    needs: release-version
-    if: github.ref == 'refs/heads/main' && needs.release-version.outputs.macos == 'true'
-    runs-on: macos-26
+    needs: [release-version, select-macos]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main'
+      && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package || 'macos-26' }}
     timeout-minutes: 100
     outputs:
       notarized: ${{ steps.notarize.outputs.verified }}
@@ -468,6 +498,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -603,8 +634,19 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
-  release:
+  select-publish:
     needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-checks, macos-package, ios-package, android-package]
+    if: >-
+      !cancelled() && !failure()
+      && needs.release-version.outputs.any_client == 'true'
+    uses: ./.github/workflows/select-macos-runners.yml
+    with:
+      candidates: release
+    secrets:
+      runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
+
+  release:
+    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-checks, macos-package, ios-package, android-package, select-publish]
     if: >-
       always() && !cancelled()
       && github.ref == 'refs/heads/main'
@@ -619,7 +661,10 @@ jobs:
       && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
       && (needs.ios-package.result == 'success' || (needs.release-version.outputs.ios != 'true' && needs.ios-package.result == 'skipped'))
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
-    runs-on: ${{ needs.release-version.outputs.any_client == 'true' && 'macos-26' || 'ubuntu-24.04' }}
+    runs-on: >-
+      ${{ needs.release-version.outputs.any_client == 'true'
+          && (fromJSON(needs.select-publish.outputs.routes || '{}').release || 'macos-26')
+          || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -628,8 +673,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Select latest stable Xcode
-        if: needs.release-version.outputs.any_client == 'true'
+        if: needs.release-version.outputs.any_client == 'true' && runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -811,7 +857,8 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             printf 'QuietDesk %s\n\nWorkflow-Run: %s\nBuild-Number: %s\n' "$RELEASE_VERSION" "$GITHUB_RUN_ID" "$RELEASE_BUILD" > "$RUNNER_TEMP/quietdesk-tag.txt"
             git tag -a "$RELEASE_TAG" -F "$RUNNER_TEMP/quietdesk-tag.txt"
-            git push origin "refs/tags/$RELEASE_TAG"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push origin "refs/tags/$RELEASE_TAG"
           fi
           [[ "$(git rev-parse "$RELEASE_TAG^{commit}")" == "$(git rev-parse HEAD)" ]]
           if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

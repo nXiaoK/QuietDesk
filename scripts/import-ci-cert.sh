@@ -146,8 +146,9 @@ rm -f "$P12_FILE"
 
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
 
-# 在临时 CI 运行器上，自签名证书需加入 System.keychain 代码签名信任，codesign --verify --strict 才能通过
-if [[ "$SUBJECT" == "$ISSUER" ]] && [[ "${GITHUB_ACTIONS:-}" == "true" || "${QUIETDESK_TRUST_CI_CERT:-0}" == "1" ]]; then
+# Native runners use their configured code-signing trust.
+if [[ "$SUBJECT" == "$ISSUER" ]] && { [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]] \
+    || [[ "${RUNNER_ENVIRONMENT:-}" != "self-hosted" && "${QUIETDESK_TRUST_CI_CERT:-0}" == "1" ]]; }; then
     LEAF_CERT="$STATE_DIR/leaf-cert.crt"
     /usr/bin/openssl x509 -in "$CERT_PEM" -out "$LEAF_CERT"
     sudo security add-trusted-cert -d -r trustRoot -p codeSign \

@@ -138,7 +138,16 @@ python3 scripts/check-update-tool.py \
   --work "$(mktemp -d)"
 ```
 
-[ci.yml](../.github/workflows/ci.yml) 跑桌面与中继检查、Windows 交叉和安装包检查。[release.yml](../.github/workflows/release.yml) 在 `main` 推送及其手动发布入口处理版本、macOS、Windows、iOS、Android、Linux、账号服务和中继这七个发布目标。工作流按变更范围选择要构建的目标，并校验沿用的客户端清单。Linux 桌面 DEB 在 Ubuntu 24.04 的 amd64 与 arm64 运行器上构建，没有应用内更新清单。中继 Docker 检查与镜像分别见 [relay-docker.yml](../.github/workflows/relay-docker.yml)、[relay-image.yml](../.github/workflows/relay-image.yml)。本地可用 `python3 scripts/version.py current` 检查版本，远端触发与发布权限以 [AGENTS.md](../AGENTS.md) 和本次任务范围为准。
+[ci.yml](../.github/workflows/ci.yml) 由 GitHub Actions 手动触发，跑桌面与中继检查、Windows 交叉和安装包检查。[release.yml](../.github/workflows/release.yml) 在 `main` 推送及其手动发布入口处理版本、macOS、Windows、iOS、Android、Linux、账号服务和中继这七个发布目标。工作流按变更范围选择要构建的目标，并校验沿用的客户端清单。Linux 桌面 DEB 在 Ubuntu 24.04 的 amd64 与 arm64 运行器上构建，没有应用内更新清单。中继 Docker 检查与镜像分别见 [relay-docker.yml](../.github/workflows/relay-docker.yml)、[relay-image.yml](../.github/workflows/relay-image.yml)。本地可用 `python3 scripts/version.py current` 检查版本，远端触发与发布权限以 [AGENTS.md](../AGENTS.md) 和本次任务范围为准。
+
+### Native macOS Actions runner
+
+1. In the public repository, open **Settings → Actions → General** and select **Require approval for all external contributors**. Review workflow and script changes before approving any fork run.
+2. Use a dedicated standard macOS account on the Apple Silicon Mac. Confirm that Xcode and the iOS SDKs are ready and that Git, Python 3, Rustup, and GitHub CLI are on the runner account's PATH. Download the current macOS ARM64 runner through **Settings → Actions → Runners**. Add `--name quietdesk-mac-1 --labels quietdesk-mac-1` to the generated configuration command. Keep the default platform labels and give each runner instance a unique name and matching label.
+3. Store a fine-grained GitHub token scoped to this repository with **Administration: Read** as the Actions secret `QUIETDESK_RUNNER_READ_TOKEN`. The router uses it to read the fork approval policy and runner availability. Run the agent with `./run.sh` or install its per-user service from the runner account.
+4. To enable local Android packaging, add the `quietdesk-android` label once the account can use JDK 21, Android platform `android-37.0`, and Build Tools `36.0.0`. Add `quietdesk-macos-signing` only after the release identity can sign and verify under that account with its existing trust configuration.
+
+From the **CI** workflow page, select **Run workflow** to start checks. Only `main` pushes and manual `main` runs can select a local runner. The router assigns one job per idle, compatible instance per parallel batch. Remaining jobs keep their existing hosted images or, for a configured Windows signer, its existing runner. The publishing job checks availability again after packaging. Remove the status secret to route future runs to the hosted defaults. If a disconnected runner or another workflow takes the selected slot and the job stays queued, cancel the run and use **Re-run all jobs** to refresh the selection.
 
 ## 检查入口
 

@@ -11,6 +11,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  select-macos:
+    uses: ./.github/workflows/select-macos-runners.yml
+    with:
+      candidates: check windows-cross account-interop
+    secrets:
+      runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
+
   relay-docker:
     uses: ./.github/workflows/relay-docker.yml
 
@@ -18,13 +25,16 @@ jobs:
     uses: ./.github/workflows/account-server.yml
 
   account-interop:
-    runs-on: macos-26
+    needs: select-macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').account-interop || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -46,13 +56,16 @@ jobs:
         run: ./scripts/run-account-interop-checks.sh
 
   windows-cross:
-    runs-on: macos-26
+    needs: select-macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -192,13 +205,16 @@ jobs:
         run: ./scripts/run-linux-unattended-system-checks.sh "$PWD/outputs/linux-client/quietdesk-client_9.8.7-654_amd64.deb"
 
   check:
-    runs-on: macos-26
+    needs: select-macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check || 'macos-26' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
@@ -227,6 +243,7 @@ jobs:
           echo "QUIETDESK_UPDATE_PUBLIC_KEYS=[$public_key]" >> "$GITHUB_ENV"
       - name: Build Universal application
         env:
+          QUIETDESK_ADHOC_SIGNING: "1"
           QUIETDESK_BUNDLE_IDENTIFIER: local.quietdesk.checks.updater
           QUIETDESK_UPDATE_FEED_URL: http://127.0.0.1:1/QuietDesk-update.json
         run: ./build-app.sh

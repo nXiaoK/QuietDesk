@@ -77,8 +77,9 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
     def test_macos_checks_run_independently_and_gate_publishing(self):
         checks = self.jobs["macos-checks"]
         release = self.jobs["release"]
-        self.assertRegex(checks, r"(?m)^    needs: release-version$")
-        self.assertRegex(checks, r"(?m)^    if: github.ref == 'refs/heads/main' && needs\.release-version\.outputs\.macos == 'true'$")
+        self.assertRegex(checks, r"(?m)^    needs: \[release-version, select-macos\]$")
+        self.assertIn("!cancelled() && github.ref == 'refs/heads/main'", checks)
+        self.assertIn("needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'", checks)
         self.assertNotIn("secrets.", checks)
         self.assertNotIn("continue-on-error:", checks)
         self.assertIn("ref: ${{ github.sha }}", checks)
@@ -89,7 +90,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertCountEqual(
             [job.strip() for job in dependencies.group(1).split(",")],
             ["release-version", "relay-docker", "account-server", "linux-packages", "linux-client", "windows-installer",
-             "macos-checks", "macos-package", "ios-package", "android-package"],
+             "macos-checks", "macos-package", "ios-package", "android-package", "select-publish"],
         )
         self.assertIn("github.ref == 'refs/heads/main'", release)
         self.assertIn("!cancelled()", release)
@@ -138,7 +139,8 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         for job, target, command in (("ios-package", "ios", "build-ios.sh ipa"), ("android-package", "android", "build-android.sh all")):
             with self.subTest(job=job):
                 value = self.jobs[job]
-                self.assertRegex(value, rf"(?m)^    if: github.ref == 'refs/heads/main' && needs\.release-version\.outputs\.{target} == 'true'$")
+                self.assertIn("github.ref == 'refs/heads/main'", value)
+                self.assertIn(f"needs.release-version.result == 'success' && needs.release-version.outputs.{target} == 'true'", value)
                 self.assertIn("QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}", value)
                 self.assertIn("QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}", value)
                 self.assertIn(f"./scripts/{command}", value)
@@ -175,7 +177,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
 
     def test_ci_preview_uses_only_a_temporary_signing_key(self):
         preview = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertNotIn("secrets.QUIETDESK_", preview)
+        self.assertEqual(re.findall(r"secrets\.QUIETDESK_\w+", preview), ["secrets.QUIETDESK_RUNNER_READ_TOKEN"])
         key_file = '"$RUNNER_TEMP/quietdesk-update-test-key"'
         self.assertIn(f"generate-key --out {key_file}", preview)
         self.assertIn(f"cat {key_file}", preview)
@@ -183,7 +185,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
 
     def test_code_signing_keychain_lifecycle_and_secret_scoping(self):
         value = self.jobs["macos-package"]
-        self.assertRegex(value, r"(?m)^    needs: release-version$")
+        self.assertRegex(value, r"(?m)^    needs: \[release-version, select-macos\]$")
         self.assertIn("ref: ${{ github.sha }}", value)
         self.assertLess(value.index("name: Preflight code signing"), value.index("name: Import code signing certificate"))
         self.assertLess(value.index("name: Import code signing certificate"), value.index("name: Build Universal application"))
@@ -222,7 +224,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             "needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'",
             release,
         )
-        self.assertIn("outputs.any_client == 'true' && 'macos-26' || 'ubuntu-24.04'", release)
+        self.assertRegex(release, r"(?m)outputs\.any_client == 'true'\s+&& \(fromJSON\([^\n]+\)\.release \|\| 'macos-26'\)\s+\|\| 'ubuntu-24\.04'")
         download = release[release.index("name: Download verified Linux packages"):release.index("name: Download verified macOS packages")]
         version = "${{ needs.release-version.outputs.version }}"
         for target, artifact in (("relay", "QuietDesk-Relay-Packages"), ("server", "QuietDesk-Server")):
@@ -328,6 +330,39 @@ class CICodeSigningScriptTests(unittest.TestCase):
         }, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("CA-issued identity", result.stderr)
+
+    def test_self_hosted_import_uses_no_system_trust_changes(self):
+        script = ROOT / "scripts/import-ci-cert.sh"
+        b64, _, _, sha1 = self.make_p12(password="fixture-password")
+        commands = self.root / "commands"
+        commands.mkdir()
+        stubs = {
+            "security": (
+                '#!/bin/bash\n'
+                'case "$1" in\n'
+                '  list-keychains) printf \'"%s"\\n\' "$RUNNER_TEMP/login.keychain-db" ;;\n'
+                '  find-identity) printf \'  1) %s "Fixture identity"\\n\' "$QUIETDESK_SIGNING_LEAF_SHA1" ;;\n'
+                'esac\n'
+            ),
+            "sudo": "#!/bin/bash\nexit 17\n",
+        }
+        for name, source in stubs.items():
+            command = commands / name
+            command.write_text(source)
+            command.chmod(0o700)
+        result = subprocess.run(["/bin/bash", str(script)], env={
+            **os.environ,
+            "PATH": f"{commands}:{os.environ['PATH']}",
+            "QUIETDESK_CODESIGN_P12_BASE64": b64,
+            "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture-password",
+            "QUIETDESK_SIGNING_LEAF_SHA1": sha1,
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_ENV": str(self.root / "github-env"),
+            "RUNNER_ENVIRONMENT": "self-hosted",
+            "RUNNER_TEMP": str(self.root),
+        }, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"SIGNING_IDENTITY={sha1}", (self.root / "github-env").read_text())
 
     def test_export_and_trust_scripts_enforce_repo_and_private_key_guards(self):
         export_script = ROOT / "scripts/export-ci-cert.sh"

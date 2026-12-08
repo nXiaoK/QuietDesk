@@ -184,8 +184,10 @@ class PathClassificationTests(unittest.TestCase):
             "scripts/run-windows-account-failover-check.sh",
             "scripts/run-quality-preset-media-checks.py",
             "scripts/release-changes.py",
+            "scripts/select-macos-runners.py",
             ".github/workflows/ci.yml",
             ".github/workflows/release.yml",
+            ".github/workflows/select-macos-runners.yml",
         ]
         result = rc.classify_paths(ignored)
         self.assertFalse(result["any_release"])

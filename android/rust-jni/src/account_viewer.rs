@@ -16,6 +16,7 @@ use quietdesk_core::relay::{
 };
 use quietdesk_core::route_history::{History, Reason, RoundTripObserver};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
+use quietdesk_core::unattended_password::{PIN_INVALID, PIN_REQUIRED};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
 use serde::Deserialize;
@@ -622,37 +623,58 @@ pub async fn viewer(
     saved: Option<&SavedCredential>,
     allow_udp: bool,
     waiting: impl Fn(),
+    request_pin: impl Fn(bool) -> tokio::sync::oneshot::Receiver<String>,
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), true).await?;
-    let retry = retries_without_public_direct(&plan);
-    let result = viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await;
-    if !retry(&result) {
-        return result;
-    }
-    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), false).await?;
-    viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await
-}
-
-async fn viewer_on(
-    plan: Plan,
-    viewer: &Arc<ViewerRoutes>,
-    secret: Option<&str>,
-    saved: Option<&SavedCredential>,
-    allow_udp: bool,
-    waiting: &impl Fn(),
-) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    if let (Some(peer), Some(cutoff)) = (plan.peer, plan.cutoff) {
-        let kernel = plan.kernel.clone();
-        let owner = plan.owner;
-        return tokio::select! {
-            biased;
-            _ = kernel.wait_removed(owner, peer, cutoff) => Err(invalidated()),
-            result = connect_account(plan, viewer, peer, cutoff, allow_udp) => result,
+    let mut pin = String::new();
+    let mut public_direct = true;
+    loop {
+        let plan = get_plan(
+            Destination::Viewer(nid),
+            Some(viewer.clone()),
+            public_direct,
+        )
+        .await?;
+        let retry = retries_without_public_direct(&plan);
+        let result = if let (Some(peer), Some(cutoff)) = (plan.peer, plan.cutoff) {
+            let kernel = plan.kernel.clone();
+            let owner = plan.owner;
+            let authorize_account = async {
+                match connect_account(plan, &viewer, peer, cutoff, allow_udp, &pin).await {
+                    Ok(connected) => Ok(Some(connected)),
+                    Err(AttemptError::Peer(reason))
+                        if matches!(reason.reason.as_str(), PIN_REQUIRED | PIN_INVALID) =>
+                    {
+                        pin = request_pin(reason.reason == PIN_INVALID)
+                            .await
+                            .map_err(|_| DeskError::Pairing("已取消连接".into()))?;
+                        Ok(None)
+                    }
+                    Err(error) => Err(error.into_error()),
+                }
+            };
+            match tokio::select! {
+                biased;
+                _ = kernel.wait_removed(owner, peer, cutoff) => return Err(invalidated()),
+                result = authorize_account => result,
+            } {
+                Ok(None) => continue,
+                Ok(Some(connected)) => return Ok(connected),
+                Err(error) => Err(error),
+            }
+        } else {
+            authorize(plan, true, secret, saved, allow_udp, &waiting)
+                .await
+                .and_then(|(route, connected)| {
+                    let (stream, hello) =
+                        connected.ok_or_else(|| DeskError::platform("账号连接尚未就绪"))?;
+                    Ok((stream, hello, route))
+                })
         };
+        if !public_direct || !retry(&result) {
+            return result;
+        }
+        public_direct = false;
     }
-    let (route, connected) = authorize(plan, true, secret, saved, allow_udp, waiting).await?;
-    let (stream, hello) = connected.ok_or_else(|| DeskError::platform("账号连接尚未就绪"))?;
-    Ok((stream, hello, route))
 }
 
 async fn connect_account(
@@ -661,7 +683,8 @@ async fn connect_account(
     peer: Uuid,
     cutoff: i64,
     allow_udp: bool,
-) -> Result<(SecureStream, Message, AuthorizedRoute)> {
+    pin: &str,
+) -> std::result::Result<(SecureStream, Message, AuthorizedRoute), AttemptError> {
     let Plan {
         nid,
         kernel,
@@ -673,7 +696,7 @@ async fn connect_account(
         .iter()
         .any(|route| matches!(route, AccountRoute::Relay(relay) if relay.device_id != peer))
     {
-        return Err(DeskError::invalid("账号中继线路的目标设备不一致"));
+        return Err(DeskError::invalid("账号中继线路的目标设备不一致").into());
     }
     let cached = viewer
         .cached
@@ -690,7 +713,7 @@ async fn connect_account(
             .peer_cutoff(owner, peer)
             .is_none_or(|value| value > cutoff)
         {
-            return Err(invalidated());
+            return Err(invalidated().into());
         }
         if !viewer.allows_attempt(&route) {
             continue;
@@ -698,26 +721,21 @@ async fn connect_account(
 
         let started = Instant::now();
         let attempt = async {
-            let socket = open(&kernel, &route, None, allow_udp)
-                .await
-                .map_err(AttemptError::dial)?;
+            let socket = open(&kernel, &route, None, allow_udp).await?;
             if let Some(grant) = cached.as_ref().filter(|grant| grant.route == route) {
-                let tcp = socket.dial().await.map_err(AttemptError::dial)?;
+                let tcp = socket.dial().await?;
                 match RouteSocket::authenticate(tcp, &grant.credential).await {
                     Ok((stream, hello)) => {
                         return Ok((socket, grant.credential.clone(), stream, hello));
                     }
                     Err(DeskError::Pairing(_)) => {} // Renew an expired or discarded grant on the same endpoint.
-                    Err(error) => return Err(AttemptError::dial(error)),
+                    Err(error) => return Err(error.into()),
                 }
             }
-            let tcp = socket.dial().await.map_err(AttemptError::dial)?;
+            let tcp = socket.dial().await?;
             let (credential, _, _, _) =
-                exchange(&kernel, tcp, Some(peer), nid, None, None, &|| {}).await?;
-            let (stream, hello) = socket
-                .control(&credential)
-                .await
-                .map_err(AttemptError::dial)?;
+                exchange(&kernel, tcp, Some(peer), nid, None, Some(pin), &|| {}).await?;
+            let (stream, hello) = socket.control(&credential).await?;
             Ok((socket, credential, stream, hello))
         }
         .await;
@@ -738,13 +756,13 @@ async fn connect_account(
                 failure = error;
                 continue;
             }
-            Err(AttemptError::Rejected(error)) => return Err(error),
+            Err(error) => return Err(error),
         };
         if kernel
             .peer_cutoff(owner, peer)
             .is_none_or(|value| value > cutoff)
         {
-            return Err(invalidated());
+            return Err(invalidated().into());
         }
         viewer.history.connected(&route, started.elapsed());
         *viewer.cached.lock().unwrap() = Some(CachedGrant {
@@ -780,9 +798,10 @@ async fn connect_account(
     if old_peer {
         return Err(DeskError::Pairing(
             "对端版本不支持账号连接，请升级对端或改用配对码连接。".into(),
-        ));
+        )
+        .into());
     }
-    Err(failure)
+    Err(failure.into())
 }
 
 pub async fn viewer_team(
@@ -991,7 +1010,7 @@ async fn authorize(
                     last_network_error = Some(error);
                     continue;
                 }
-                Err(AttemptError::Rejected(error)) => return Err(error),
+                Err(error) => return Err(error.into_error()),
             }
         };
         if peer.is_some()
@@ -1054,14 +1073,26 @@ async fn authorize(
 enum AttemptError {
     Network(DeskError, bool),
     Rejected(DeskError),
+    Peer(ExchangeRejection),
 }
 
-impl AttemptError {
-    fn dial(error: DeskError) -> Self {
+impl From<DeskError> for AttemptError {
+    fn from(error: DeskError) -> Self {
         if error.is_retryable() {
             Self::Network(error, false)
         } else {
             Self::Rejected(error)
+        }
+    }
+}
+
+impl AttemptError {
+    fn into_error(self) -> DeskError {
+        match self {
+            Self::Network(error, _) | Self::Rejected(error) => error,
+            Self::Peer(reason) => {
+                DeskError::Pairing(rejection_message(&reason)).with_access_problem(&reason.reason)
+            }
         }
     }
 }
@@ -1091,6 +1122,14 @@ async fn exchange(
             })?;
         waiting();
         account_exchange::request_code(tcp, kernel.as_ref(), nid, secret, &lease.id).await
+    } else if let Some(pin) = secret {
+        account_exchange::request_account_unattended(
+            tcp,
+            kernel.as_ref(),
+            peer.expect("same-account plan binds a device"),
+            pin,
+        )
+        .await
     } else {
         account_exchange::request_account(
             tcp,
@@ -1125,10 +1164,7 @@ async fn exchange(
             if let Some(lease) = id_session {
                 lease.finish(rejection_result(&rejection));
             }
-            Err(AttemptError::Rejected(
-                DeskError::Pairing(rejection_message(&rejection))
-                    .with_access_problem(&rejection.reason),
-            ))
+            Err(AttemptError::Peer(rejection))
         }
         Err(error) if error.retry_next_route() => Err(AttemptError::Network(
             DeskError::Network(error.to_string()),

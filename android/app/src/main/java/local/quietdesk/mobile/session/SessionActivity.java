@@ -88,6 +88,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private record IDLaunch(String token, String secret) {}
     private static final java.util.concurrent.atomic.AtomicReference<IDLaunch> idLaunch = new java.util.concurrent.atomic.AtomicReference<>();
     private String accountSecret;
+    private AlertDialog accountPINDialog;
     private boolean accountViewer;
     private String teamOrganization;
     private String teamMachine;
@@ -1455,6 +1456,44 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     }
 
+    private void requestAccountPIN(String request, boolean invalid) {
+        if (accountPINDialog != null) accountPINDialog.dismiss();
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+        input.setSaveEnabled(false);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setHint(R.string.unattended_pin_hint);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.unattended_pin_title)
+                .setMessage(invalid ? getString(R.string.unattended_pin_invalid) : null)
+                .setView(input)
+                .setPositiveButton(R.string.connect, null)
+                .setNegativeButton(R.string.cancel_connect, (d, which) -> finish())
+                .setOnCancelListener(d -> finish())
+                .create();
+        accountPINDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            input.getText().clear();
+            if (accountPINDialog == dialog) accountPINDialog = null;
+        });
+        dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String pin = input.getText().toString();
+            if (!pin.matches("[0-9]{6}")) {
+                input.setError(getString(R.string.unattended_pin_hint));
+                return;
+            }
+            try {
+                sendCommandJson(new JSONObject().put("op", "accountPin").put("request", request).put("pin", pin).toString());
+            } catch (JSONException ignored) { }
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
     private String connectionReason(JSONObject event, int fallback) {
         return switch (event.optString("reasonCode")) {
             case "denied" -> getString(R.string.connection_denied);
@@ -1988,6 +2027,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        if (accountPINDialog != null) accountPINDialog.dismiss();
         screenshot.invalidate();
         if (surfaceView != null) unregisterReceiver(screenshotScreenOff);
         if (decoderProbe != null) decoderProbe.interrupt();
@@ -2379,6 +2419,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         break;
                     }
+                    case "accountPIN":
+                        requestAccountPIN(ev.getString("request"), ev.getBoolean("invalid"));
+                        break;
                     case "accountRoute": {
                         relayPathStatus = ev.optString("label");
                         DiagnosticReport.Route controlRoute = switch (ev.optString("controlRoute")) {
@@ -3543,6 +3586,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        if (accountPINDialog != null) accountPINDialog.dismiss();
         gameKeysEnabled = false;
         clearGameKeys();
         collaboration.reset();

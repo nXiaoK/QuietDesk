@@ -118,13 +118,14 @@ private func validatedReply(_ bytes: Data, id: UInt64, op: String) throws -> [St
 private final class AndroidCore: @unchecked Sendable {
     typealias TextCall = @convention(c) (UnsafePointer<UInt8>?, Int) -> UnsafeMutablePointer<CChar>?
     private typealias Start = @convention(c) (UnsafePointer<UInt8>?, Int) -> UInt64
+    private typealias Command = @convention(c) (UInt64, UnsafePointer<UInt8>?, Int) -> Int32
     private typealias Events = @convention(c) (UInt64, UInt32) -> UnsafeMutablePointer<CChar>?
     private typealias Stop = @convention(c) (UInt64) -> Void
     private typealias Free = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
     private let tailnet: TextCall, account: TextCall, portMapping: TextCall
     private typealias Frame = @convention(c) (UInt64, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int
     private let frame: Frame
-    private let start: Start, events: Events, stop: Stop, free: Free
+    private let start: Start, events: Events, command: Command, stop: Stop, free: Free
 
     init(library: DynamicLibrary) throws {
         tailnet = try library.symbol("qd_mobile_tailnet_command")
@@ -132,6 +133,7 @@ private final class AndroidCore: @unchecked Sendable {
         portMapping = try library.symbol("qd_mobile_port_mapping_command")
         start = try library.symbol("qd_mobile_viewer_start")
         events = try library.symbol("qd_mobile_viewer_poll_events")
+        command = try library.symbol("qd_mobile_viewer_command")
         frame = try library.symbol("qd_mobile_viewer_pop_video_frame")
         stop = try library.symbol("qd_mobile_viewer_stop")
         free = try library.symbol("qd_mobile_string_free")
@@ -169,6 +171,12 @@ private final class AndroidCore: @unchecked Sendable {
         return handle
     }
 
+    func answerPIN(_ handle: UInt64, request: String, pin: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: ["op": "accountPin", "request": request, "pin": pin])
+        let status = data.withUnsafeBytes { command(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
+        try require(status == 0, "Android viewer did not accept the pending PIN response")
+    }
+
     func readEvents(_ handle: UInt64) throws -> [[String: Any]] {
         guard let pointer = events(handle, 32) else { throw CheckFailure("Missing viewer events") }
         defer { free(pointer) }
@@ -200,6 +208,7 @@ private final class AccountFixtureHost: @unchecked Sendable {
     let controlLanes = Locked<[String]>([])
     let exchangeLanes = Locked<[String]>([])
     let denyAccount = Locked(false)
+    let unattendedPIN = Locked<String?>(nil)
     private let credentials = Locked<[UUID: PairingKey]>([:])
     private let clients = Locked<[UUID: Peer]>([:])
     private let udpUnused = DispatchQueue(label: "quietdesk.android.account-fixture")
@@ -281,6 +290,12 @@ private final class AccountFixtureHost: @unchecked Sendable {
                     try await Task.sleep(for: .milliseconds(700))
                     try await AccountExchange.serve(connection: connection, bridge: self.account) { decision in
                         if self.denyAccount.read() { return .deny }
+                        if let expected = self.unattendedPIN.read() {
+                            guard decision.action == .confirm, decision.mode == .account, decision.peer.sameAccount,
+                                  let pin = decision.unattendedPIN else { return .deny }
+                            if pin.isEmpty { return .rejectUnattended("unattended_pin_required") }
+                            if pin != expected { return .rejectUnattended("unattended_pin_invalid") }
+                        }
                         do {
                             let credential = try AccountSessionCredential(id: UUID(), key: PairingKey.generate().data,
                                 scope: decision.scope, exp: decision.exp, persistent: false)
@@ -497,17 +512,31 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             print("PASS Android cancelled the in-flight account handshake without trying the backup")
         }
 
+        _ = try account.call("account.settings.set", ["confirmAccountDirect": true])
+        let pinValue = String(format: "%06d", Int.random(in: 1...999_999))
+        host.unattendedPIN.update { $0 = pinValue }
         let viewer = try android.open(nid: nid, autoReconnect: backupAddress != nil)
         defer { android.close(viewer) }
-        var route = false
+        var route = false, pinPrompts = 0
         let _: Bool = try await awaitCondition("Android control channel") {
             let events = try android.readEvents(viewer)
             if events.contains(where: { $0["event"] as? String == "ended" }) {
                 throw CheckFailure("Account viewer ended before hello")
             }
+            for event in events where event["event"] as? String == "accountPIN" {
+                guard let request = event["request"] as? String, pinPrompts < 2,
+                      event["invalid"] as? Bool == (pinPrompts == 1) else {
+                    throw CheckFailure("Unexpected Android PIN challenge")
+                }
+                try android.answerPIN(viewer, request: request, pin: pinPrompts == 0 ? "000000" : pinValue)
+                pinPrompts += 1
+            }
             if events.contains(where: { $0["event"] as? String == "accountRoute" && $0["label"] as? String == "局域网直连" }) { route = true }
             return route && events.contains(where: { $0["event"] as? String == "connected" }) ? true : nil
         }
+        try require(pinPrompts == 2, "Android connected without completing the PIN challenge")
+        host.unattendedPIN.update { $0 = nil }
+        print("PASS Android requested the PIN, retried after rejection and connected without host approval")
         if backupAddress != nil {
             try require(host.controlLanes.read() == ["primary"], "Configured primary route was skipped")
             let _: Bool = try await awaitCondition("First synthetic frame on the primary route") {

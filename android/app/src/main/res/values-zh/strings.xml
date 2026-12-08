@@ -176,4 +176,7 @@
     <item type="string" name="remote_screenshot_saved">@string/zh_remote_screenshot_saved</item>
     <item type="string" name="remote_screenshot_save_current">@string/zh_remote_screenshot_save_current</item>
     <item type="string" name="remote_screenshot_folder_ready">@string/zh_remote_screenshot_folder_ready</item>
+    <item type="string" name="unattended_pin_title">@string/zh_unattended_pin_title</item>
+    <item type="string" name="unattended_pin_hint">@string/zh_unattended_pin_hint</item>
+    <item type="string" name="unattended_pin_invalid">@string/zh_unattended_pin_invalid</item>
 </resources>

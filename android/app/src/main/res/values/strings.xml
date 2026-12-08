@@ -390,4 +390,10 @@
     <item type="string" name="remote_screenshot_folder_ready">@string/zh_remote_screenshot_folder_ready</item>
     <string name="zh_remote_screenshot_save_current">保存当前画面</string>
     <string name="zh_remote_screenshot_folder_ready">已选好文件夹。请在「更多」点「保存当前画面」截图。</string>
+    <item type="string" name="unattended_pin_title">@string/zh_unattended_pin_title</item>
+    <string name="zh_unattended_pin_title">无人值守连接</string>
+    <item type="string" name="unattended_pin_hint">@string/zh_unattended_pin_hint</item>
+    <string name="zh_unattended_pin_hint">请输入被控端设置的六位数字密码</string>
+    <item type="string" name="unattended_pin_invalid">@string/zh_unattended_pin_invalid</item>
+    <string name="zh_unattended_pin_invalid">无人值守密码不正确，请重新输入</string>
 </resources>

@@ -169,6 +169,7 @@ impl VideoQueue {
 
 #[derive(Default)]
 struct ViewerSharedState {
+    unattended_pin: Option<(Uuid, tokio::sync::oneshot::Sender<String>)>,
     events: VecDeque<Value>,
     video: VideoQueue,
     screenshot: screenshot::Screenshot,
@@ -189,6 +190,15 @@ struct ViewerSharedState {
 }
 
 impl ViewerSharedState {
+    fn request_unattended_pin(&mut self, invalid: bool) -> tokio::sync::oneshot::Receiver<String> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let request = Uuid::new_v4();
+        self.unattended_pin = Some((request, send));
+        self.events
+            .push_back(json!({"event": "accountPIN", "request": request, "invalid": invalid}));
+        receive
+    }
+
     fn permits(&self, required: SessionPermission) -> bool {
         self.permissions
             .is_none_or(|snapshot| snapshot.permissions().contains(required))
@@ -316,6 +326,10 @@ enum BridgeCommand {
         idle: bool,
     },
     RetryNow,
+    AccountPin {
+        request: Uuid,
+        pin: String,
+    },
     AutoReconnect {
         enabled: bool,
     },
@@ -1828,6 +1842,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         let (stream, hello, mut route) = account_viewer::viewer(
                             nid, account_routes, account_secret.as_deref(), account_approved.as_deref(), allow_udp,
                             || ev_ref.shared.lock().unwrap().events.push_back(json!({"event":"accountWaiting"})),
+                            |invalid| ev_ref.shared.lock().unwrap().request_unattended_pin(invalid),
                         ).await?;
                         if let Some(saved) = route.saved.take() {
                             ev_ref.shared.lock().unwrap().events.push_back(saved);
@@ -2193,6 +2208,19 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         BridgeCommand::Disconnect => send_one(ViewerCommand::Disconnect.into()),
         BridgeCommand::Idle { idle } => send_one(ViewerControl::Idle(idle)),
         BridgeCommand::RetryNow => send_one(ViewerControl::RetryNow),
+        BridgeCommand::AccountPin { request, pin } => {
+            let pending = session
+                .shared
+                .lock()
+                .unwrap()
+                .unattended_pin
+                .take_if(|(id, _)| *id == request);
+            if pending.is_some_and(|(_, send)| send.send(pin).is_ok()) {
+                0
+            } else {
+                -3
+            }
+        }
         BridgeCommand::AutoReconnect { enabled } => send_one(ViewerControl::AutoReconnect(enabled)),
         BridgeCommand::Pause { paused } => send_one(ViewerCommand::Pause(paused).into()),
         BridgeCommand::ReleaseInput => send_one(ViewerCommand::ReleaseInput.into()),

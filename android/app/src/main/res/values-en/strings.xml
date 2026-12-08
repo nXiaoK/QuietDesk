@@ -214,4 +214,7 @@
     <string name="remote_screenshot_saved">Remote screenshot saved</string>
     <string name="remote_screenshot_save_current">Save current picture</string>
     <string name="remote_screenshot_folder_ready">Folder selected. Tap “Save current picture” in More to take the screenshot.</string>
+    <string name="unattended_pin_title">Unattended access</string>
+    <string name="unattended_pin_hint">Enter the six-digit PIN set on the remote device.</string>
+    <string name="unattended_pin_invalid">Incorrect unattended access PIN. Try again.</string>
 </resources>

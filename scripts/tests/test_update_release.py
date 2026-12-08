@@ -74,6 +74,10 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         jobs = self.workflow.split("\njobs:\n", 1)[1]
         self.jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", jobs))
 
+    def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
+        self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
+                      self.jobs["windows-portable"])
+
     def test_macos_checks_run_independently_and_gate_publishing(self):
         checks = self.jobs["macos-checks"]
         release = self.jobs["release"]

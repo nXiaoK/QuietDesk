@@ -314,16 +314,13 @@ private final class InteropMediaRoute: @unchecked Sendable {
 private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: VideoColorSpace = .sRGB) throws -> [VideoPacket] {
     let encoder = try VideoEncoder(width: width, height: height,
                                    settings: StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 3), colorSpace: colorSpace)
-    defer { encoder.stop() }
-    let ready = DispatchSemaphore(value: 0)
-    let output = Shared<Result<VideoPacket, Error>?>(nil)
-    encoder.onOutput = { result in output.update { $0 = result }; ready.signal() }
-    encoder.onDropped = { _ in output.update { $0 = nil }; ready.signal() }
-    var packets: [VideoPacket] = []
+    let output = Shared((results: [Result<VideoPacket, Error>](), dropped: 0))
+    encoder.onOutput = { result in output.update { $0.results.append(result) } }
+    encoder.onDropped = { _ in output.update { $0.dropped += 1 } }
     var frame = 0
-    while packets.count < count {
+    // Some encoders buffer several submissions before delivering their first callback.
+    while frame < count * 4 - 1 && output.get().results.count < count {
         frame += 1
-        try require(frame < count * 4, "The encoder dropped most synthetic frames")
         var created: CVPixelBuffer?
         let status = CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &created)
@@ -339,10 +336,15 @@ private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: Video
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
-        try encoder.encode(buffer, time: CMTime(value: Int64(frame), timescale: 30), sequence: UInt32(frame), forceKeyFrame: packets.isEmpty)
-        try require(ready.wait(timeout: .now() + 10) == .success, "The synthetic encoder did not finish")
-        if let result = output.get() { packets.append(try result.get()) }
+        try encoder.encode(buffer, time: CMTime(value: Int64(frame), timescale: 30), sequence: UInt32(frame), forceKeyFrame: frame == 1)
     }
+    encoder.stop() // Completes all pending frames before invalidating the session.
+    let completed = output.get()
+    let encoded = try completed.results.map { try $0.get() }
+    try require(encoded.count + completed.dropped == frame && encoded.count >= count,
+                "Synthetic H.264: submitted \(frame), encoded \(encoded.count), dropped \(completed.dropped), needed \(count)")
+    let packets = Array(encoded.prefix(count))
+    try require(zip(packets, packets.dropFirst()).allSatisfy { $0.sequence < $1.sequence }, "Synthetic H.264 frames arrived out of order")
     try require(packets[0].hasParameterSets && packets.dropFirst().allSatisfy { $0.sps.isEmpty }, "Expected one keyframe followed by dependent frames")
     return packets
 }

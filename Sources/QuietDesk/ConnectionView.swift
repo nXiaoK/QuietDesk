@@ -8,6 +8,9 @@ struct ConnectionView: View {
     @ObservedObject private var account: AccountModel
     @ObservedObject private var benchmarkStore: RouteQualityBenchmarkStore
     @ObservedObject private var portMappings: PortMappingManager
+    @Environment(\.controlActiveState) private var windowState
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var devicePreview = FocusedDevicePreview()
     @Binding var showOptions: Bool
     let openCaps: () -> Void
     let openTraffic: () -> Void
@@ -113,6 +116,16 @@ struct ConnectionView: View {
     }
 
     var body: some View {
+        let selectedPeer = accountDevices?.first { $0.id == selectedAccountDeviceID }
+        let target: FocusedDevicePreview.Target? = {
+            guard windowState == .key, scenePhase == .active else { return nil }
+            if let selectedRecord { return .record(selectedRecord.id) }
+            if let selectedPeer, let owner = AccountInstallationBinding(snapshot: account.snapshot) {
+                return .account(owner, selectedPeer.id)
+            }
+            return nil
+        }()
+        let previewImage = devicePreview.image(for: target)
         ConnectionEntryView(
             records: displayedRecords,
             selectedRecord: selectedRecord,
@@ -277,7 +290,7 @@ struct ConnectionView: View {
                     allPeers: account.snapshot?.devices ?? devices,
                     wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
                         ? .init(wake: account.wake, bridge: account.bridge) : nil,
-                    selectedPeer: devices.first { $0.id == selectedAccountDeviceID }
+                    selectedPeer: selectedPeer, previewImage: previewImage
                 )
             },
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
@@ -292,8 +305,17 @@ struct ConnectionView: View {
             allowsStandaloneForRecord: { record in
                 guard let address = try? AccountAddress.parsed(record.address) else { return true }
                 return accountDevices?.contains { $0.nid == address.nid } == true
-            }
+            },
+            previewImage: previewImage
         )
+        .onChange(of: target, initial: true) { _, focused in
+            devicePreview.focus(focused) { [models, selectedRecord] in
+                if let selectedRecord { return await models.devicePreview(for: selectedRecord) }
+                if let selectedPeer { return await models.devicePreview(for: selectedPeer) }
+                return nil
+            }
+        }
+        .onDisappear { devicePreview.focus(nil) }
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 Spacer()

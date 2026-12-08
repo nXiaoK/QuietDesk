@@ -391,6 +391,10 @@ private struct RemoteCanvasChecks {
             try present(second, secondPixel, sideReceiver, sideDecoders.read()[1])
             for _ in 0..<20 where !side.displayWindowReady { drainCanvasDisplay() }
             try require(side.displayWindowReady && main.displayWindowReady, "Both separately bound pictures did not become ready")
+            let backgroundCanvas = mainWindow.isKeyWindow ? side : main
+            try require(backgroundCanvas.window?.isKeyWindow == false && backgroundCanvas.confirmedPreviewFrame() != nil
+                        && backgroundCanvas.confirmedScreenshotFrame() == nil,
+                        "A device card could not reuse a visible background session frame independently of the screenshot shortcut")
             guard let mainFrame = main.presentedDisplayPreview(), let thumbnail = RemoteFrameSnapshot(frame: mainFrame.frame).previewImage()
             else { throw CanvasCheckFailure("The watermarked frame could not be downscaled") }
             try require(thumbnail.width == 640 && thumbnail.height == 480, "The preview exceeded its pixel budget")
@@ -438,7 +442,7 @@ private struct RemoteCanvasChecks {
             try snapshot(false, name: "thumbnails")
             side.reset()
             sideWindow.close()
-            try require(main.presentedDisplayPreview()?.stream == first && side.presentedDisplayPreview() == nil,
+            try require(main.presentedDisplayPreview()?.stream == first && side.presentedDisplayPreview() == nil && side.confirmedPreviewFrame() == nil,
                         "Closing a window exposed cached pixels or cleared the other display")
             try snapshot(false, name: "window-closed")
         }

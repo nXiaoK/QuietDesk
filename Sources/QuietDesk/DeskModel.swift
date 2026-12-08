@@ -5,6 +5,7 @@ import Network
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import IOKit.hid
+import ImageIO
 @preconcurrency import QuietDeskCore
 
 @MainActor
@@ -3455,6 +3456,20 @@ final class DeskModel: ObservableObject, Identifiable {
         do {
             let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
             guard generation == token, pending[id] === candidate else { return }
+            if first == AccountExchange.previewPrefix.first {
+                guard let owner = AccountInstallationBinding(snapshot: services.account.snapshot) else { return }
+                let exchange = accountHost.beginExchange()
+                let host = AccountHostExchange(credentials: accountHost.credentials, owner: owner, unattendedPassword: .shared)
+                try await host.servePreview(on: connection, firstByte: first, bridge: services.account.bridge,
+                    requiresConfirmation: { self.services.account.snapshot?.settings.confirmAccountDirect != false },
+                    authorize: { decision in
+                        self.generation == token && self.pending[id] === candidate && self.mayShareDevicePreview
+                            && AccountInstallationBinding(snapshot: self.services.account.snapshot) == owner
+                            && self.accountHost.permits(decision, for: exchange)
+                    }, capture: { try await self.captureDevicePreview() })
+                approved = true
+                return
+            }
             if first == AccountExchange.prefix.first {
                 guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return }
                 let exchange = accountHost.beginExchange()
@@ -3487,6 +3502,35 @@ final class DeskModel: ObservableObject, Identifiable {
         } catch {
             candidate.close(error.localizedDescription)
         }
+    }
+
+    private var mayShareDevicePreview: Bool {
+        mayAcceptAccountHandshake && services.account.managedHostAccess.mode == .personal && !managedMac.recoveryEnabled
+            && presentationRoom == nil && canAdmitDesktop() && !inboundApprovalPending
+            && ScreenLockState.isUnlockedOnConsole && CGPreflightScreenCaptureAccess()
+    }
+
+    private func captureDevicePreview() async throws -> Data {
+        let content = try await Self.loadShareableContent()
+        guard mayShareDevicePreview else { throw DeskError.invalid("设备预览已结束") }
+        let display = try selectShareableDisplay(content.displays).display
+        let scale = min(1, Double(AccountRouteRunner.previewLongestEdge) / Double(max(1, display.width, display.height)))
+        let configuration = SCStreamConfiguration()
+        configuration.width = max(1, Int(Double(display.width) * scale))
+        configuration.height = max(1, Int(Double(display.height) * scale))
+        configuration.showsCursor = false
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        guard mayShareDevicePreview, try selectShareableDisplay(content.displays).display.displayID == display.displayID else {
+            throw DeskError.invalid("设备预览的共享目标已变更")
+        }
+        let data = NSMutableData()
+        guard let writer = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw DeskError.invalid("设备预览编码失败")
+        }
+        CGImageDestinationAddImage(writer, image, [kCGImageDestinationLossyCompressionQuality: 0.65] as CFDictionary)
+        guard CGImageDestinationFinalize(writer) else { throw DeskError.invalid("设备预览编码失败") }
+        return data as Data
     }
 
     /// Standalone service never installs desktop message handlers or creates a capture/input session.
@@ -5239,7 +5283,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    private func accountDestination(for peer: AccountPeerState) throws -> AccountLaunchTarget {
+    func accountDestination(for peer: AccountPeerState) throws -> AccountLaunchTarget {
         let address = try AccountAddress(nid: peer.nid)
         let record = connections.first { $0.deviceID == peer.uuid || $0.address == address.canonicalAddress }
         let destination = try accountDestination(address, recordID: record?.id, savesRecord: false)
@@ -10089,6 +10133,41 @@ final class DeskModel: ObservableObject, Identifiable {
     private var screenshotSessionVisible: Bool {
         mode == .viewer && connected && !sessionInputSuspended && !displaySwitchWorking
             && !displayOverviewActive && canvas.displayWindowReady
+    }
+
+    var devicePreviewAccountID: UUID? {
+        guard connected, let attempt = accountAttempt, attempt.destination.matches(services.account.snapshot),
+              let cache = attempt.cache, cache.credential.scope == .full else { return nil }
+        return cache.host.uuid
+    }
+
+    func isDevicePreviewSession(for record: ConnectionRecord) -> Bool {
+        guard connected, accountAttempt == nil, currentRecordID == record.id else { return false }
+        return record.deviceID == nil || record.deviceID == viewerSession.mappingHostDeviceID
+    }
+
+    func deviceCardPreview(while isSelectedDevice: @escaping @MainActor () -> Bool,
+                           fallback: (@MainActor () async -> CGImage?)? = nil) async -> DeviceCardPreview? {
+        let session = viewerSession
+        let permission = session.tools.snapshot
+        let display = remoteSelectedDisplayID
+        let authorized = { @MainActor [weak self, weak session] in
+            guard let self, let session, self.viewerSession === session, self.screenshotSessionVisible,
+                  !self.viewerInPresentation, !self.screenWallViewer, self.activeRouteBenchmarkOverride == nil,
+                  self.remoteSelectedDisplayID == display, self.viewerPermits(.view),
+                  session.tools.snapshot == permission else { return false }
+            return isSelectedDevice()
+        }
+        guard !Task.isCancelled, authorized() else { return nil }
+        let image: CGImage?
+        if let frame = canvas.confirmedPreviewFrame() {
+            let snapshot = RemoteFrameSnapshot(frame: frame)
+            image = await Task.detached(priority: .userInitiated) { snapshot.previewImage() }.value
+        } else {
+            image = await fallback?()
+        }
+        guard !Task.isCancelled, authorized(), let image else { return nil }
+        return DeviceCardPreview(image: image, isAuthorized: authorized)
     }
 
     private func reportScreenshotFailure(_ message: String, in window: NSWindow) {

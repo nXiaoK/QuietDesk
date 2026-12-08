@@ -557,8 +557,13 @@ final class RemoteCanvas: NSView {
     private var screenshotCandidates = PresentedScreenshotFrames()
 
     func confirmedScreenshotFrame() -> CVPixelBuffer? {
+        guard window?.isKeyWindow == true else { return nil }
+        return confirmedPreviewFrame()
+    }
+
+    func confirmedPreviewFrame() -> CVPixelBuffer? {
         guard #available(macOS 14.4, *), displayWindowReady, !isHiddenOrHasHiddenAncestor,
-              window?.isKeyWindow == true, window?.isVisible == true, window?.isMiniaturized == false,
+              window?.isVisible == true, window?.isMiniaturized == false,
               videoLayer.status == .rendering,
               let presented = videoLayer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
         return screenshotCandidates.confirmed(presented, now: SessionClock.uptime)

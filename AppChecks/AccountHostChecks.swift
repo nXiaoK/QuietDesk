@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import Network
@@ -32,6 +33,8 @@ private final class HostCheckListener {
     var confirmation: Confirmation = .deny
     var confirmationCount = 0
     var unattended: (owner: AccountInstallationBinding, password: UnattendedPassword)?
+    var requiresPreviewConfirmation = false
+    var capturePreview: () throws -> Data = { throw HostCheckFailure("Unexpected preview capture") }
     private(set) var organizationPolicy: OrganizationSessionPolicy?
     private(set) var authenticatedRoles: Set<MediaChannelRole> = []
     private let bridge: any AccountKernelBridge
@@ -95,9 +98,15 @@ private final class HostCheckListener {
                 let exchange = self.access.beginExchange()
                 do {
                     let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
-                    guard first == AccountExchange.prefix.first else { return }
                     let host = AccountHostExchange(credentials: credentials, owner: self.unattended?.owner,
                                                    unattendedPassword: self.unattended?.password, isOnConsole: { true })
+                    if first == AccountExchange.previewPrefix.first {
+                        try await host.servePreview(on: connection, firstByte: first, bridge: self.bridge,
+                            requiresConfirmation: { self.requiresPreviewConfirmation }, authorize: { self.access.permits($0, for: exchange) },
+                            capture: { try self.capturePreview() })
+                        return
+                    }
+                    guard first == AccountExchange.prefix.first else { return }
                     _ = try await host.serve(on: connection, firstByte: first, bridge: self.bridge,
                         authorize: { self.access.permits($0, for: exchange) },
                         confirm: { decision in
@@ -253,6 +262,23 @@ struct AccountHostChecks {
             func exchange(_ kernel: AccountKernelProcess = viewer) async throws -> AccountExchangeResult {
                 try await Self.exchange(with: kernel, target: .account(hostState.device.uuid), endpoint: endpoint)
             }
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 32,
+                bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+                bytesPerRow: 0, bitsPerPixel: 0)!
+            let thumbnail = bitmap.representation(using: .jpeg, properties: [:])!
+            var captures = 0
+            listener.capturePreview = { captures += 1; return thumbnail }
+            func preview(_ kernel: AccountKernelProcess = viewer) async throws -> Data {
+                try await Self.withConnection(to: endpoint) { connection in
+                    try await AccountExchange.requestPreview(connection: connection, bridge: kernel, device: hostState.device.uuid)
+                }
+            }
+            guard let owner = AccountInstallationBinding(snapshot: hostState) else { throw HostCheckFailure("Missing fixture account") }
+            let passwords = UnattendedPassword(directory: directory, readsLegacyKeychain: false)
+            listener.unattended = (owner, passwords)
+            let direct = try await preview()
+            try requireHost(direct == thumbnail && captures == 1 && listener.confirmationCount == 0,
+                            "Silent same-account direct access did not return one frame")
             let initial = try credential(from: await exchange())
             let channels = try MediaChannelRole.allCases.map { try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: $0) }
             defer { channels.forEach { $0.close() } }
@@ -275,11 +301,8 @@ struct AccountHostChecks {
             try await assertReject(try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: .control))
             print("PASS code-free account host, all five ALPNs, direct disable and legacy rejection")
 
-            guard let owner = AccountInstallationBinding(snapshot: hostState) else { throw HostCheckFailure("Missing fixture account") }
-            let passwords = UnattendedPassword(directory: directory, readsLegacyKeychain: false)
             let pin = String(format: "%06d", Int.random(in: 0...999_999))
             try passwords.save(pin, expiresAt: nil, for: owner)
-            listener.unattended = (owner, passwords)
             try await update(host, direct: true, confirm: false)
             listener.access.apply(try await state(host))
             listener.confirmation = .allow
@@ -291,14 +314,27 @@ struct AccountHostChecks {
             try await update(host, direct: true, confirm: true)
             listener.access.apply(try await state(host))
             listener.confirmation = .deny
+            listener.requiresPreviewConfirmation = true
+            let unverified = try? await preview()
+            try requireHost(unverified == nil && captures == 1 && listener.confirmationCount == 1,
+                            "Selecting an unverified peer captured a frame or asked for host approval")
             try reject(try await pinExchange(""), reason: "unattended_pin_required")
             let wrong = pin == "000000" ? "000001" : "000000"
             try reject(try await pinExchange(wrong), reason: "unattended_pin_invalid")
             _ = try credential(from: await pinExchange(pin))
             _ = try credential(from: await pinExchange(""))
+            let verified = try await preview()
+            let foreign = try? await preview(outsider)
+            try requireHost(verified == thumbnail && foreign == nil && captures == 2,
+                            "The verified viewer did not get exactly one frame or another account could obtain it")
             try requireHost(listener.confirmationCount == 1, "An unattended attempt requested on-device approval")
             try reject(try await exchange(), reason: "denied")
             try requireHost(listener.confirmationCount == 2, "A legacy request reused unattended password verification")
+            listener.capturePreview = { try passwords.remove(owner); captures += 1; return thumbnail }
+            let revoked = try? await preview()
+            try requireHost(revoked == nil && captures == 3 && listener.confirmationCount == 2,
+                            "The preview released a frame after its local unattended grant was revoked")
+            print("PASS one-shot preview, same-account PIN authorization, no prompt and in-flight revocation")
             listener.unattended = nil
             print("PASS same-account PIN, remembered reconnection and one-time legacy approval")
 
@@ -395,6 +431,12 @@ struct AccountHostChecks {
 
     private static func exchange(with bridge: AccountKernelProcess, target: AccountExchangeTarget, endpoint: NWEndpoint,
                                  unattendedPIN: String? = nil) async throws -> AccountExchangeResult {
+        try await withConnection(to: endpoint) { connection in
+            try await AccountExchange.request(connection: connection, bridge: bridge, target: target, unattendedPIN: unattendedPIN)
+        }
+    }
+
+    private static func withConnection<T>(to endpoint: NWEndpoint, _ run: (NWConnection) async throws -> T) async throws -> T {
         let connection = NWConnection(to: endpoint, using: .tcp)
         defer { connection.cancel() }
         let _: Void = try await CallbackOperation.run { ready in
@@ -411,7 +453,7 @@ struct AccountHostChecks {
             queue.asyncAfter(deadline: .now() + 4) { ready(.failure(HostCheckFailure("Host fixture TCP did not connect"))) }
         }
         connection.stateUpdateHandler = nil
-        return try await AccountExchange.request(connection: connection, bridge: bridge, target: target, unattendedPIN: unattendedPIN)
+        return try await run(connection)
     }
 
     @MainActor

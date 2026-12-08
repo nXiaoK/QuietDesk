@@ -275,7 +275,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         // The unchanged TLS 1.2 ClientHello begins with a TLS handshake record.
         guard let first else { return .pending(1) }
         if first == 0x16 { return tlsRoute(framer) }
-        guard first == 0x51 else { return .invalid }
+        guard first == 0x51 || first == AccountExchange.previewPrefix.first else { return .invalid }
 
         var prefix: Data?
         _ = framer.parseInput(minimumIncompleteLength: 5, maximumLength: 5) { buffer, _ in
@@ -285,7 +285,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
         }
         guard let prefix else { return .pending(5) }
         if prefix == ConnectionApproval.approvalPrefix { return .approval }
-        if prefix == AccountExchange.prefix { return .exchange }
+        if prefix == AccountExchange.prefix || prefix == AccountExchange.previewPrefix { return .exchange }
         guard prefix == ConnectionApproval.trustedPrefix || prefix == Self.wallPrefix else { return .invalid }
 
         var route = Route.pending(21)

@@ -37,6 +37,7 @@ struct ScreenWallChecks {
             device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [first, second])
         let services = DeskServices(account: AccountModel(bridge: OfflineBridge(), remembersConfiguration: false,
                                                           snapshot: snapshot))
+        try await checkFocusedPreview(owner: AccountInstallationBinding(snapshot: snapshot)!, peer: first.uuid)
         let models = DeskModels(services: services)
         models.screenWall.add(first, models: models)
         models.screenWall.add(second, models: models)
@@ -210,6 +211,61 @@ struct ScreenWallChecks {
         print("PASS live, refused and disconnected tiles, network failure, revocation and cleared image cache (cleared in \(stoppedAt.duration(to: .now)))")
 
 
+    }
+
+    @MainActor
+    private static func checkFocusedPreview(owner: AccountInstallationBinding, peer: UUID) async throws {
+        let preview = FocusedDevicePreview()
+        let first = FocusedDevicePreview.Target.account(owner, peer), second = FocusedDevicePreview.Target.record(peer)
+        func jpeg(width: Int) throws -> Data {
+            guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 8, bitsPerSample: 8,
+                samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+                let data = bitmap.representation(using: .jpeg, properties: [:]) else { throw CheckFailure("Could not encode a fixture image") }
+            return data
+        }
+        let valid = try jpeg(width: 16), oversized = try jpeg(width: AccountRouteRunner.previewLongestEdge + 1)
+        let image = try AccountRouteRunner.decodePreview(valid)
+        guard image.width == 16, image.height == 8, (try? AccountRouteRunner.decodePreview(valid.prefix(12))) == nil,
+              (try? AccountRouteRunner.decodePreview(oversized)) == nil else { throw CheckFailure("Invalid preview JPEG accepted") }
+        var authorized = true, attempts: [FocusedDevicePreview.Target?] = [], cancelled = 0
+        var pending: [Int: CheckedContinuation<DeviceCardPreview?, Never>] = [:]
+        defer { for request in pending.values { request.resume(returning: nil) } }
+        func focus(_ target: FocusedDevicePreview.Target?) {
+            preview.focus(target) {
+                let index = attempts.count
+                attempts.append(target)
+                // Deliver even after cancellation to exercise an already in-flight network or decoder callback.
+                let result: DeviceCardPreview? = await withCheckedContinuation { pending[index] = $0 }
+                if Task.isCancelled { cancelled += 1 }
+                return result
+            }
+        }
+        let picture = DeviceCardPreview(image: image, isAuthorized: { authorized })
+        focus(first)
+        try await wait("Focused account device was never requested") { pending[0] != nil }
+        focus(first)
+        focus(second)
+        try await wait("Newly selected record was never requested") { pending[1] != nil }
+        pending.removeValue(forKey: 1)?.resume(returning: picture)
+        try await wait("Focused device did not show its frame") { preview.image(for: second) != nil }
+        pending.removeValue(forKey: 0)?.resume(returning: picture)
+        try await wait("Switching devices did not cancel the previous request") { cancelled == 1 }
+        guard attempts == [first, second], preview.image(for: first) == nil, preview.image(for: second) === image else {
+            throw CheckFailure("A duplicate or late response overwrote a different focused device")
+        }
+        authorized = false
+        guard preview.image(for: second) == nil else { throw CheckFailure("Revoked preview remained visible") }
+        focus(nil)
+        authorized = true
+        focus(second)
+        try await wait("Regaining focus did not request a new frame") { pending[2] != nil }
+        focus(nil)
+        pending.removeValue(forKey: 2)?.resume(returning: picture)
+        try await wait("Losing window focus did not cancel in-flight work") { cancelled == 2 }
+        guard attempts == [first, second, second], preview.image(for: second) == nil else {
+            throw CheckFailure("An unfocused device retained or fetched another image")
+        }
+        print("PASS device hero selects one frame per focus, ignores late results and hides revoked content")
     }
 
     private static func containsWatermark(_ image: CGImage) -> Bool {

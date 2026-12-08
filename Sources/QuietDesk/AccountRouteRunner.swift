@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import Network
 import QuietDeskCore
 
@@ -204,12 +206,8 @@ struct AccountRouteRunner {
             try Task.checkCancellation()
             guard let route = candidates.next() else {
                 guard let pendingStage = nextStage else { break }
-                let stage = requiresProxy && pendingStage == .lines ? .relay : pendingStage
-                guard stage != .preferred, plan.mode == .account, let uuid = plan.target.uuid else { throw invalidRoute }
-                let fallback = try await AccountIDConnection.routes(for: uuid, through: bridge, stage: stage)
-                guard fallback.mode == .account, fallback.session == nil, fallback.target.uuid == uuid,
-                      fallback.target.nid == target.nid,
-                      fallback.nextStage == nil || (stage == .lines && fallback.nextStage == .relay) else { throw invalidRoute }
+                guard plan.mode == .account, let uuid = plan.target.uuid else { throw invalidRoute }
+                let fallback = try await nextRoutes(pendingStage, uuid: uuid, nid: target.nid, requiresProxy: requiresProxy)
                 nextStage = fallback.nextStage
                 candidates = fallback.routes.makeIterator()
                 continue
@@ -309,6 +307,76 @@ struct AccountRouteRunner {
         }
         throw AccountKernelError(code: "no_route", message: lastFailure?.localizedDescription
             ?? (requiresProxy ? "没有可用的必经代理线路" : "没有可达线路"))
+    }
+
+    private func nextRoutes(_ requested: AccountRoutePlan.Stage, uuid: UUID, nid: Int,
+                            requiresProxy: Bool) async throws -> AccountRoutePlan {
+        let stage = requiresProxy && requested == .lines ? .relay : requested
+        guard stage != .preferred else { throw invalidRoute }
+        let plan = try await AccountIDConnection.routes(for: uuid, through: bridge, stage: stage)
+        guard plan.mode == .account, plan.session == nil, plan.target.uuid == uuid, plan.target.nid == nid,
+              plan.nextStage == nil || (stage == .lines && plan.nextStage == .relay) else { throw invalidRoute }
+        return plan
+    }
+
+    /// Acquires one image without claiming a desktop session or invoking its interactive authorization flow.
+    func preview(_ target: AccountLaunchTarget) async throws -> CGImage {
+        guard let device = target.peer, target.teamDevice == nil, !device.isSelf else { throw invalidRoute }
+        let publicDirect = !OutboundProxyRouting.required(.direct)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        let plan = try await AccountIDConnection.routes(for: device.uuid, through: bridge, stage: .preferred, publicDirect: publicDirect)
+        guard plan.mode == .account, plan.session == nil, plan.target.uuid == device.uuid, plan.target.nid == device.nid else {
+            throw invalidRoute
+        }
+        var routes = plan.routes.makeIterator()
+        var nextStage = plan.nextStage
+        var requiresProxy = false
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
+            guard let route = routes.next() else {
+                guard let stage = nextStage else { break }
+                let fallback = try await nextRoutes(stage, uuid: device.uuid, nid: device.nid, requiresProxy: requiresProxy)
+                routes = fallback.routes.makeIterator()
+                nextStage = fallback.nextStage
+                continue
+            }
+            let proxied = Self.requiresProxy(route)
+            if requiresProxy && !proxied || route.kind == .publicDirect && !publicDirect { continue }
+            requiresProxy = proxied
+            if let relay = route.relay, relay.deviceID != device.uuid { throw invalidRoute }
+            let lease: AccountRouteLease
+            do { lease = try await open(route) }
+            catch { try Task.checkCancellation(); continue }
+            defer { lease.close() }
+            let socket: NWConnection
+            do {
+                socket = try await readyConnection(host: lease.host, port: lease.port, direct: route.usesDirectSocket,
+                    timeout: min(.milliseconds(1500), ContinuousClock.now.duration(to: deadline)))
+            } catch { try Task.checkCancellation(); continue }
+            do {
+                let jpeg = try await AccountExchange.requestPreview(connection: socket, bridge: bridge, device: device.uuid)
+                return try Self.decodePreview(jpeg)
+            } catch let error as AccountExchangeFailure where error.allowsAlternateRoute {
+                continue
+            }
+        }
+        throw AccountKernelError(code: "no_route", message: "设备预览暂不可用")
+    }
+
+    nonisolated static let previewLongestEdge = 960
+
+    nonisolated static func decodePreview(_ jpeg: Data) throws -> CGImage {
+        guard jpeg.count <= AccountExchange.maximumPreviewBytes,
+              let source = CGImageSourceCreateWithData(jpeg as CFData, nil), CGImageSourceGetType(source) == UTType.jpeg.identifier as CFString,
+              CGImageSourceGetCount(source) == 1, CGImageSourceGetStatus(source) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              (1...previewLongestEdge).contains(width), (1...previewLongestEdge).contains(height),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+            throw DeskError.invalid("设备预览图片无效")
+        }
+        return image
     }
 
     func open(_ route: AccountRoutePlan.Route, session: String? = nil,

@@ -88,12 +88,8 @@ final class AccountHostExchange {
             } else if decision.unattendedPIN?.isEmpty == false {
                 return .deny
             } else {
-                let hadLegacyGrant = try owner.map { owner in
-                    guard decision.mode == .account, unattendedPassword != nil else { return false }
-                    return try KeyStore.unattendedGrants.load(.init(server: owner.serverURL, account: owner.account,
-                                                                  peer: decision.peer.uuid)) != nil
-                } ?? false
-                choice = decision.action == .confirm || hadLegacyGrant ? await confirm(decision) : .allow
+                let legacy = try hasLegacyGrant(for: decision)
+                choice = decision.action == .confirm || legacy ? await confirm(decision) : .allow
             }
         } catch {
             return .deny
@@ -133,6 +129,37 @@ final class AccountHostExchange {
             issuanceFailure = error
             return .deny
         }
+    }
+
+    private func hasLegacyGrant(for decision: AccountExchangeDecision) throws -> Bool {
+        guard decision.mode == .account, unattendedPassword != nil, let owner else { return false }
+        return try KeyStore.unattendedGrants.load(.init(server: owner.serverURL, account: owner.account, peer: decision.peer.uuid)) != nil
+    }
+
+    func servePreview(on connection: NWConnection, firstByte: UInt8, bridge: any AccountKernelBridge,
+                      requiresConfirmation: @escaping @MainActor @Sendable () -> Bool = { false },
+                      authorize: @escaping @MainActor (AccountExchangeDecision) -> Bool,
+                      capture: @escaping @MainActor @Sendable () async throws -> Data) async throws {
+        enum Grant: Equatable { case direct, unattended(Data) }
+        var initial: Grant?
+        try await AccountExchange.servePreview(connection: connection, bridge: bridge, firstByte: firstByte,
+            permits: { decision in
+                guard authorize(decision), let owner = self.owner, let passwords = self.unattendedPassword else { return false }
+                let current: Grant
+                do {
+                    if let policy = try passwords.load(owner) {
+                        guard try passwords.verify("", peer: decision.peer.uuid, policy: policy) == nil else { return false }
+                        current = .unattended(policy.salt)
+                    } else {
+                        guard decision.action == .approve, !requiresConfirmation(),
+                              try !self.hasLegacyGrant(for: decision) else { return false }
+                        current = .direct
+                    }
+                } catch { return false }
+                if let initial { return initial == current }
+                initial = current
+                return true
+            }, capture: capture)
     }
 
     nonisolated static func firstUnsecuredByte(on connection: NWConnection) async throws -> UInt8 {

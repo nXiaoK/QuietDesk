@@ -249,6 +249,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     var idConnectUnavailable: String? = nil
     var idConnectionForm: ((Binding<ConnectionEntryIDDraft>, Bool, @escaping () -> Void) -> AnyView)? = nil
     var allowsStandaloneForRecord: (ConnectionRecord) -> Bool = { _ in true }
+    var previewImage: CGImage?
 
     @State private var sheet: Sheet?
     @State private var query = ""
@@ -642,7 +643,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         .padding(.top, 22)
         .padding(.bottom, 34)
         .frame(maxWidth: .infinity, minHeight: 278, alignment: .leading)
-        .background { DeskDeviceHeroArtwork() }
+        .background { DeskDeviceHeroArtwork(previewImage: previewImage) }
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 

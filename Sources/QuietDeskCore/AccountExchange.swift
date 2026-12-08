@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 
@@ -39,6 +40,10 @@ public struct AccountExchangeFailure: LocalizedError, Sendable {
 
 public enum AccountExchange {
     public static let prefix = Data([0x51, 0x44, 0x50, 0x58, 0x01])
+    // Old listeners reject this prefix before they can start an interactive connection approval.
+    public static let previewPrefix = Data([0x50, 0x44, 0x50, 0x56, 0x01])
+    private static let previewRequestContext = Data("QuietDesk preview request v1".utf8)
+    public static let maximumPreviewBytes = 384 * 1024
     static let maximumFrameSize = 8192
     fileprivate static let incompleteMessage = "账号握手连接已中断"
 
@@ -66,6 +71,38 @@ public enum AccountExchange {
                         deadlines: Deadlines,
                         unattendedPIN: String? = nil,
                         onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
+        try await requestResult(connection: connection, bridge: bridge, target: target, deadlines: deadlines,
+            wirePrefix: prefix, unattendedPIN: unattendedPIN, onAwaitingHostResult: onAwaitingHostResult) { result, _ in result }
+    }
+
+    /// Reads one authenticated image over the same socket as the certificate exchange.
+    public static func requestPreview(connection: NWConnection, bridge: any AccountKernelBridge, device: UUID) async throws -> Data {
+        let timer = TCPByteStream(connection).cancelAfter(seconds: 6)
+        defer { timer.cancel() }
+        return try await requestResult(connection: connection, bridge: bridge, target: .account(device), deadlines: Deadlines(),
+            wirePrefix: previewPrefix, unattendedPIN: nil, onAwaitingHostResult: nil) { result, wire in
+            guard case .approved(let key, let host) = result, host.uuid == device, key.scope == .full, !key.persistent else {
+                throw DeskError.invalid("设备预览未获授权")
+            }
+            // Confirm the preview purpose under the fresh key before the host touches the screen.
+            let secret = SymmetricKey(data: key.key)
+            guard let request = try AES.GCM.seal(Data(), using: secret, authenticating: previewRequestContext).combined else {
+                throw invalidBridgeStep
+            }
+            try Task.checkCancellation()
+            try await wire.send(request)
+            let length = try await wire.read(count: 4).reduce(0) { $0 << 8 | Int($1) }
+            // Combined AES-GCM includes the 12-byte nonce and 16-byte tag.
+            guard (29...maximumPreviewBytes + 28).contains(length) else { throw invalidFrameLength }
+            let box = try AES.GCM.SealedBox(combined: await wire.read(count: length))
+            return try AES.GCM.open(box, using: secret, authenticating: previewPrefix)
+        }
+    }
+
+    private static func requestResult<T>(connection: NWConnection, bridge: any AccountKernelBridge, target: AccountExchangeTarget,
+                                         deadlines: Deadlines, wirePrefix: Data, unattendedPIN: String?,
+                                         onAwaitingHostResult: (@Sendable () async -> Void)?,
+                                         finishResult: (AccountExchangeResult, TCPByteStream) async throws -> T) async throws -> T {
         let wire = TCPByteStream(connection)
         defer { connection.cancel() }
         return try await withTaskCancellationHandler {
@@ -87,7 +124,7 @@ public enum AccountExchange {
                 var completed = false
                 defer { if !completed { cancel(start.session, bridge: bridge) } }
                 try Task.checkCancellation()
-                try await wire.send(prefix + frame(start.send))
+                try await wire.send(wirePrefix + frame(start.send))
                 sentPrefix = true
                 let h1 = try await readFrame(wire, timeout: deadlines.hostFirstFrame)
                 stage = .afterHostReply
@@ -107,7 +144,7 @@ public enum AccountExchange {
                 guard finish.done, let result = finish.result else { throw invalidBridgeStep }
                 try Task.checkCancellation()
                 completed = true
-                return result
+                return try await finishResult(result, wire)
             } catch {
                 try Task.checkCancellation()
                 throw AccountExchangeFailure(stage: stage, sentPrefix: sentPrefix, underlyingError: error)
@@ -141,13 +178,48 @@ public enum AccountExchange {
         }
     }
 
+    /// The exchange key is used once to encrypt the response; it is never installed in the host credential table.
+    public static func servePreview(connection: NWConnection, bridge: any AccountKernelBridge, firstByte: UInt8,
+                                    permits: @escaping @MainActor @Sendable (AccountExchangeDecision) -> Bool,
+                                    capture: @escaping @MainActor @Sendable () async throws -> Data) async throws {
+        let wire = TCPByteStream(connection)
+        let timer = wire.cancelAfter(seconds: 6)
+        defer { timer.cancel() }
+        let result = try await serve(connection: connection, bridge: bridge, firstByte: firstByte, deadlines: Deadlines(),
+            wirePrefix: previewPrefix, afterApproval: { decision, key, startedAt in
+                let secret = SymmetricKey(data: key.key)
+                let request = try AES.GCM.SealedBox(combined: await wire.read(count: 28))
+                _ = try AES.GCM.open(request, using: secret, authenticating: previewRequestContext)
+                guard let lifetime = decision.expiresInMs, lifetime > 0 else { throw invalidBridgeStep }
+                let deadline = startedAt.advanced(by: .milliseconds(min(6_000, lifetime)))
+                guard ContinuousClock.now < deadline, await permits(decision) else { throw invalidBridgeStep }
+                let image = try await capture()
+                try Task.checkCancellation()
+                guard !image.isEmpty, image.count <= maximumPreviewBytes, ContinuousClock.now < deadline, await permits(decision) else { throw invalidBridgeStep }
+                guard let sealed = try AES.GCM.seal(image, using: secret, authenticating: previewPrefix).combined else {
+                    throw invalidBridgeStep
+                }
+                var length = UInt32(sealed.count).bigEndian
+                try await wire.send(withUnsafeBytes(of: &length) { Data($0) } + sealed)
+            }, decideWithStart: { decision, _ in
+                guard decision.mode == .account, decision.peer.sameAccount, decision.scope == .full,
+                      await permits(decision),
+                      let key = try? AccountSessionCredential(id: UUID(), key: PairingKey.generate().data,
+                                                              scope: .full, exp: decision.exp, persistent: false) else { return .deny }
+                return .allow(key)
+            })
+        guard case .approved = result else { throw DeskError.invalid("设备预览未获授权") }
+    }
+
     private static func serve(connection: NWConnection, bridge: any AccountKernelBridge, firstByte: UInt8?, deadlines: Deadlines,
+                              wirePrefix: Data = prefix,
+                              afterApproval: (@Sendable (AccountExchangeDecision, AccountSessionCredential, ContinuousClock.Instant) async throws -> Void)? = nil,
                               decideWithStart: @escaping @Sendable (AccountExchangeDecision, ContinuousClock.Instant) async -> AccountExchangeAuthorization
     ) async throws -> AccountHostExchangeResult {
         let wire = TCPByteStream(connection)
         defer { connection.cancel() }
         return try await withTaskCancellationHandler {
-            let v1 = try await readFrame(wire, timeout: deadlines.viewerFirstFrame, expectPrefix: true, firstByte: firstByte)
+            let v1 = try await readFrame(wire, timeout: deadlines.viewerFirstFrame, expectPrefix: wirePrefix, firstByte: firstByte)
             let start: HostStart = try await bridge.call("qdax.host.start", params: Empty())
             var completed = false
             defer { if !completed { cancel(start.session, bridge: bridge) } }
@@ -189,7 +261,9 @@ public enum AccountExchange {
             guard finish.done, let h2 = finish.send else { throw invalidBridgeStep }
             completed = true
             try await sendHostResult(h2, over: wire, ending: finish.endSession, bridge: bridge)
-            return finish.rejected.map(AccountHostExchangeResult.rejected) ?? result
+            if let rejection = finish.rejected { return .rejected(rejection) }
+            if case .approved(let credential, _) = result { try await afterApproval?(decision, credential, startedAt) }
+            return result
         } onCancel: { connection.cancel() }
     }
 
@@ -198,13 +272,13 @@ public enum AccountExchange {
         return Data([UInt8(payload.count >> 8), UInt8(truncatingIfNeeded: payload.count)]) + payload
     }
 
-    private static func readFrame(_ wire: TCPByteStream, timeout: Duration, expectPrefix: Bool = false,
+    private static func readFrame(_ wire: TCPByteStream, timeout: Duration, expectPrefix: Data? = nil,
                                   firstByte: UInt8? = nil) async throws -> Data {
         try await withThrowingTaskGroup(of: Data.self) { group in
             group.addTask {
                 try await withTaskCancellationHandler {
                     let incomplete = DeskError.invalid(incompleteMessage)
-                    if expectPrefix {
+                    if let prefix = expectPrefix {
                         let received: Data
                         if let firstByte {
                             received = Data([firstByte]) + (try await wire.read(count: prefix.count - 1, incomplete: incomplete))

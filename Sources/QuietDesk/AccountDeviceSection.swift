@@ -15,6 +15,7 @@ struct AccountDeviceSection: View {
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
     var selectedPeer: AccountPeerState?
+    var previewImage: CGImage?
 
     struct WakeControls {
         let wake: AccountWake
@@ -137,7 +138,7 @@ struct AccountDeviceSection: View {
                 if peer.status == .offline {
                     DeskPalette.insetBackground
                 } else {
-                    DeskDeviceHeroArtwork()
+                    DeskDeviceHeroArtwork(previewImage: previewImage)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 14))

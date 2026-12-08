@@ -262,6 +262,42 @@ final class DeskModels: ObservableObject {
         return existingSession(matching: identity)
     }
 
+    func devicePreview(for peer: AccountPeerState,
+                       while recordIsCurrent: @escaping @MainActor () -> Bool = { true }) async -> DeviceCardPreview? {
+        guard !Task.isCancelled, let target = try? viewer.accountDestination(for: peer) else { return nil }
+        let account = services.account
+        let membership = account.addressBook.generation
+        let cutoff = account.snapshot?.revocationCutoffs[peer.uuid] ?? 0
+        let authorized = { @MainActor [weak account] in
+            guard let account, account.addressBook.generation == membership, let state = account.snapshot,
+                  target.matches(state), (state.revocationCutoffs[peer.uuid] ?? 0) == cutoff,
+                  state.devices.contains(where: { $0.uuid == peer.uuid && $0.nid == peer.nid && $0.status == .connectable }) else { return false }
+            return recordIsCurrent()
+        }
+        let fetch = { @MainActor () async -> CGImage? in
+            guard !Task.isCancelled, peer.platform.lowercased() == "macos" else { return nil }
+            return try? await AccountRouteRunner(bridge: account.bridge).preview(target)
+        }
+        if let session = ([viewer] + viewerSessions).first(where: { $0.devicePreviewAccountID == peer.uuid }) {
+            return await session.deviceCardPreview(while: authorized, fallback: fetch)
+        }
+        guard authorized(), let image = await fetch(), !Task.isCancelled, authorized() else { return nil }
+        return DeviceCardPreview(image: image, isAuthorized: authorized)
+    }
+
+    func devicePreview(for record: ConnectionRecord) async -> DeviceCardPreview? {
+        let current = { @MainActor [weak viewer] in
+            viewer?.connections.contains { $0.id == record.id && $0.deviceID == record.deviceID
+                && $0.address == record.address && $0.port == record.port && $0.relay == record.relay } == true
+        }
+        if let address = try? AccountAddress.parsed(record.address) {
+            guard let peer = services.account.snapshot?.devices.first(where: { $0.nid == address.nid && $0.uuid == record.deviceID }) else { return nil }
+            return await devicePreview(for: peer, while: current)
+        }
+        guard let session = ([viewer] + viewerSessions).first(where: { $0.isDevicePreviewSession(for: record) }) else { return nil }
+        return await session.deviceCardPreview(while: current)
+    }
+
     private var groupableViewerWindows: [NSWindow] {
         viewerSessions.compactMap(\.mainWindow).filter {
             !$0.styleMask.contains(.fullScreen) && !$0.isMiniaturized && $0.attachedSheet == nil

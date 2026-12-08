@@ -31,6 +31,7 @@ private final class HostCheckListener {
     private let approvals: ApprovedConnectionStore
     var confirmation: Confirmation = .deny
     var confirmationCount = 0
+    var unattended: (owner: AccountInstallationBinding, password: UnattendedPassword)?
     private(set) var organizationPolicy: OrganizationSessionPolicy?
     private(set) var authenticatedRoles: Set<MediaChannelRole> = []
     private let bridge: any AccountKernelBridge
@@ -95,7 +96,9 @@ private final class HostCheckListener {
                 do {
                     let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
                     guard first == AccountExchange.prefix.first else { return }
-                    _ = try await AccountHostExchange(credentials: credentials).serve(on: connection, firstByte: first, bridge: self.bridge,
+                    let host = AccountHostExchange(credentials: credentials, owner: self.unattended?.owner,
+                                                   unattendedPassword: self.unattended?.password, isOnConsole: { true })
+                    _ = try await host.serve(on: connection, firstByte: first, bridge: self.bridge,
                         authorize: { self.access.permits($0, for: exchange) },
                         confirm: { decision in
                             self.organizationPolicy = decision.policy
@@ -272,9 +275,33 @@ struct AccountHostChecks {
             try await assertReject(try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: .control))
             print("PASS code-free account host, all five ALPNs, direct disable and legacy rejection")
 
+            guard let owner = AccountInstallationBinding(snapshot: hostState) else { throw HostCheckFailure("Missing fixture account") }
+            let passwords = UnattendedPassword(directory: directory, readsLegacyKeychain: false)
+            let pin = String(format: "%06d", Int.random(in: 0...999_999))
+            try passwords.save(pin, expiresAt: nil, for: owner)
+            listener.unattended = (owner, passwords)
+            try await update(host, direct: true, confirm: false)
+            listener.access.apply(try await state(host))
+            listener.confirmation = .allow
+            _ = try credential(from: await exchange())
+            try requireHost(listener.confirmationCount == 1, "Legacy viewer lost one-time in-person approval")
+            func pinExchange(_ pin: String) async throws -> AccountExchangeResult {
+                try await Self.exchange(with: viewer, target: .account(hostState.device.uuid), endpoint: endpoint, unattendedPIN: pin)
+            }
             try await update(host, direct: true, confirm: true)
             listener.access.apply(try await state(host))
             listener.confirmation = .deny
+            try reject(try await pinExchange(""), reason: "unattended_pin_required")
+            let wrong = pin == "000000" ? "000001" : "000000"
+            try reject(try await pinExchange(wrong), reason: "unattended_pin_invalid")
+            _ = try credential(from: await pinExchange(pin))
+            _ = try credential(from: await pinExchange(""))
+            try requireHost(listener.confirmationCount == 1, "An unattended attempt requested on-device approval")
+            try reject(try await exchange(), reason: "denied")
+            try requireHost(listener.confirmationCount == 2, "A legacy request reused unattended password verification")
+            listener.unattended = nil
+            print("PASS same-account PIN, remembered reconnection and one-time legacy approval")
+
             try reject(try await exchange(), reason: "denied")
             listener.confirmation = .wait
             let started = ContinuousClock.now
@@ -282,7 +309,7 @@ struct AccountHostChecks {
             try requireHost(started.duration(to: ContinuousClock.now) >= .seconds(59), "Confirmation expired too early")
             listener.confirmation = .allow
             let allowed = try credential(from: await exchange())
-            try requireHost(listener.confirmationCount == 3, "Confirmation did not cover allow, deny and timeout")
+            try requireHost(listener.confirmationCount == 5, "Confirmation did not cover allow, deny and timeout")
             do {
                 _ = try await exchange(outsider)
                 throw HostCheckFailure("A different account accepted the host certificate")
@@ -366,7 +393,8 @@ struct AccountHostChecks {
             params: HostCheckSettings(accountDirect: direct, confirmAccountDirect: confirm))
     }
 
-    private static func exchange(with bridge: AccountKernelProcess, target: AccountExchangeTarget, endpoint: NWEndpoint) async throws -> AccountExchangeResult {
+    private static func exchange(with bridge: AccountKernelProcess, target: AccountExchangeTarget, endpoint: NWEndpoint,
+                                 unattendedPIN: String? = nil) async throws -> AccountExchangeResult {
         let connection = NWConnection(to: endpoint, using: .tcp)
         defer { connection.cancel() }
         let _: Void = try await CallbackOperation.run { ready in
@@ -383,7 +411,7 @@ struct AccountHostChecks {
             queue.asyncAfter(deadline: .now() + 4) { ready(.failure(HostCheckFailure("Host fixture TCP did not connect"))) }
         }
         connection.stateUpdateHandler = nil
-        return try await AccountExchange.request(connection: connection, bridge: bridge, target: target)
+        return try await AccountExchange.request(connection: connection, bridge: bridge, target: target, unattendedPIN: unattendedPIN)
     }
 
     @MainActor

@@ -107,7 +107,7 @@ private struct CredentialStoreChecks {
                         "Correct password from another peer was denied")
             let known = UUID()
             var remembering = policy
-            remembering.remembered = [known]
+            remembering.verifiedPeers = [known]
             try require(try store.verify("", peer: known, policy: remembering, now: start) == nil,
                         "A device that already entered the password was asked again")
             try require(try store.verify("", peer: UUID(), policy: remembering, now: start) == "unattended_pin_required",
@@ -116,8 +116,15 @@ private struct CredentialStoreChecks {
                         "A new password kept the devices remembered for the old one")
             try require(try store.verify("", peer: known, policy: remembering, now: expiry) == "denied",
                         "A remembered device outlived the password expiry")
-            let old = try JSONDecoder().decode(UnattendedPassword.Policy.self, from: JSONEncoder().encode(policy))
-            try require(old.remembered == nil && !old.remembers(known), "A policy stored by an older version did not decode")
+            let oldData = try JSONSerialization.data(withJSONObject: [
+                "salt": salt.base64EncodedString(), "verifier": verifier.base64EncodedString(),
+                "remembered": [known.uuidString]
+            ])
+            let old = try JSONDecoder().decode(UnattendedPassword.Policy.self, from: oldData)
+            try require(try store.verify("", peer: known, policy: old, now: start) == "unattended_pin_required",
+                        "A legacy in-person approval substituted for the password")
+            try require(try store.verify(pin, peer: known, policy: old, now: start) == nil,
+                        "Upgrading discarded the owner's existing password")
             for _ in 0..<7 { _ = try store.verify(wrong, peer: UUID(), policy: policy, now: start) }
             try require(try store.verify("", peer: known, policy: remembering, now: start) == nil,
                         "Other devices' failures locked out a remembered device")

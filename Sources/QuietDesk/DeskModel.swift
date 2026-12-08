@@ -3463,7 +3463,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
                     !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let result = try await AccountHostExchange(credentials: accountHost.credentials, approvals: approvedConnectionStore,
-                                                           owner: owner, permitsUnattended: !managedMac.recoveryEnabled)
+                                                           owner: owner, unattendedPassword: managedMac.recoveryEnabled ? nil : .shared)
                     .serve(on: connection, firstByte: first, bridge: services.account.bridge,
                            authorize: { [weak self, weak candidate] decision in
                                guard let self, let candidate, self.generation == token,

@@ -1309,6 +1309,7 @@ private struct UnattendedSharingSettings: View {
 }
 
 private struct AccountSharingSettings: View {
+    @Environment(\.locale) private var locale
     @ObservedObject var account: AccountModel
     @ObservedObject var model: DeskModel
     let hasManualCode: Bool
@@ -1331,8 +1332,9 @@ private struct AccountSharingSettings: View {
                         .disabled(unavailable)
                 }
                 Divider()
-                DeskSettingsRow(title: "每次连接仍需本机确认") {
-                    Toggle("每次连接仍需本机确认", isOn: Binding(
+                let confirmationTitle = QuietDeskText.text("普通账号连接需本机确认", locale: locale)
+                DeskSettingsRow(title: confirmationTitle, detail: QuietDeskText.text("同账号设备通过无人值守密码验证后可直接连接。", locale: locale)) {
+                    Toggle(confirmationTitle, isOn: Binding(
                         get: { state.settings.confirmAccountDirect },
                         set: { account.updateSettings(confirmAccountDirect: $0) }
                     )).labelsHidden()

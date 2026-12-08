@@ -11,10 +11,11 @@ final class UnattendedPassword {
         let salt: Data
         let verifier: Data
         let expiresAt: Date?
-        /// Account devices that already entered this password; a new password starts with none.
-        var remembered: [UUID]?
+        /// Older policies used `remembered` for both PIN verification and in-person approvals.
+        /// Those devices prove the existing PIN once to enter this list.
+        var verifiedPeers: [UUID]?
 
-        func remembers(_ peer: UUID) -> Bool { remembered?.contains(peer) == true }
+        func remembers(_ peer: UUID) -> Bool { verifiedPeers?.contains(peer) == true }
 
         func isCurrent(at now: Date = Date()) -> Bool {
             expiresAt.map { $0 > now } ?? true
@@ -115,7 +116,7 @@ final class UnattendedPassword {
     func remember(_ peer: UUID, policy: Policy, for owner: AccountInstallationBinding) throws {
         guard var stored = try load(owner), stored.salt == policy.salt, stored.verifier == policy.verifier,
               !stored.remembers(peer) else { return }
-        stored.remembered = Array(((stored.remembered ?? []) + [peer]).suffix(Self.rememberedLimit))
+        stored.verifiedPeers = Array(((stored.verifiedPeers ?? []) + [peer]).suffix(Self.rememberedLimit))
         try store(stored, for: owner)
     }
 

@@ -11,17 +11,19 @@ final class AccountHostExchange {
     private let credentials: AccountCredentialTable
     private let approvals: ApprovedConnectionStore?
     private let owner: AccountInstallationBinding?
-    private let permitsUnattended: Bool
+    private let unattendedPassword: UnattendedPassword?
+    private let isOnConsole: () -> Bool
     private var issued: AccountCredentialTable.Entry?
     private var issuedTrust: UUID?
     private var issuanceFailure: (any Error)?
 
     init(credentials: AccountCredentialTable, approvals: ApprovedConnectionStore? = nil, owner: AccountInstallationBinding? = nil,
-         permitsUnattended: Bool = false) {
+         unattendedPassword: UnattendedPassword? = nil, isOnConsole: @escaping () -> Bool = { ScreenLockState.isOnConsole }) {
         self.credentials = credentials
         self.approvals = approvals
         self.owner = owner
-        self.permitsUnattended = permitsUnattended
+        self.unattendedPassword = unattendedPassword
+        self.isOnConsole = isOnConsole
     }
 
     func serve(on connection: NWConnection, firstByte: UInt8, bridge: any AccountKernelBridge,
@@ -65,22 +67,16 @@ final class AccountHostExchange {
         var unattended = false
         var unattendedExpiry: Date?
         do {
-            let policy = try owner.flatMap { owner in
-                decision.mode == .account && decision.peer.sameAccount && permitsUnattended
-                    ? try UnattendedPassword.shared.load(owner) : nil
-            }
-            if let policy {
-                // Viewers that cannot send the password yet still get in unattended once this Mac knows them,
-                // unless the owner asked to confirm every connection.
-                let known = decision.action != .confirm && policy.isCurrent() && policy.remembers(decision.peer.uuid)
-                if let pin = decision.unattendedPIN ?? (known ? "" : nil), policy.isCurrent() {
-                    guard ScreenLockState.isOnConsole else { return .deny }
-                    if let reason = try UnattendedPassword.shared.verify(pin, peer: decision.peer.uuid, policy: policy) {
+            if decision.mode == .account, decision.peer.sameAccount, let owner, let unattendedPassword,
+               let policy = try unattendedPassword.load(owner) {
+                if let pin = decision.unattendedPIN, policy.isCurrent() {
+                    guard isOnConsole() else { return .deny }
+                    if let reason = try unattendedPassword.verify(pin, peer: decision.peer.uuid, policy: policy) {
                         if !pin.isEmpty { DiagnosticLog.shared.record(.unattendedAuthentication, role: .host, state: .rejected) }
                         if reason == "denied" { return .deny }
                         return .rejectUnattended(reason)
                     }
-                    if !pin.isEmpty, let owner { try? UnattendedPassword.shared.remember(decision.peer.uuid, policy: policy, for: owner) }
+                    if !pin.isEmpty { try? unattendedPassword.remember(decision.peer.uuid, policy: policy, for: owner) }
                     unattended = true
                     unattendedExpiry = policy.expiresAt
                     choice = .allow
@@ -88,16 +84,12 @@ final class AccountHostExchange {
                     return .deny
                 } else {
                     choice = await confirm(decision)
-                    // Approving in person stands in for the password, so the next connection needs nobody here.
-                    if choice == .allow, decision.action != .confirm, policy.isCurrent(), let owner {
-                        try? UnattendedPassword.shared.remember(decision.peer.uuid, policy: policy, for: owner)
-                    }
                 }
             } else if decision.unattendedPIN?.isEmpty == false {
                 return .deny
             } else {
                 let hadLegacyGrant = try owner.map { owner in
-                    guard decision.mode == .account, permitsUnattended else { return false }
+                    guard decision.mode == .account, unattendedPassword != nil else { return false }
                     return try KeyStore.unattendedGrants.load(.init(server: owner.serverURL, account: owner.account,
                                                                   peer: decision.peer.uuid)) != nil
                 } ?? false

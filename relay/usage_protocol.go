@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	UsagePath     = "/api/v1/relay/usage"
-	HeartbeatPath = "/api/v1/relay/heartbeat"
-	UsageWindow   = 5 * time.Minute
-	UsageMaxBody  = 128 << 10
-	UsageMaxBatch = 256
+	UsagePath          = "/api/v1/relay/usage"
+	HeartbeatPath      = "/api/v1/relay/heartbeat"
+	UpdateDownloadPath = "/api/v1/relay/update/download"
+	UsageWindow        = 5 * time.Minute
+	UsageMaxBody       = 128 << 10
+	UsageMaxBatch      = 256
 )
 
 type UsageReport struct {
@@ -39,11 +40,15 @@ type UsageRecord struct {
 // Heartbeat is the node's own account of its load, sent with the usage key to HeartbeatPath.
 // Account servers without that route answer 404 and keep relying on their outbound probe.
 type Heartbeat struct {
-	Version  int    `json:"v"`
-	Boot     string `json:"boot"`
-	Devices  int    `json:"devices"`
-	Tunnels  int    `json:"tunnels"`
-	Draining bool   `json:"draining,omitempty"`
+	Version       int    `json:"v"`
+	Boot          string `json:"boot"`
+	Devices       int    `json:"devices"`
+	Tunnels       int    `json:"tunnels"`
+	Draining      bool   `json:"draining,omitempty"`
+	RelayVersion  string `json:"relayVersion,omitempty"`
+	Platform      string `json:"platform,omitempty"`
+	ManagedUpdate bool   `json:"managedUpdate,omitempty"`
+	UpdateStatus  string `json:"updateStatus,omitempty"`
 }
 
 const heartbeatMaxCount = 1 << 20
@@ -51,6 +56,7 @@ const heartbeatMaxCount = 1 << 20
 func DecodeHeartbeat(body []byte) (Heartbeat, error) {
 	var beat Heartbeat
 	if len(body) > 1024 || json.Unmarshal(body, &beat) != nil || beat.Version != 1 || !ValidUsageID(beat.Boot) ||
+		len(beat.RelayVersion) > 64 || len(beat.Platform) > 48 || len(beat.UpdateStatus) > 48 ||
 		beat.Devices < 0 || beat.Devices > heartbeatMaxCount || beat.Tunnels < 0 || beat.Tunnels > heartbeatMaxCount {
 		return Heartbeat{}, ErrUsageFormat
 	}
@@ -111,8 +117,9 @@ func (a UsageAuth) ValidAt(now time.Time) bool {
 }
 
 const (
-	usageMACLabel     = "QuietDesk relay usage v1"
-	heartbeatMACLabel = "QuietDesk relay heartbeat v1"
+	usageMACLabel          = "QuietDesk relay usage v1"
+	heartbeatMACLabel      = "QuietDesk relay heartbeat v1"
+	updateDownloadMACLabel = "QuietDesk relay update download v1"
 )
 
 func (a UsageAuth) Verify(key, body []byte) bool {
@@ -122,6 +129,10 @@ func (a UsageAuth) Verify(key, body []byte) bool {
 // VerifyHeartbeat uses its own label so a usage report can never be replayed as a heartbeat.
 func (a UsageAuth) VerifyHeartbeat(key, body []byte) bool {
 	return hmac.Equal(a.mac, usageMAC(heartbeatMACLabel, key, body, a.Node, strconv.FormatInt(a.Time, 10), a.Nonce))
+}
+
+func (a UsageAuth) VerifyUpdateDownload(key, body []byte) bool {
+	return hmac.Equal(a.mac, usageMAC(updateDownloadMACLabel, key, body, a.Node, strconv.FormatInt(a.Time, 10), a.Nonce))
 }
 
 func usageMAC(label string, key, body []byte, node, at, nonce string) []byte {

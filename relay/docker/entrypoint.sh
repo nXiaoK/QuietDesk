@@ -29,8 +29,11 @@ if [ "$#" -eq 0 ] || { [ "$#" -eq 1 ] && [ "$1" = --auth-metadata ]; }; then
     if [ "$mode" != legacy ]; then
         set -- "$@" --ticket-key-file "$authority" --ticket-issuer "$issuer" --node-id "$node"
     fi
+    if [ -n "${QUIETDESK_RELAY_USAGE_URL:-}" ]; then
+        set -- "$@" --usage-url "$QUIETDESK_RELAY_USAGE_URL" --usage-key-file "$tls/usage-key.txt"
+    fi
     if [ "$mode" != ticket-only ]; then
         set -- "$@" --access-key-file "$state/access.key" --state "$state/devices.json"
     fi
 fi
-exec "$relay" "$@"
+exec "$relay" --update-dir "$state/updates" "$@"

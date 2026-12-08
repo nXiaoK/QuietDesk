@@ -10,7 +10,7 @@ RUN if [ -n "$RELAY_VERSION" ]; then set -- -ldflags "-X quietdesk/relay.ServerV
     && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -buildvcs=false "$@" -o /quietdesk-relay ./cmd/quietdesk-relay
 
 FROM alpine:3.23
-RUN apk add --no-cache openssl \
+RUN apk add --no-cache openssl ca-certificates \
     && addgroup -S -g 65532 relay \
     && adduser -S -D -H -u 65532 -G relay relay \
     && mkdir -p /var/lib/quietdesk-relay /etc/quietdesk-relay \

@@ -92,6 +92,8 @@ jobs:
     needs: release-version
     if: github.ref == 'refs/heads/main' && needs.release-version.outputs.relay == 'true'
     uses: ./.github/workflows/relay-docker.yml
+    with:
+      version: ${{ needs.release-version.outputs.version }}
   relay-image:
     needs: [release-version, relay-docker, windows-portable]
     if: >-
@@ -138,6 +140,9 @@ jobs:
         with:
           go-version-file: ${{ needs.release-version.outputs.server == 'true' && 'server/go.mod' || 'relay/go.mod' }}
           cache-dependency-path: server/go.sum
+      - name: Verify relay update workers on Linux
+        if: needs.release-version.outputs.relay == 'true'
+        run: go -C relay test -race ./...
       - name: Build Linux relay packages
         if: needs.release-version.outputs.relay == 'true'
         env:
@@ -150,6 +155,7 @@ jobs:
           name: QuietDesk-Relay-Packages-${{ needs.release-version.outputs.version }}
           path: |
             outputs/relay/QuietDesk-Relay-${{ needs.release-version.outputs.version }}-*.tar.gz
+            outputs/relay/quietdesk-relay-linux-*
             outputs/relay/SHA256SUMS.txt
           if-no-files-found: error
           overwrite: true
@@ -722,7 +728,8 @@ jobs:
         run: |
           if [[ "$BUILD_RELAY" == true ]]; then
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Relay-Packages-$RELEASE_VERSION" --dir outputs/relay
-            (cd outputs/relay && shasum -a 256 -c SHA256SUMS.txt)
+            gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Relay-Images-$RELEASE_VERSION" --dir outputs/relay
+            (cd outputs/relay && shasum -a 256 -c SHA256SUMS.txt && shasum -a 256 -c SHA256SUMS-images.txt && cat SHA256SUMS-images.txt >> SHA256SUMS.txt)
           fi
           if [[ "$BUILD_SERVER" == true ]]; then
             gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name "QuietDesk-Server-$RELEASE_VERSION" --dir outputs/server
@@ -928,7 +935,7 @@ jobs:
               echo '::error::Expected built Linux relay archives in outputs/relay.'
               exit 1
             fi
-            assets+=("${relay_archives[@]}" outputs/relay/SHA256SUMS.txt)
+            assets+=("${relay_archives[@]}" outputs/relay/quietdesk-relay-linux-{amd64,arm64} outputs/relay/SHA256SUMS.txt)
           fi
           if [[ "${#assets[@]}" -gt 0 ]]; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
@@ -1016,6 +1023,32 @@ jobs:
               --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-android-update.json
             "$tool" verify-android "${mobile_metadata[@]}" "${apk_archives[@]}" --manifest dist/QuietDesk-android-update.json
           fi
+      - name: Set up relay feed verifier
+        if: steps.draft.outputs.skip != 'true'
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: relay/go.mod
+          cache: false
+      - name: Sign or carry forward the relay update feed
+        if: steps.draft.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RELAY: ${{ needs.release-version.outputs.relay }}
+          RELAY_VERSION: ${{ needs.release-version.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
+          QUIETDESK_UPDATE_SIGNING_KEY: ${{ needs.release-version.outputs.relay == 'true' && secrets.QUIETDESK_UPDATE_SIGNING_KEY || '' }}
+        run: |
+          mkdir -p dist
+          feed=QuietDesk-relay-update.json
+          if [[ "$BUILD_RELAY" == true ]]; then
+            go -C relay run ../scripts/relay-release/main.go sign "$RELAY_VERSION" "$GITHUB_WORKSPACE/outputs/relay" "$GITHUB_WORKSPACE/dist/$feed"
+          elif [[ -n "$PREVIOUS_TAG" ]]; then
+            available="$(gh release view "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | index("QuietDesk-relay-update.json") != null')"
+            if [[ "$available" == true ]]; then
+              gh release download "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$feed" --dir dist --clobber
+              go -C relay run ../scripts/relay-release/main.go verify "$GITHUB_WORKSPACE/dist/$feed"
+            fi
+          fi
       - name: Save packages
         if: >-
           needs.release-version.outputs.macos == 'true'
@@ -1039,6 +1072,7 @@ jobs:
             dist/QuietDesk-windows-update.json
             dist/QuietDesk-ios-update.json
             dist/QuietDesk-android-update.json
+            dist/QuietDesk-relay-update.json
             dist/SHA256SUMS-*.txt
             outputs/windows/*.zip
             outputs/windows/*-Setup.exe
@@ -1050,6 +1084,7 @@ jobs:
             outputs/linux-client/*.deb
             outputs/linux-client/*.deb.sha256
             outputs/relay/*.tar.gz
+            outputs/relay/quietdesk-relay-linux-*
             outputs/relay/SHA256SUMS.txt
           if-no-files-found: error
       - name: Publish verified release
@@ -1066,6 +1101,9 @@ jobs:
         run: |
           if [[ -n "$MACOS_DELTA" ]]; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "dist/$MACOS_DELTA"
+          fi
+          if [[ -f dist/QuietDesk-relay-update.json ]]; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/QuietDesk-relay-update.json
           fi
           if [[ "$UPDATE_SIGNING_ENABLED" == true ]]; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \

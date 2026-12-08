@@ -9,16 +9,18 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"time"
 )
 
 type usageReporter struct {
-	node   string
-	url    string
-	key    []byte
-	boot   string
-	client *http.Client
+	node    string
+	url     string
+	key     []byte
+	boot    string
+	client  *http.Client
+	updates *NodeUpdates
 }
 
 func newUsageReporter(cfg Config) (*usageReporter, error) {
@@ -45,7 +47,7 @@ func newUsageReporter(cfg Config) (*usageReporter, error) {
 			},
 		}
 	}
-	return &usageReporter{cfg.NodeID, cfg.UsageURL, bytes.Clone(cfg.UsageKey), boot, client}, nil
+	return &usageReporter{node: cfg.NodeID, url: cfg.UsageURL, key: bytes.Clone(cfg.UsageKey), boot: boot, client: client, updates: cfg.Updates}, nil
 }
 
 const (
@@ -53,7 +55,10 @@ const (
 	heartbeatBackoff  = 5 * time.Minute
 )
 
-func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Snapshot) {
+func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Snapshot, restartWhenIdle func() bool) {
+	if r.updates != nil {
+		defer r.updates.downloads.Wait()
+	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	beat := time.NewTimer(time.Second)
@@ -65,7 +70,11 @@ func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Sn
 		case <-beat.C:
 			request, cancel := context.WithTimeout(ctx, 10*time.Second)
 			// An account server that predates heartbeats is asked again only occasionally.
-			if r.heartbeat(request, load(), false) == nil {
+			offer, err := r.sendHeartbeat(request, load(), false)
+			if err == nil {
+				if r.updates != nil {
+					r.updates.reconcile(ctx, offer, r, restartWhenIdle)
+				}
 				beat.Reset(heartbeatInterval)
 			} else {
 				beat.Reset(heartbeatBackoff)
@@ -98,39 +107,61 @@ func (r *usageReporter) report(ctx context.Context, book *meterBook) error {
 }
 
 func (r *usageReporter) heartbeat(ctx context.Context, load Snapshot, draining bool) error {
-	return r.post(ctx, strings.TrimSuffix(r.url, UsagePath)+HeartbeatPath, heartbeatMACLabel, Heartbeat{Version: 1, Boot: r.boot,
-		Devices: min(load.OnlineDevices, heartbeatMaxCount), Tunnels: min(load.ActiveTunnels+load.DatagramSessions, heartbeatMaxCount),
-		Draining: draining})
+	_, err := r.sendHeartbeat(ctx, load, draining)
+	return err
+}
+
+type reportAck struct {
+	OK     bool            `json:"ok"`
+	Update json.RawMessage `json:"update,omitempty"`
+}
+
+func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draining bool) (json.RawMessage, error) {
+	beat := Heartbeat{Version: 1, Boot: r.boot, RelayVersion: NormalizedServerVersion(), Platform: runtime.GOOS + "-" + runtime.GOARCH,
+		Devices: min(load.OnlineDevices, heartbeatMaxCount), Tunnels: min(load.ActiveTunnels+load.DatagramSessions, heartbeatMaxCount), Draining: draining}
+	if r.updates != nil {
+		beat.ManagedUpdate = true
+		beat.UpdateStatus = r.updates.Status()
+	}
+	reply, err := r.post(ctx, strings.TrimSuffix(r.url, UsagePath)+HeartbeatPath, heartbeatMACLabel, beat, MaxRelayManifestBytes+1024)
+	return reply.Update, err
 }
 
 func (r *usageReporter) send(ctx context.Context, report UsageReport) error {
-	return r.post(ctx, r.url, usageMACLabel, report)
+	_, err := r.post(ctx, r.url, usageMACLabel, report, 1024)
+	return err
 }
 
-func (r *usageReporter) post(ctx context.Context, target, label string, payload any) error {
+func (r *usageReporter) signedPost(ctx context.Context, target, label string, payload any) (*http.Request, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	if err := signUsage(request.Header, label, r.key, body, r.node, time.Now()); err != nil {
-		return err
+		return nil, err
+	}
+	return request, nil
+}
+
+func (r *usageReporter) post(ctx context.Context, target, label string, payload any, limit int64) (reportAck, error) {
+	var ack reportAck
+	request, err := r.signedPost(ctx, target, label, payload)
+	if err != nil {
+		return ack, err
 	}
 	response, err := r.client.Do(request)
 	if err != nil {
-		return errors.New("relay usage request failed")
+		return ack, errors.New("relay usage request failed")
 	}
 	defer response.Body.Close()
-	var ack struct {
-		OK bool `json:"ok"`
+	reply, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if response.StatusCode != http.StatusOK || err != nil || int64(len(reply)) > limit || json.Unmarshal(reply, &ack) != nil || !ack.OK {
+		return reportAck{}, errors.New("relay usage request was not acknowledged")
 	}
-	reply, err := io.ReadAll(io.LimitReader(response.Body, 1025))
-	if response.StatusCode != http.StatusOK || err != nil || len(reply) > 1024 || json.Unmarshal(reply, &ack) != nil || !ack.OK {
-		return errors.New("relay usage request was not acknowledged")
-	}
-	return nil
+	return ack, nil
 }

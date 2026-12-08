@@ -2,6 +2,10 @@ name: Check relay Docker deployment
 
 on:
   workflow_call:
+    inputs:
+      version:
+        type: string
+        required: false
   workflow_dispatch:
 
 permissions:
@@ -22,7 +26,31 @@ jobs:
       - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: arm64
-      - name: Cross-build both image architectures
+      - name: Build and verify offline relay images
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
+          version="${RELEASE_VERSION:-$(python3 scripts/version.py current | head -1)}"
+          mkdir -p work/offline-relay
           docker buildx create --use --driver docker-container
-          docker buildx build --platform linux/amd64,linux/arm64 --output type=oci,dest=work/quietdesk-relay.oci.tar relay
+          for arch in amd64 arm64; do
+            tag="quietdesk-relay-bootstrap:$version-$arch"
+            archive="work/offline-relay/quietdesk-relay-image-linux-$arch.tar"
+            docker buildx build --platform "linux/$arch" --provenance=false --build-arg "RELAY_VERSION=$version" \
+              --tag "$tag" --output "type=docker,dest=$archive" relay
+            docker load --input "$archive"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")" = "linux/$arch"
+            test "$(docker run --rm --pull never --network none --platform "linux/$arch" \
+              --entrypoint /usr/local/bin/quietdesk-relay "$tag" --version)" = "$version"
+            gzip -1 "$archive"
+          done
+          (cd work/offline-relay && sha256sum *.tar.gz > SHA256SUMS-images.txt)
+      - name: Upload verified offline relay images
+        if: inputs.version != ''
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Relay-Images-${{ inputs.version }}
+          path: work/offline-relay/
+          compression-level: 0
+          overwrite: true
+          if-no-files-found: error

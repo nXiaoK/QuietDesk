@@ -91,7 +91,7 @@ def package(output, version):
                 for member in bundle.getmembers():
                     if not (member.isdir() or member.isfile()):
                         raise ValueError("Unexpected relay package link")
-            names.append(archive.name)
+            names.extend([archive.name, f"quietdesk-relay-linux-{architecture}"])
     names.append(package_docker(ROOT, output, version, revision, dirty))
     names.append(package_docker(ROOT, output, version, revision, dirty, include_source=False))
     (output / "SHA256SUMS.txt").write_text("".join(hashlib.sha256((output / name).read_bytes()).hexdigest() + "  " + name + "\n" for name in names))

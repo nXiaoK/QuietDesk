@@ -46,6 +46,7 @@ type Config struct {
 	DatagramReadyTimeout time.Duration
 	UsageURL             string
 	UsageKey             []byte
+	Updates              *NodeUpdates
 	ticketNow            func() time.Time
 	usageClient          *http.Client
 }
@@ -84,6 +85,7 @@ type Server struct {
 	udpShards       []net.PacketConn
 	probeUDP        net.PacketConn
 	closed          bool
+	restarting      bool
 	slots           chan struct{}
 	activeTunnels   int
 	forwarded       atomic.Uint64
@@ -296,7 +298,7 @@ func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn,
 		s.wg.Add(1)
 	}
 	if s.reporter != nil {
-		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters, s.Snapshot) })
+		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters, s.Snapshot, s.restartWhenIdle) })
 	}
 	s.mu.Unlock()
 	if udp != nil {
@@ -341,6 +343,24 @@ func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn,
 			s.handle(conn)
 		}()
 	}
+}
+
+// Commit the idle check and the fence against new TCP/UDP transfers under the same lock.
+func (s *Server) restartWhenIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.restarting || len(s.circuits) != 0 || len(s.datagrams) != 0 {
+		return false
+	}
+	s.restarting = true
+	go s.Close()
+	return true
+}
+
+func (s *Server) RestartForUpdate() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.restarting
 }
 
 func (s *Server) Close() error {
@@ -1011,7 +1031,7 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host,
 	}
 	s.mu.Lock()
 	h := hosts[message.DeviceID]
-	if h == nil {
+	if h == nil || s.restarting {
 		s.mu.Unlock()
 		WriteMessage(conn, Message{Op: "error", Error: "offline"})
 		return
@@ -1101,7 +1121,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	}
 	s.mu.Lock()
 	h := hosts[message.DeviceID]
-	if h == nil || s.udp == nil {
+	if h == nil || s.udp == nil || s.restarting {
 		s.mu.Unlock()
 		WriteMessage(conn, Message{Op: "error", Error: "offline"})
 		return

@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -18,6 +19,8 @@ import (
 	"syscall"
 	"time"
 )
+
+var errUpdateRestart = errors.New("relay update ready")
 
 func main() {
 	listen := flag.String("listen", ":443", "service TCP and UDP address")
@@ -34,15 +37,45 @@ func main() {
 	maxConnections := flag.Int("max-connections", 1024, "technical socket resource bound")
 	maxDevices := flag.Int("max-devices", 4096, "technical durable owner and live ticket registration bounds")
 	check := flag.Bool("check-config", false, "validate certificates and authorization configuration without listening")
+	updateDir := flag.String("update-dir", os.Getenv("QUIETDESK_RELAY_UPDATE_DIR"), "private directory for management-delivered signed Linux updates")
+	version := flag.Bool("version", false, "print the relay release version and exit")
 	flag.Parse()
-	if err := run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *usageURL, *usageKeyFile,
-		*state, *health, *maxConnections, *maxDevices, *check); err != nil {
+	if *version {
+		fmt.Println(relay.NormalizedServerVersion())
+		return
+	}
+	var updates *relay.NodeUpdates
+	var err error
+	if !*check && *updateDir != "" && *usageURL != "" {
+		updates, err = relay.OpenNodeUpdates(*updateDir)
+		if err == nil && os.Getenv(relay.UpdateWorkerEnv) != "1" {
+			var executable string
+			executable, err = os.Executable()
+			if err == nil {
+				ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+				err = updates.Supervise(ctx, executable, os.Args[1:])
+				stop()
+			}
+			if err == nil {
+				return
+			}
+		}
+	}
+	if err == nil {
+		err = run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *usageURL, *usageKeyFile,
+			*state, *health, *maxConnections, *maxDevices, *check, updates)
+	}
+	if errors.Is(err, errUpdateRestart) {
+		os.Exit(relay.UpdateRestartExit)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "Relay stopped:", err)
 		os.Exit(1)
 	}
+
 }
 
-func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, usageURL, usageKeyFile, state, health string, maxConnections, maxDevices int, check bool) error {
+func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, usageURL, usageKeyFile, state, health string, maxConnections, maxDevices int, check bool, updates *relay.NodeUpdates) error {
 	if certificate == "" || privateKey == "" {
 		return fmt.Errorf("cert and key are required")
 	}
@@ -91,7 +124,7 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 	server, err := relay.NewServer(relay.Config{
 		AccessKey: access, TicketKeys: keys, TicketIssuer: ticketIssuer, NodeID: nodeID,
 		StatePath: state, MaxConnections: maxConnections, MaxDevices: maxDevices,
-		UsageURL: usageURL, UsageKey: usageKey,
+		UsageURL: usageURL, UsageKey: usageKey, Updates: updates,
 	})
 	if err != nil {
 		return err
@@ -159,5 +192,14 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 	}
 	go func() { <-ctx.Done(); server.Close() }()
 	fmt.Fprintln(os.Stdout, "QuietDesk relay listening on", listener.Addr())
-	return server.ServeDatagrams(listener, sockets, probeUDP)
+	if updates != nil {
+		if err := relay.ReportUpdateWorkerReady(); err != nil {
+			return err
+		}
+	}
+	err = server.ServeDatagrams(listener, sockets, probeUDP)
+	if err == nil && server.RestartForUpdate() {
+		return errUpdateRestart
+	}
+	return err
 }

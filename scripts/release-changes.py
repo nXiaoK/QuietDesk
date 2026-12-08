@@ -135,6 +135,7 @@ RELAY_ONLY_EXACT_FILES = frozenset({
     "relay/README.md",
     "scripts/build-relay.sh",
     "scripts/package-relay.py",
+    "scripts/relay-release/main.go",
     "scripts/check-relay-docker.py",
     ".github/workflows/relay-docker.yml",
     ".github/workflows/relay-image.yml",

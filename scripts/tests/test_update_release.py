@@ -121,6 +121,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(value.index('"$tool" verify'), value.index("name: Publish verified release"))
         self.assertLess(value.index('"$tool" verify-windows'), value.index("name: Publish verified release"))
         saved = value[value.index("name: Save packages"):value.index("name: Publish verified release")]
+        self.assertIn("ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: '1'", saved)
         self.assertIn("dist/QuietDesk-update.json", saved)
         self.assertIn("dist/QuietDesk-windows-update.json", saved)
         self.assertIn("outputs/windows/*-Setup.exe", saved)
@@ -224,7 +225,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             "needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'",
             release,
         )
-        self.assertRegex(release, r"(?m)outputs\.any_client == 'true'\s+&& \(fromJSON\([^\n]+\)\.release \|\| 'macos-26'\)\s+\|\| 'ubuntu-24\.04'")
+        self.assertRegex(release, r"(?m)outputs\.any_client == 'true'\s+&& \(github\.run_attempt == '1' && fromJSON\([^\n]+\)\.release \|\| 'macos-26'\)\s+\|\| 'ubuntu-24\.04'")
         download = release[release.index("name: Download verified Linux packages"):release.index("name: Download verified macOS packages")]
         version = "${{ needs.release-version.outputs.version }}"
         for target, artifact in (("relay", "QuietDesk-Relay-Packages"), ("server", "QuietDesk-Server")):

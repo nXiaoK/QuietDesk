@@ -663,7 +663,7 @@ jobs:
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
     runs-on: >-
       ${{ needs.release-version.outputs.any_client == 'true'
-          && (fromJSON(needs.select-publish.outputs.routes || '{}').release || 'macos-26')
+          && (github.run_attempt == '1' && fromJSON(needs.select-publish.outputs.routes || '{}').release || 'macos-26')
           || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:
@@ -1026,6 +1026,9 @@ jobs:
           || needs.release-version.outputs.relay == 'true'
           || steps.update-signing.outputs.enabled == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        env:
+          # Upload the combined release archive one block at a time on the runner's uplink.
+          ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY: '1'
         with:
           name: QuietDesk-${{ needs.release-version.outputs.version }}
           path: |

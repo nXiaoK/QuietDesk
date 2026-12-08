@@ -147,7 +147,7 @@ python3 scripts/check-update-tool.py \
 3. 创建仅授权给本仓库的细粒度 GitHub 访问令牌，授予 **Administration: Read** 权限，再保存为 Actions 密钥 `QUIETDESK_RUNNER_READ_TOKEN`。工作流用它查询 fork 审批策略和运行器是否可用。使用运行器账户执行 `./run.sh` 启动运行器，也可以在该账户下安装运行器服务。
 4. 如需在本机打包 Android，确认该账户能使用 JDK 21、Android 平台 `android-37.0` 和 Build Tools `36.0.0` 后，添加 `quietdesk-android` 标签。确认该账户能用现有信任配置完成正式签名和验签后，再添加 `quietdesk-macos-signing` 标签。
 
-在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每批并行作业中，每个空闲且符合要求的运行器分配一个作业。其余作业使用原有的托管镜像，已配置的 Windows 签名作业使用指定的运行器。打包结束后，发布作业会再次查询本机是否可用。
+在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每批并行作业中，每个空闲且符合要求的运行器分配一个作业。其余作业使用原有的托管镜像，已配置的 Windows 签名作业使用指定的运行器。打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Mac 上重试发布。
 
 删除 `QUIETDESK_RUNNER_READ_TOKEN` 后，后续运行将使用默认托管环境。如果本机断线或被另一个工作流占用，导致已分配的作业一直排队，可以取消本次运行，再选择 **Re-run all jobs**，让 GitHub 重新选择运行器。
 

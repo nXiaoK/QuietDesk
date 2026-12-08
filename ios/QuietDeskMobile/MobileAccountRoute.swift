@@ -113,6 +113,11 @@ struct MobileIDCodeRequired: LocalizedError {
     }
 }
 
+struct MobileUnattendedPINRequired: Error {
+    let device: UUID
+    let incorrect: Bool
+}
+
 final class MobileIDOffer: @unchecked Sendable {
     let id: String
     private let bridge: any AccountKernelBridge
@@ -226,13 +231,13 @@ final class MobileAccountRouteExecutor {
         }
     }
 
-    func open(device: UUID, membership: MobileAccountMembership, reuse: Bool,
+    func open(device: UUID, membership: MobileAccountMembership, reuse: Bool, unattendedPIN: String = "",
               onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false) async throws -> MobileAccountRoute {
-        try await openAccount(device: device, membership: membership, reuse: reuse, onProxy: onProxy,
+        try await openAccount(device: device, membership: membership, reuse: reuse, unattendedPIN: unattendedPIN, onProxy: onProxy,
                               requireProxy: requireProxy)
     }
 
-    private func openAccount(device: UUID, membership: MobileAccountMembership, reuse: Bool,
+    private func openAccount(device: UUID, membership: MobileAccountMembership, reuse: Bool, unattendedPIN: String = "",
               onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false,
               restrictedTo allowed: Set<AccountRoutePlan.Route>? = nil, expectedNID: Int? = nil,
               previous: DesktopAttempt? = nil, renewing: AccountRoutePlan.Route? = nil,
@@ -255,7 +260,7 @@ final class MobileAccountRouteExecutor {
             throw DeskError.invalid("账号线路计划无效")
         }
         return try await selectAccount(plan.routes.filter { allowed?.contains($0) ?? true }, identity: identity,
-                                       membership: membership, reuse: reuse, onProxy: onProxy,
+                                       membership: membership, reuse: reuse, unattendedPIN: unattendedPIN, onProxy: onProxy,
                                        requireProxy: requireProxy, epoch: startedEpoch, revocation: revocation,
                                        recovering: previous != nil && reuse, renewing: renewing,
                                        remainingAfterRefresh: remainingAfterRefresh)
@@ -326,7 +331,7 @@ final class MobileAccountRouteExecutor {
     }
 
     private func selectAccount(_ candidates: [AccountRoutePlan.Route], identity: AccountDeviceIdentity,
-                               membership: MobileAccountMembership, reuse: Bool, onProxy: (@MainActor (UUID) -> Void)?,
+                               membership: MobileAccountMembership, reuse: Bool, unattendedPIN: String = "", onProxy: (@MainActor (UUID) -> Void)?,
                                requireProxy: Bool, epoch: UInt64, revocation: Int64,
                                recovering: Bool = false, renewing: AccountRoutePlan.Route? = nil,
                                remainingAfterRefresh: Set<AccountRoutePlan.Route> = []) async throws -> MobileAccountRoute {
@@ -357,7 +362,7 @@ final class MobileAccountRouteExecutor {
             let attempt = DesktopAttempt(onProxy: onProxy, epoch: epoch, revocation: revocation, reason: reason,
                                          remainingAfterRefresh: remainingAfterRefresh)
             return try await select(from: routes[...], name: identity.name, authentication: .account(identity, reuse: reuse),
-                                    membership: membership, offer: nil, requireProxy: requireProxy, desktop: attempt)
+                                    membership: membership, offer: nil, requireProxy: requireProxy, desktop: attempt, unattendedPIN: unattendedPIN)
         }
         return try await select(from: routes[...], name: identity.name, authentication: .account(identity, reuse: reuse),
                                 membership: membership, offer: nil)
@@ -422,7 +427,7 @@ final class MobileAccountRouteExecutor {
     private func select(from routes: ArraySlice<AccountRoutePlan.Route>, name: String, authentication: Authentication,
                         membership: MobileAccountMembership, offer: MobileIDOffer?,
                         onAwaitingHostResult: (@Sendable () async -> Void)? = nil,
-                        requireProxy: Bool = false, desktop: DesktopAttempt? = nil) async throws -> MobileAccountRoute {
+                        requireProxy: Bool = false, desktop: DesktopAttempt? = nil, unattendedPIN: String? = nil) async throws -> MobileAccountRoute {
         guard let bridge else { throw CancellationError() }
         var failure: (any Error)?
         var allFailuresWereNetwork = true
@@ -626,6 +631,7 @@ final class MobileAccountRouteExecutor {
                 }
                 let result = try await AccountExchange.request(connection: connection, bridge: bridge, target: exchange,
                                                                publicDirectProbe: candidate.kind == .publicDirect,
+                                                               unattendedPIN: unattendedPIN,
                                                                onAwaitingHostResult: onAwaitingHostResult)
                 switch result {
                 case .approved(let credential, let peer):
@@ -658,6 +664,16 @@ final class MobileAccountRouteExecutor {
                     }
                     return selected(peer, credential, reused: false)
                 case .rejected(let rejection):
+                    if let desktop, let key {
+                        switch rejection.reason {
+                        case "unattended_pin_required", "unattended_pin_invalid":
+                            try checkDesktop(desktop, device: key.device, in: bridge)
+                            throw MobileUnattendedPINRequired(device: key.device, incorrect: rejection.reason == "unattended_pin_invalid")
+                        case "unattended_pin_locked":
+                            throw AccountKernelError(code: rejection.reason, message: QuietDeskText.text("无人值守尝试过多，请稍后再试"))
+                        default: break
+                        }
+                    }
                     throw AccountKernelError(code: rejection.reason, message: AccountIDConnection.message(for: rejection))
                 }
             } catch let error as AccountExchangeFailure {

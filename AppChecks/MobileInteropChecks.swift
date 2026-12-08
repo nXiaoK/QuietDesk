@@ -154,6 +154,7 @@ final class SyntheticMacHost {
     let state: SharedBox<State>
     let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
     let accountCredentials = SharedBox<[UUID: PairingKey]>([:])
+    let unattendedPIN = SharedBox<String?>(nil)
     let advertisedDeviceID = SharedBox<UUID?>(nil)
     private let idAdmission: MobileIDHostAdmission?
     private let accountBridge: (any AccountKernelBridge)?
@@ -250,6 +251,7 @@ final class SyntheticMacHost {
         if let accountBridge {
             let credentials = accountCredentials
             let idAdmission = self.idAdmission
+            let requiredPIN = unattendedPIN
             peer.onUnsecuredReady = { connection in
                 Task {
                     let issued = SharedBox<UUID?>(nil)
@@ -259,6 +261,12 @@ final class SyntheticMacHost {
                             if persistent {
                                 guard let idAdmission, decision.action == .confirm,
                                       await idAdmission.confirm(decision) else { return .deny }
+                            } else if let expected = requiredPIN.get() {
+                                guard decision.mode == .account, decision.peer.sameAccount,
+                                      let offered = decision.unattendedPIN else { return .deny }
+                                if offered != expected {
+                                    return .rejectUnattended(offered.isEmpty ? "unattended_pin_required" : "unattended_pin_invalid")
+                                }
                             } else if decision.action != .approve { return .deny }
                             guard let secret = try? PairingKey.generate(),
                                   let credential = try? AccountSessionCredential(id: UUID(), key: secret.data,
@@ -1327,6 +1335,10 @@ private struct MobileInteropChecks {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--mac-tools-only" {
             try MainActor.assumeIsolated { try checkMacToolsFromMobileViewer() }
+            return
+        }
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ios-account" {
+            try runAccountMobileCheck(dylibPath: CommandLine.arguments[2])
             return
         }
         guard CommandLine.arguments.count >= 4 else {
@@ -3149,14 +3161,27 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
         mac.state.get().peer == nil ? true : nil
     }
     let hostAddress = try AccountAddress(nid: host.device.nid)
+    let fixturePIN = "052049"
+    mac.unattendedPIN.update { $0 = fixturePIN }
+    account.invalidateCredential(for: host.device.uuid)
     viewer.startID(.init(displayTitle: host.device.name, host: hostAddress.canonicalAddress, port: 5908,
                          key: nil, udpEnabled: false), address: hostAddress)
-    try await awaitAccountCondition("same-account device ID uses full access without a secret") {
+    try await awaitAccountCondition("same-account ID requests the host's unattended PIN") {
+        if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
+        return viewer.phase == .awaitingUnattendedPIN(incorrect: false) ? true : nil
+    }
+    viewer.submitUnattendedPIN("111111")
+    try await awaitAccountCondition("wrong unattended PIN offers a retry") {
+        if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
+        return viewer.phase == .awaitingUnattendedPIN(incorrect: true) ? true : nil
+    }
+    viewer.submitUnattendedPIN(fixturePIN)
+    try await awaitAccountCondition("correct unattended PIN opens the desktop") {
         if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
         return viewer.phase == .connected && viewer.decodedFrameCount >= 3 ? true : nil
     }
     try require(viewer.accountLineLabel == "局域网直连", "Same-account entry did not retain its normal route")
-    print("PASS iOS device ID on the same account follows full account mode without a code")
+    print("PASS iOS same-account ID requests an unattended PIN, retries a wrong PIN and opens the desktop with the correct PIN")
 
     let _: Ack = try await hostKernel.call("account.devices.remove", params: ["uuid": viewerState.device.uuid.uuidString.lowercased()])
     let _: Bool = try await awaitAccountCondition("remote removal signs out and stops account routes") {

@@ -14,6 +14,7 @@ public final class MobileViewerSession: ObservableObject {
     public enum Phase: Equatable, Sendable {
         case idle
         case connecting(attempt: Int)
+        case awaitingUnattendedPIN(incorrect: Bool)
         case connected
         case reconnecting(attempt: Int, secondsRemaining: Int, reason: String)
         case ended(reason: String)
@@ -88,7 +89,7 @@ public final class MobileViewerSession: ObservableObject {
             switch phase {
             case .idle, .connected:
                 break
-            case .connecting:
+            case .connecting, .awaitingUnattendedPIN:
                 diagnosticExport?.update { $0.state = .connecting }
             case .reconnecting:
                 diagnosticExport?.update { $0.state = .reconnecting; $0.failure = $0.connectedMilliseconds == nil ? .connectionFailed : .interrupted }
@@ -502,6 +503,11 @@ public final class MobileViewerSession: ObservableObject {
         reconnectTask = nil
         deferredReconnectReason = nil
         dialAttempt(attemptNumber: max(1, backoff.attempt))
+    }
+
+    func submitUnattendedPIN(_ pin: String) {
+        guard case .awaitingUnattendedPIN = phase else { return }
+        dialAttempt(attemptNumber: max(1, backoff.attempt), unattendedPIN: pin)
     }
 
     /// True while an account connection is being set up and an enabled account line is not connected yet.
@@ -1144,7 +1150,7 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    private func dialAttempt(attemptNumber: Int, reopenAccountRoute: (@MainActor () async throws -> MobileAccountRoute)? = nil) {
+    private func dialAttempt(attemptNumber: Int, unattendedPIN: String = "", reopenAccountRoute: (@MainActor () async throws -> MobileAccountRoute)? = nil) {
         guard let target else { return }
         teardownActiveTransport()
         attemptGeneration &+= 1
@@ -1173,7 +1179,7 @@ public final class MobileViewerSession: ObservableObject {
         }
         let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
         if teamDevice != nil || idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
-            dialAccount(target: target, generation: generation)
+            dialAccount(target: target, generation: generation, unattendedPIN: unattendedPIN)
             return
         }
         let hasDirectEndpoint = !trimmedHost.isEmpty && target.port > 0
@@ -1314,7 +1320,7 @@ public final class MobileViewerSession: ObservableObject {
         )
     }
 
-    private func dialAccount(target: Target, generation: UInt64) {
+    private func dialAccount(target: Target, generation: UInt64, unattendedPIN: String) {
         let secret = idSecret
         idSecret = nil
         guard let account, account.snapshot?.phase == .loggedIn else {
@@ -1362,7 +1368,8 @@ public final class MobileViewerSession: ObservableObject {
                 return try await account.openTeamRoute(to: team, onAwaitingHostResult: waitForHost)
             }
             if let directoryID {
-                return try await account.openRoute(to: directoryID, onProxy: onProxy, requireProxy: requireProxy)
+                return try await account.openRoute(to: directoryID, reuse: unattendedPIN.isEmpty, unattendedPIN: unattendedPIN,
+                                                   onProxy: onProxy, requireProxy: requireProxy)
             }
             if let address {
                 return try await account.openIDRoute(to: address, secret: secret, approval: approval,
@@ -1419,6 +1426,11 @@ public final class MobileViewerSession: ObservableObject {
                 guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
                 self.accountTask = nil
                 self.awaitingIDConfirmation = false
+                if let challenge = error as? MobileUnattendedPINRequired {
+                    self.accountTargetID = challenge.device
+                    self.phase = .awaitingUnattendedPIN(incorrect: challenge.incorrect)
+                    return
+                }
                 let kernelError = error as? AccountKernelError
                 let awaitingHostUpdate = self.hostUpdateRestartStartedAt.map {
                     HostUpdateRestartNotice.reconnectDelay(startedAt: $0, now: SessionClock.uptime) != nil

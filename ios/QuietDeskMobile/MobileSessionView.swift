@@ -32,6 +32,7 @@ struct MobileSessionContainerView: View {
     @State private var gameProfileText = MobileGameKeyProfile.defaultText
     @State private var heldGameKeys: Set<UInt16> = []
     @State private var passwordSheet = false
+    @State private var unattendedPIN = ""
     @State private var orientationMessage: String?
     @State private var disconnectConfirmation = false
     @State private var restartConfirmation = false
@@ -637,6 +638,21 @@ struct MobileSessionContainerView: View {
     private var connectionStatus: some View {
         switch session.phase {
         case .idle, .connected: EmptyView()
+        case .awaitingUnattendedPIN(let incorrect):
+            statusCard(title, message: QuietDeskText.text(incorrect ? "无人值守安全密码不正确" : "输入无人值守安全密码"), progress: false) {
+                SecureField(QuietDeskText.text("六位安全密码"), text: $unattendedPIN)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("mobile.unattendedPIN")
+                Button(QuietDeskText.text("连接")) {
+                    session.submitUnattendedPIN(unattendedPIN)
+                    unattendedPIN = ""
+                }
+                .buttonStyle(SessionStatusButtonStyle(primary: true))
+                .disabled(unattendedPIN.utf8.count != 6 || !unattendedPIN.utf8.allSatisfy { (48...57).contains($0) })
+                Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
+                    .buttonStyle(SessionStatusButtonStyle(primary: false))
+            }
         case .connecting(let attempt):
             statusCard(
                 session.awaitingIDConfirmation ? QuietDeskText.text("等待对方确认") : session.requestingConnectionApproval

@@ -469,13 +469,13 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         try await openRoute(to: device, reuse: reuse, onProxy: nil, requireProxy: false)
     }
 
-    func openRoute(to device: UUID, reuse: Bool = true, onProxy: (@MainActor (UUID) -> Void)?,
+    func openRoute(to device: UUID, reuse: Bool = true, unattendedPIN: String = "", onProxy: (@MainActor (UUID) -> Void)?,
                    requireProxy: Bool) async throws -> MobileAccountRoute {
         guard let membership = MobileAccountMembership(snapshot) else {
             throw AccountKernelError(code: "not_logged_in", message: "请先登录账号")
         }
         let route = try await executor.open(device: device, membership: membership, reuse: reuse,
-                                            onProxy: onProxy, requireProxy: requireProxy)
+                                            unattendedPIN: unattendedPIN, onProxy: onProxy, requireProxy: requireProxy)
         try validate(route)
         return route
     }

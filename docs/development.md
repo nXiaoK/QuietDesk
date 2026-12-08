@@ -140,14 +140,16 @@ python3 scripts/check-update-tool.py \
 
 [ci.yml](../.github/workflows/ci.yml) 由 GitHub Actions 手动触发，跑桌面与中继检查、Windows 交叉和安装包检查。[release.yml](../.github/workflows/release.yml) 在 `main` 推送及其手动发布入口处理版本、macOS、Windows、iOS、Android、Linux、账号服务和中继这七个发布目标。工作流按变更范围选择要构建的目标，并校验沿用的客户端清单。Linux 桌面 DEB 在 Ubuntu 24.04 的 amd64 与 arm64 运行器上构建，没有应用内更新清单。中继 Docker 检查与镜像分别见 [relay-docker.yml](../.github/workflows/relay-docker.yml)、[relay-image.yml](../.github/workflows/relay-image.yml)。本地可用 `python3 scripts/version.py current` 检查版本，远端触发与发布权限以 [AGENTS.md](../AGENTS.md) 和本次任务范围为准。
 
-### Native macOS Actions runner
+### 在实体 Mac 上配置 GitHub Actions 自托管运行器
 
-1. In the public repository, open **Settings → Actions → General** and select **Require approval for all external contributors**. Review workflow and script changes before approving any fork run.
-2. Use a dedicated standard macOS account on the Apple Silicon Mac. Confirm that Xcode and the iOS SDKs are ready and that Git, Python 3, Rustup, and GitHub CLI are on the runner account's PATH. Download the current macOS ARM64 runner through **Settings → Actions → Runners**. Add `--name quietdesk-mac-1 --labels quietdesk-mac-1` to the generated configuration command. Keep the default platform labels and give each runner instance a unique name and matching label.
-3. Store a fine-grained GitHub token scoped to this repository with **Administration: Read** as the Actions secret `QUIETDESK_RUNNER_READ_TOKEN`. The router uses it to read the fork approval policy and runner availability. Run the agent with `./run.sh` or install its per-user service from the runner account.
-4. To enable local Android packaging, add the `quietdesk-android` label once the account can use JDK 21, Android platform `android-37.0`, and Build Tools `36.0.0`. Add `quietdesk-macos-signing` only after the release identity can sign and verify under that account with its existing trust configuration.
+1. 打开公开仓库的 **Settings → Actions → General**，选择 **Require approval for all external contributors**，让所有外部贡献者的 fork 工作流都须经审批。批准前先检查 PR 中对工作流和脚本的改动。
+2. 在 Apple 芯片的 Mac 上使用独立的 macOS 标准账户。确认 Xcode 和 iOS SDK 已就绪，并且该账户能通过 `PATH` 找到 Git、Python 3、Rustup 和 GitHub CLI。在 **Settings → Actions → Runners** 下载当前的 macOS ARM64 运行器，在页面生成的注册命令末尾添加 `--name quietdesk-mac-1 --labels quietdesk-mac-1`。保留默认平台标签，每个运行器使用唯一的名称及与其同名的标签。
+3. 创建仅授权给本仓库的细粒度 GitHub 访问令牌，授予 **Administration: Read** 权限，再保存为 Actions 密钥 `QUIETDESK_RUNNER_READ_TOKEN`。工作流用它查询 fork 审批策略和运行器是否可用。使用运行器账户执行 `./run.sh` 启动运行器，也可以在该账户下安装运行器服务。
+4. 如需在本机打包 Android，确认该账户能使用 JDK 21、Android 平台 `android-37.0` 和 Build Tools `36.0.0` 后，添加 `quietdesk-android` 标签。确认该账户能用现有信任配置完成正式签名和验签后，再添加 `quietdesk-macos-signing` 标签。
 
-From the **CI** workflow page, select **Run workflow** to start checks. Only `main` pushes and manual `main` runs can select a local runner. The router assigns one job per idle, compatible instance per parallel batch. Remaining jobs keep their existing hosted images or, for a configured Windows signer, its existing runner. The publishing job checks availability again after packaging. Remove the status secret to route future runs to the hosted defaults. If a disconnected runner or another workflow takes the selected slot and the job stays queued, cancel the run and use **Re-run all jobs** to refresh the selection.
+在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每批并行作业中，每个空闲且符合要求的运行器分配一个作业。其余作业使用原有的托管镜像，已配置的 Windows 签名作业使用指定的运行器。打包结束后，发布作业会再次查询本机是否可用。
+
+删除 `QUIETDESK_RUNNER_READ_TOKEN` 后，后续运行将使用默认托管环境。如果本机断线或被另一个工作流占用，导致已分配的作业一直排队，可以取消本次运行，再选择 **Re-run all jobs**，让 GitHub 重新选择运行器。
 
 ## 检查入口
 

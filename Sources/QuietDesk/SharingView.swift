@@ -103,6 +103,10 @@ struct SharingView: View {
                     case .background:
                         DeskSettingsColumns(minimumColumnWidth: 340) {
                             launchSettings
+                                .onAppear { model.refreshLoginStatus() }
+                                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                                    model.refreshLoginStatus()
+                                }
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
                                 clipboardAndFiles

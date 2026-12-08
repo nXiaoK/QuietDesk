@@ -526,6 +526,7 @@ final class ClipboardSync {
     private let transfer: ClipboardTransfer
     nonisolated let receiveMessage: @Sendable (Message) -> Void
     private var timer: Timer?
+    private var pollScheduled = false
     private var observedChange: Int
     private var initialSeedChange: Int?
     // A copy made before taking control may still be waiting for activation or session resume.
@@ -750,9 +751,7 @@ final class ClipboardSync {
         }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
         if observedChange != currentChange {
-            DispatchQueue.main.async { [weak self] in
-                self?.poll()
-            }
+            schedulePoll()
         }
     }
 
@@ -775,7 +774,7 @@ final class ClipboardSync {
             observedChange = Int.min
             settleWaiters(false)
         }
-        if allowed { poll() }
+        if allowed { schedulePoll() }
     }
 
     /// 操作远端期间本机剪贴板的变化来自系统通用剪贴板接力、其他程序等，不是在本机复制，
@@ -784,13 +783,12 @@ final class ClipboardSync {
         guard controllingRemote != controlling else { return }
         if controlling {
             let change = pasteboard.changeCount
-            if pasteboard.isRelayedFromOtherDevice {
+            pendingLocalChange = change != observedChange && change != deferredLocalChange ? change : nil
+            if pendingLocalChange != nil, pasteboard.isRelayedFromOtherDevice {
                 pendingLocalChange = nil
-                if change != deferredLocalChange { observedChange = change }
-            } else {
-                pendingLocalChange = change != observedChange && change != deferredLocalChange ? change : nil
+                observedChange = change
             }
-            poll()
+            schedulePoll()
         } else { skipChangesWhileControlling() }
         controllingRemote = controlling
     }
@@ -1011,6 +1009,17 @@ final class ClipboardSync {
         let callbacks = waiters
         waiters.removeAll()
         callbacks.forEach { $0(result) }
+    }
+
+    /// Focus changes capture the pasteboard revision immediately. Read its contents after AppKit has delivered the click.
+    private func schedulePoll() {
+        guard !pollScheduled else { return }
+        pollScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pollScheduled = false
+            self.poll()
+        }
     }
 
     private func poll() {

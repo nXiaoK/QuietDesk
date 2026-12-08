@@ -686,8 +686,8 @@ final class DeskModel: ObservableObject, Identifiable {
     func cancelManagedMacRecovery() { managedMacRecovery.cancel() }
     var managedMacSharingReady: Bool { active && hostListenerReady }
 
-    @Published var loginEnabled = LaunchSettings.enabled
-    @Published var loginNeedsApproval = LaunchSettings.needsApproval
+    @Published private(set) var loginEnabled = false
+    @Published private(set) var loginNeedsApproval = false
     @Published var autoStartSharing = UserDefaults.standard.bool(forKey: "autoStartSharing") {
         didSet {
             UserDefaults.standard.set(autoStartSharing, forKey: "autoStartSharing")
@@ -1818,30 +1818,67 @@ final class DeskModel: ObservableObject, Identifiable {
         if !enabled { inputStatus = "Caps Lock 转发已关闭" }
     }
 
+    private var permissionRefreshRevision: (input: UInt64, screen: UInt64) = (0, 0)
+
+    static func refreshPermissionsAfterActivation(for models: DeskModels) async {
+        let revisions = Dictionary(uniqueKeysWithValues: models.all.map { ($0.sessionID, $0.permissionRefreshRevision) })
+        let (accessibility, inputMonitoring, screenRecording) = await Task.detached {
+            (AXIsProcessTrusted(),
+             IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
+             CGPreflightScreenCaptureAccess())
+        }.value
+        guard !Task.isCancelled else { return }
+        for model in models.all {
+            guard let revision = revisions[model.sessionID] else { continue }
+            // Periodic and manual checks may have supplied newer results while the system calls ran.
+            let useInputSample = model.permissionRefreshRevision.input == revision.input
+            let useScreenSample = model.mode == .host && model.permissionRefreshRevision.screen == revision.screen
+            model.applyPermissions(accessibility: useInputSample ? accessibility : model.localAccessibility,
+                                   inputMonitoring: useInputSample ? model.mode == .viewer && inputMonitoring : model.localInputMonitoring,
+                                   screenRecording: useScreenSample ? screenRecording : nil,
+                                   retryCapsLock: true)
+        }
+    }
+
     func refreshPermissions(checkScreenCapture: Bool = false, retryCapsLock: Bool = false,
                             managedDesktop: ManagedMacDesktop? = nil) {
+        let readScreen = checkScreenCapture && mode == .host
+        applyPermissions(accessibility: managedDesktop?.accessibility ?? AXIsProcessTrusted(),
+                         inputMonitoring: mode == .viewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
+                         screenRecording: readScreen ? managedDesktop?.screenRecording ?? CGPreflightScreenCaptureAccess() : nil,
+                         retryCapsLock: retryCapsLock)
+    }
+
+    private func recordAccessibility(_ trusted: Bool) {
+        permissionRefreshRevision.input &+= 1
+        if localAccessibility != trusted { localAccessibility = trusted }
+    }
+
+    private func recordScreenRecording(_ allowed: Bool) {
+        permissionRefreshRevision.screen &+= 1
+        if localScreenRecording != allowed { localScreenRecording = allowed }
+    }
+
+    private func applyPermissions(accessibility: Bool, inputMonitoring: Bool, screenRecording: Bool?, retryCapsLock: Bool) {
         permissionGuide?.refreshStatus()
-        let accessibility = managedDesktop?.accessibility ?? AXIsProcessTrusted()
-        let inputMonitoring = mode == .viewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         if localAccessibility != accessibility || localInputMonitoring != inputMonitoring {
             DiagnosticLog.shared.record(.permissionChanged, role: diagnosticRole,
                 values: [.accessibilityGranted: accessibility ? 1 : 0, .inputMonitoringGranted: inputMonitoring ? 1 : 0])
         }
-        if localAccessibility != accessibility { localAccessibility = accessibility }
+        recordAccessibility(accessibility)
         if localInputMonitoring != inputMonitoring { localInputMonitoring = inputMonitoring }
-        if checkScreenCapture, mode == .host {
-            let allowed = managedDesktop?.screenRecording ?? CGPreflightScreenCaptureAccess()
+        if let allowed = screenRecording {
             if localScreenRecording != allowed {
                 DiagnosticLog.shared.record(.permissionChanged, role: .host, values: [.screenRecordingGranted: allowed ? 1 : 0])
             }
-            if localScreenRecording != allowed { localScreenRecording = allowed }
+            recordScreenRecording(allowed)
         }
 
         if mode == .host {
             let sessions = inboundSessions.filter(\.connected)
             let controlled = sessions.contains(where: { $0.hostSession.canControl })
             for owner in sessions {
-                owner.localAccessibility = accessibility
+                owner.recordAccessibility(accessibility)
                 if owner.hostSession.screenWall {
                     if !ScreenLockState.isUnlockedOnConsole {
                         owner.closeHostSession(owner.hostSession, reason: "本机已锁定", notify: true)
@@ -1924,7 +1961,7 @@ final class DeskModel: ObservableObject, Identifiable {
         UserDefaults.standard.set(allowed, forKey: "hostAllowsRemoteControl")
         guard mode == .host else { return }
         let accessibility = AXIsProcessTrusted()
-        localAccessibility = accessibility
+        recordAccessibility(accessibility)
         if !allowed {
             if inboundControl.requiresExplicitGrant {
                 revokeInboundControl()
@@ -2918,7 +2955,7 @@ final class DeskModel: ObservableObject, Identifiable {
         do {
             let config = try hostListenerConfiguration()
             guard CGPreflightScreenCaptureAccess() else {
-                localScreenRecording = false
+                recordScreenRecording(false)
                 if managedMac.recoveryEnabled { managedMacRecovery.suspend(resume: !interactive) }
                 let failure = DeskError.invalid("请在系统设置中允许屏幕录制，权限实际生效后再开启共享")
                 recordDiagnosticFailure(.hostStopped, error: failure)
@@ -3953,7 +3990,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         host.capturedDisplay = snapshot
                         self.connected = true
                         let accessibilityGranted = AXIsProcessTrusted()
-                        self.localAccessibility = accessibilityGranted
+                        self.recordAccessibility(accessibilityGranted)
                         host.updateControl(accessibilityGranted: accessibilityGranted, locallyAllowed: self.mayInjectInboundInput)
                         self.canControl = host.canControl
                         self.status = self.hostControlSharingStatus(
@@ -10306,8 +10343,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func refreshLoginStatus() {
-        loginEnabled = LaunchSettings.enabled
-        loginNeedsApproval = LaunchSettings.needsApproval
+        let state = LaunchSettings.status
+        if loginEnabled != state.enabled { loginEnabled = state.enabled }
+        if loginNeedsApproval != state.needsApproval { loginNeedsApproval = state.needsApproval }
     }
 
     /// A window of this session alone takes the shape of its picture; the main window, which shows other

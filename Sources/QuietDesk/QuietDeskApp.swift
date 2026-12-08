@@ -309,6 +309,7 @@ private struct RemoteControlCommands: Commands {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     weak var models: DeskModels?
+    private var activationPermissions: Task<Void, Never>?
     weak var updates: UpdateController?
     private(set) var launchedAtLogin = false
     private let quitHandler = SystemQuitHandler()
@@ -355,14 +356,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         models?.services.account.setForeground(true)
         for model in models?.all ?? [] {
-            model.refreshLoginStatus()
-            model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
             model.refreshClipboardFocus()
             model.sessionAttentionChanged()
+        }
+        activationPermissions?.cancel()
+        if let models {
+            activationPermissions = Task { await DeskModel.refreshPermissionsAfterActivation(for: models) }
         }
         updates?.tick()
     }
     func applicationDidResignActive(_ notification: Notification) {
+        activationPermissions?.cancel()
         models?.services.account.setForeground(false)
         for model in models?.all ?? [] {
             model.refreshClipboardFocus()

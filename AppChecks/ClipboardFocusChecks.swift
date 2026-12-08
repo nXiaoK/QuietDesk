@@ -557,6 +557,22 @@ private struct ClipboardFocusChecks {
 
         if Array(arguments.dropFirst()) == ["--finder-roots-only"] { exit(failed == 0 ? 0 : 1) }
 
+        run("An activation click takes control before clipboard content is read and preserves the pending paste") { folder in
+            let pair = ClipboardPair(storage: folder)
+            defer { pair.stop() }
+            pair.local.copy(.text(Data("copied before clicking".utf8)))
+            let readsBeforeFocus = pair.local.reads
+            pair.localSync.setAutomaticSendingAllowed(true)
+            pair.localSync.setControllingRemote(true)
+            try require(pair.local.reads == readsBeforeFocus && pair.localSync.holdsPaste,
+                        "Taking focus read clipboard content inline or lost the pending local copy")
+            var pasteReady: Bool?
+            pair.localSync.prepareForPaste { pasteReady = $0 }
+            try eventually("An immediate paste did not deliver the captured copy") {
+                pasteReady == true && pair.remote.copiedText == "copied before clicking"
+            }
+        }
+
         run("Background copies and paste preparation never read clipboard content; foreground sends only latest") { folder in
             let pair = ClipboardPair(storage: folder)
             defer { pair.stop() }
@@ -1347,6 +1363,7 @@ private struct ClipboardFocusChecks {
                     pair.remoteSync.setAutomaticSendingAllowed(false)
                     pair.remoteSync.setAutomaticSendingAllowed(true)
                 }
+                try eventually("The focused clipboard revision was not inspected") { pair.remote.reads > 0 }
                 let readsAfterFocus = pair.remote.reads
                 pump(for: 0.65)
                 try require(pair.remote.reads == readsAfterFocus, "Timer polling repeatedly reread an unchanged stale file copy")
@@ -1594,7 +1611,7 @@ private struct ClipboardFocusChecks {
             pair.remoteSync.respondToFileOffer(id: offer!.id, accept: false)
             try eventually("File rejection was not diagnosed") { remoteEvents.contains(.fileOfferRejected) && localEvents.contains(.sendFailed(.files, fileCount: 1)) }
             pair.remoteSync.setAutomaticSendingAllowed(true)
-            try require(remoteEvents.contains(.staleFilesSuppressed), "Stale file suppression was not diagnosed")
+            try eventually("Stale file suppression was not diagnosed") { remoteEvents.contains(.staleFilesSuppressed) }
             pair.remoteSync.setAutomaticSendingAllowed(false)
             pair.local.copy(.files([file]))
             pair.localSync.setAutomaticSendingAllowed(true)

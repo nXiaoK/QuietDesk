@@ -78,6 +78,12 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
                       self.jobs["windows-portable"])
 
+    def test_hosted_apple_packaging_jobs_use_separate_pools_and_switch_on_retry(self):
+        for job, first, retry in (("macos-package", "macos-26-intel", "macos-26"),
+                                  ("ios-package", "macos-26", "macos-26-intel")):
+            with self.subTest(job=job):
+                self.assertIn(f".{job} || (github.run_attempt == '1' && '{first}' || '{retry}')", self.jobs[job])
+
     def test_android_falls_back_to_ubuntu_and_installs_its_pinned_sdk_before_signing(self):
         android = self.jobs["android-package"]
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'ubuntu-24.04' }}", android)
@@ -237,7 +243,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             "needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'",
             release,
         )
-        self.assertRegex(release, r"(?m)outputs\.any_client == 'true'\s+&& \(github\.run_attempt == '1' && fromJSON\([^\n]+\)\.release \|\| 'macos-26'\)\s+\|\| 'ubuntu-24\.04'")
+        self.assertRegex(release, r"(?m)outputs\.any_client == 'true'\s+&& \(github\.run_attempt == '1' && \(fromJSON\([^\n]+\)\.release \|\| 'macos-26'\) \|\| 'macos-26-intel'\)\s+\|\| 'ubuntu-24\.04'")
         download = release[release.index("name: Download verified Linux packages"):release.index("name: Download verified macOS packages")]
         version = "${{ needs.release-version.outputs.version }}"
         for target, artifact in (("relay", "QuietDesk-Relay-Packages"), ("server", "QuietDesk-Server")):

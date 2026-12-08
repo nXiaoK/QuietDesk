@@ -351,7 +351,7 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.ios == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').ios-package || 'macos-26' }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').ios-package || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -504,7 +504,7 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package || 'macos-26' }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
     timeout-minutes: 100
     outputs:
       notarized: ${{ steps.notarize.outputs.verified }}
@@ -681,7 +681,7 @@ jobs:
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
     runs-on: >-
       ${{ needs.release-version.outputs.any_client == 'true'
-          && (github.run_attempt == '1' && fromJSON(needs.select-publish.outputs.routes || '{}').release || 'macos-26')
+          && (github.run_attempt == '1' && (fromJSON(needs.select-publish.outputs.routes || '{}').release || 'macos-26') || 'macos-26-intel')
           || 'ubuntu-24.04' }}
     timeout-minutes: 45
     permissions:

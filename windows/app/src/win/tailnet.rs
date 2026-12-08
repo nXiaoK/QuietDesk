@@ -663,13 +663,13 @@ impl ViewerTarget {
         if let Endpoint::Account(target) = &self.0 { target.take_secret_required() } else { false }
     }
 
-    pub(super) async fn connect(&self, key: &PairingKey) -> DeskResult<ViewerConnection> {
-        self.connect_prepared(Some(key)).await
-    }
-
-    pub(super) async fn connect_prepared(&self, key: Option<&PairingKey>) -> DeskResult<ViewerConnection> {
+    pub(super) async fn connect_prepared(
+        &self,
+        key: Option<&PairingKey>,
+        prompt: Option<super::account_routes::PinPrompt<'_>>,
+    ) -> DeskResult<ViewerConnection> {
         if let Endpoint::Account(target) = &self.0 {
-            let (stream, hello, account) = target.connect().await?;
+            let (stream, hello, account) = target.connect(prompt).await?;
             return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::Account(Box::new(account)) });
         }
         let key = key.ok_or_else(|| DeskError::invalid("连接需要配对码"))?;
@@ -1180,7 +1180,8 @@ mod tests {
             .unwrap();
             stream.write_all(&hello.framed().unwrap()).await.unwrap();
         };
-        let (connected, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(target.connect(&key), host) }).await.unwrap();
+        let (connected, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(target.connect_prepared(Some(&key), None), host) }).await.unwrap();
         let connection = connected.unwrap();
         let hello: Hello = connection.initial_hello.unwrap().read_json().unwrap();
         assert_eq!(hello.name, "Loopback");

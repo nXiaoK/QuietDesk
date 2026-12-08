@@ -7,13 +7,16 @@ use crate::win::account_routes;
 use crate::win::route_history::Reason;
 use crate::win::tailnet::{ViewerRoute, ViewerTarget};
 use quietdesk_core::account::{AccountBridge, AccountRoute, DeviceId, RoutePlan};
+use quietdesk_core::account_exchange::{HostExchangeResult, UnattendedAnswer, serve_unattended};
 use quietdesk_core::display::{DisplayControl, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::messages::{Hello, StreamSettings};
 use quietdesk_core::outbound_proxy;
 use quietdesk_core::pairing::PairingKey;
+use quietdesk_core::pairing_approval::{Incoming, classify};
 use quietdesk_core::reliability;
 use quietdesk_core::tls::SecureStream;
+use quietdesk_core::unattended_password::{PIN_INVALID, PIN_REQUIRED};
 use quietdesk_core::viewer::ViewerCommand;
 use quietdesk_core::wire::{self, Message, MessageKind};
 use serde::Deserialize;
@@ -165,8 +168,6 @@ async fn check(host: &Account, viewer: &Account, outsider: &Account) -> std::res
     let a = Arc::new(AtomicUsize::new(0));
     let b = Arc::new(AtomicUsize::new(0));
     let mut lanes = JoinSet::new();
-    let stop_primary = lanes.spawn(serve_lane(primary, server.clone(), peer.uuid, a.clone(), PRIMARY));
-    lanes.spawn(serve_lane(backup, server, peer.uuid, b.clone(), SECONDARY));
 
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -186,6 +187,9 @@ async fn check(host: &Account, viewer: &Account, outsider: &Account) -> std::res
     .await
     .map_err(|_| "ordinary account directory did not publish both LAN candidates")??;
 
+    check_pin_prompt(&target(peer.uuid), &primary, host).await?;
+    let stop_primary = lanes.spawn(serve_lane(primary, server.clone(), peer.uuid, a.clone(), PRIMARY));
+    lanes.spawn(serve_lane(backup, server, peer.uuid, b.clone(), SECONDARY));
     let started = Instant::now();
     let viewer_target = target(peer.uuid);
     let (mut stream, hello, route) = connect(&viewer_target).await.map_err(|error| format!("primary connection: {error}"))?;
@@ -195,7 +199,7 @@ async fn check(host: &Account, viewer: &Account, outsider: &Account) -> std::res
     }
     println!("PASS ordinary account baseline lane=A diagnostic={} business_data_ms={}", route.label(), started.elapsed().as_millis());
 
-    let wrong = target(Uuid::new_v4()).connect_prepared(None).await;
+    let wrong = target(Uuid::new_v4()).connect_prepared(None, None).await;
     if !matches!(wrong, Err(DeskError::Invalid(ref message)) if message.contains("目标与保存的设备不一致")) || a.load(Relaxed) != 2 || b.load(Relaxed) != 0
     {
         return Err("wrong saved target was not rejected before opening a route".into());
@@ -239,8 +243,47 @@ async fn check(host: &Account, viewer: &Account, outsider: &Account) -> std::res
     check_proxy_and_cancel(&target(peer.uuid), port, &b).await
 }
 
+async fn check_pin_prompt(target: &ViewerTarget, listener: &TcpListener, host: &Account) -> std::result::Result<(), String> {
+    const WRONG: &str = "004271";
+    let serving = async {
+        for (expected, reason) in [("", PIN_REQUIRED), (WRONG, PIN_INVALID)] {
+            let (mut tcp, _) = listener.accept().await.map_err(|error| error.to_string())?;
+            if classify(&mut tcp).await.map_err(|error| error.to_string())? != Incoming::Exchange {
+                return Err("the unattended attempt did not open QDAX".to_owned());
+            }
+            let result = serve_unattended(tcp, host, |decision| async move {
+                if decision.peer.same_account && decision.unattended_pin.as_deref() == Some(expected) {
+                    UnattendedAnswer::Reject(reason)
+                } else {
+                    UnattendedAnswer::Deny
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            if result != (HostExchangeResult::Rejected { reason: reason.into() }) {
+                return Err("unexpected account identity or PIN in the encrypted exchange".into());
+            }
+        }
+        Ok(())
+    };
+    let connecting = async {
+        let ask = |incorrect: bool, reply: tokio::sync::oneshot::Sender<String>| {
+            if !incorrect {
+                let _ = reply.send(WRONG.into());
+            }
+        };
+        match target.connect_prepared(None, Some(&ask)).await {
+            Err(DeskError::Invalid(message)) if message == crate::win::localization::Message::pin_cancelled.text() => Ok(()),
+            _ => Err("cancelling the incorrect-PIN prompt did not end the account attempt".to_owned()),
+        }
+    };
+    tokio::try_join!(serving, connecting)?;
+    println!("PASS desktop PIN challenge, incorrect password retry and cancellation");
+    Ok(())
+}
+
 async fn connect(target: &ViewerTarget) -> Result<(SecureStream, Message, Box<account_routes::ViewerRoute>)> {
-    let connection = target.connect_prepared(None).await?;
+    let connection = target.connect_prepared(None, None).await?;
     let (ViewerRoute::Account(route), Some(hello)) = (connection.route, connection.initial_hello) else {
         return Err(DeskError::invalid("the product entry did not open an ordinary account connection"));
     };
@@ -269,7 +312,7 @@ async fn check_proxy_and_cancel(target: &ViewerTarget, port: u16, backup_accepts
     let proxy_port = proxy.local_addr().map_err(|error| error.to_string())?.port();
     outbound_proxy::configure(&json!({"direct":{"protocol":"connect","host":"127.0.0.1","port":proxy_port}}));
     let baseline = backup_accepts.load(Relaxed);
-    let (connection, observed) = tokio::join!(target.connect_prepared(None), async {
+    let (connection, observed) = tokio::join!(target.connect_prepared(None, None), async {
         for lane in [PRIMARY, SECONDARY] {
             proxy_request(&proxy, lane, port).await?.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await.map_err(|error| error.to_string())?;
         }
@@ -296,7 +339,7 @@ async fn check_proxy_and_cancel(target: &ViewerTarget, port: u16, backup_accepts
                     |_| {},
                     || {
                         connect_calls.fetch_add(1, Relaxed);
-                        target.connect_prepared(None)
+                        target.connect_prepared(None, None)
                     },
                     |_, _| async { panic!("cancelled attempt unexpectedly started a session") },
                 )

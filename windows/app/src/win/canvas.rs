@@ -57,6 +57,7 @@ mod gamepad;
 mod mapping;
 mod screenshot;
 mod tools;
+mod unattended_pin;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
 const WM_SESSION_EVENT: u32 = WM_APP + 1;
@@ -69,6 +70,7 @@ pub const WM_CANVAS_OPEN_DISPLAY: u32 = WM_APP + 29;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
 pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
 const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
+const WM_UNATTENDED_PIN: u32 = WM_APP + 35;
 const MOVE_TIMER: usize = 1;
 const RETRY_TIMER: usize = 2;
 const IDLE_TIMER: usize = 3;
@@ -97,6 +99,7 @@ struct Mailbox {
     window: isize,
     owner: isize,
     events: Mutex<VecDeque<Notice>>,
+    pin_prompt: Mutex<Option<(bool, tokio::sync::oneshot::Sender<String>)>>,
     screenshot: Mutex<screenshot::Session>,
     records: Arc<Mutex<RecordUpdates>>,
     frame: Arc<Mutex<Frame>>,
@@ -254,6 +257,11 @@ impl ViewerSink for Mailbox {
     fn account_tools(&self, route: Option<ViewerToolsRoute>) {
         self.events.lock().unwrap().push_back(Notice::AccountTools(route));
         self.post(WM_SESSION_EVENT);
+    }
+
+    fn unattended_pin(&self, incorrect: bool, reply: tokio::sync::oneshot::Sender<String>) {
+        *self.pin_prompt.lock().unwrap() = Some((incorrect, reply));
+        self.post(WM_UNATTENDED_PIN);
     }
 
     fn id_secret_required(&self) {
@@ -620,6 +628,7 @@ fn open_window(
             local_identity,
             window: window.0 as isize,
             owner: owner.0 as isize,
+            pin_prompt: Mutex::new(None),
             events: Mutex::new(VecDeque::new()),
             screenshot: Mutex::default(),
             records: records.clone(),
@@ -2275,6 +2284,20 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         let canvas = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
         if canvas.is_null() {
             return DefWindowProcW(window, message, wparam, lparam);
+        }
+        if message == WM_UNATTENDED_PIN {
+            let mailbox = &(*canvas).mailbox;
+            let pending = mailbox.pin_prompt.lock().unwrap().take();
+            if !(*canvas).closing
+                && let Some((incorrect, reply)) = pending
+                && !reply.is_closed()
+            {
+                // The modal dialog runs a nested message loop. The canvas may close while it is open.
+                if let Some(pin) = unattended_pin::request(window, incorrect) {
+                    let _ = reply.send(pin);
+                }
+            }
+            return LRESULT(0);
         }
         if message == WM_COMMAND {
             let id = wparam.0 & 0xFFFF;

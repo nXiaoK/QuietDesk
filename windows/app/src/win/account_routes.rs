@@ -5,11 +5,12 @@ use quietdesk_core::account::{
     AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId, TeamDeviceReference, TeamRoutePlan,
     resolve_public_direct,
 };
-use quietdesk_core::account_exchange::{request_account, request_code, request_team};
+use quietdesk_core::account_exchange::{request_account, request_account_unattended, request_code, request_team};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::outbound_proxy::{self, Scope};
 use quietdesk_core::relay::{RelayPeerPathState, RelayViewerBridge};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
+use quietdesk_core::unattended_password::{PIN_INVALID, PIN_LOCKED, PIN_REQUIRED};
 use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
 use serde_json::{Value, json};
@@ -18,8 +19,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
+
+pub(super) type PinPrompt<'a> = &'a (dyn Fn(bool, oneshot::Sender<String>) + Sync);
 
 pub(super) struct ViewerTarget {
     account: Account,
@@ -166,18 +169,18 @@ impl ViewerTarget {
         DeskError::Pairing(message)
     }
 
-    pub(super) async fn connect(&self) -> Result<(SecureStream, Message, ViewerRoute)> {
+    pub(super) async fn connect(&self, prompt: Option<PinPrompt<'_>>) -> Result<(SecureStream, Message, ViewerRoute)> {
         if let Some(team) = self.team {
             return self.connect_team(team).await;
         }
         match self.route_plan(json!({"nid": self.nid, "ticketRelay": true, "publicDirect": allows_public_direct()})).await? {
             RoutePlan::Account { target, routes } => {
                 let offered = offers_public_direct(&routes);
-                match self.connect_account(target, routes).await {
+                match self.connect_account(target, routes, prompt).await {
                     Err(error) if offered && error.is_retryable() => {
                         // The kernel does not wait for a reconnecting line once it has the public address to offer.
                         match self.route_plan(json!({"nid": self.nid, "ticketRelay": true})).await? {
-                            RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
+                            RoutePlan::Account { target, routes } => self.connect_account(target, routes, prompt).await,
                             RoutePlan::Code { .. } => Err(error),
                         }
                     }
@@ -296,7 +299,12 @@ impl ViewerTarget {
         Ok(route)
     }
 
-    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+    async fn connect_account(
+        &self,
+        target: AccountDevice,
+        routes: Vec<AccountRoute>,
+        prompt: Option<PinPrompt<'_>>,
+    ) -> Result<(SecureStream, Message, ViewerRoute)> {
         if Some(target.nid) != self.nid {
             return Err(DeskError::invalid("账号线路的目标设备 ID 不一致"));
         }
@@ -319,7 +327,7 @@ impl ViewerTarget {
                             Err(error) => return Err(AccountAttempt::Open(error)),
                         }
                     }
-                    let (credential, dial) = self.authorize_route(target.uuid, &route).await?;
+                    let (credential, dial) = self.authorize_route(target.uuid, &route, prompt).await?;
                     let (stream, hello) = dial.trusted(&credential).await.map_err(AccountAttempt::Open)?;
                     Ok((credential, dial, (stream, hello, started.elapsed())))
                 }
@@ -339,7 +347,7 @@ impl ViewerTarget {
     async fn authorize_account(&self, target: Uuid, routes: Vec<AccountRoute>) -> Result<(AccountRoute, AccountCredential, Dial)> {
         let (route, credential, dial, (), _) = self
             .try_account_routes(target, routes, |route| async move {
-                let (credential, dial) = self.authorize_route(target, &route).await?;
+                let (credential, dial) = self.authorize_route(target, &route, None).await?;
                 Ok((credential, dial, ()))
             })
             .await?;
@@ -364,7 +372,7 @@ impl ViewerTarget {
             Ok::<_, std::io::Error>(())
         };
         let plan = vec![AccountRoute::Lan { host: address.ip(), port: address.port() }];
-        let (result, served) = tokio::join!(self.connect_account(device, plan), server);
+        let (result, served) = tokio::join!(self.connect_account(device, plan, None), server);
         served.map_err(|error| error.to_string())?;
         match result {
             Err(DeskError::Invalid(message)) if message.contains("版本不支持账号直连") => Ok(()),
@@ -426,20 +434,48 @@ impl ViewerTarget {
         Err(failure)
     }
 
-    async fn authorize_route(&self, target: Uuid, route: &AccountRoute) -> std::result::Result<(AccountCredential, Dial), AccountAttempt> {
-        let (dial, tcp) = self.open(route, None).await.map_err(AccountAttempt::Open)?;
-        let credential = match request_account(tcp, &self.account, target).await.map_err(AccountAttempt::Exchange)? {
-            ExchangeResult::Approved { credential, host }
-                if host.uuid == target && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
-            {
-                credential
+    async fn authorize_route(
+        &self,
+        target: Uuid,
+        route: &AccountRoute,
+        prompt: Option<PinPrompt<'_>>,
+    ) -> std::result::Result<(AccountCredential, Dial), AccountAttempt> {
+        let cutoff = self.peer_cutoff(target).map_err(AccountAttempt::Open)?;
+        let mut pin = String::new();
+        loop {
+            let (dial, tcp) = self.open(route, None).await.map_err(AccountAttempt::Open)?;
+            let result = if prompt.is_some() {
+                request_account_unattended(tcp, &self.account, target, &pin).await
+            } else {
+                request_account(tcp, &self.account, target).await
             }
-            ExchangeResult::Approved { .. } => return Err(AccountAttempt::Open(DeskError::invalid("账号会话凭据无效"))),
-            ExchangeResult::Rejected(rejection) => {
-                return Err(AccountAttempt::Open(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)));
+            .map_err(AccountAttempt::Exchange)?;
+            match result {
+                ExchangeResult::Approved { credential, host }
+                    if host.uuid == target && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
+                {
+                    return Ok((credential, dial));
+                }
+                ExchangeResult::Approved { .. } => return Err(AccountAttempt::Open(DeskError::invalid("账号会话凭据无效"))),
+                ExchangeResult::Rejected(rejection) => {
+                    drop(dial);
+                    if let Some(ask) = prompt
+                        && matches!(rejection.reason.as_str(), PIN_REQUIRED | PIN_INVALID)
+                    {
+                        let (reply, answer) = oneshot::channel();
+                        ask(rejection.reason == PIN_INVALID, reply);
+                        pin = answer.await.map_err(|_| AccountAttempt::Open(DeskError::invalid(super::localization::Message::pin_cancelled.text())))?;
+                        if self.peer_cutoff(target).map_err(AccountAttempt::Open)? > cutoff {
+                            return Err(AccountAttempt::Open(DeskError::invalid("账号状态在握手期间发生变化")));
+                        }
+                    } else if rejection.reason == PIN_LOCKED {
+                        return Err(AccountAttempt::Open(DeskError::invalid(super::localization::Message::pin_locked.text())));
+                    } else {
+                        return Err(AccountAttempt::Open(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)));
+                    }
+                }
             }
-        };
-        Ok((credential, dial))
+        }
     }
 
     async fn connect_code(&self, mut session: IdSession, nid: DeviceId, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {

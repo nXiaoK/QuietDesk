@@ -1380,6 +1380,7 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn account_tools(&self, _: Option<super::account_routes::ViewerToolsRoute>) {}
     fn account_identity(&self, _: quietdesk_core::account::AccountDevice, _: Option<quietdesk_core::account::AccountCredential>) {}
     fn id_secret_required(&self) {}
+    fn unattended_pin(&self, _incorrect: bool, _reply: oneshot::Sender<String>) {}
     fn retry(&self, status: RetryStatus);
     fn media_receiving(&self, _stream: Option<MediaStreamId>) {}
     /// `frame` holds a new picture.
@@ -1889,7 +1890,8 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
         controls,
         |status| sink.retry(status),
         || async {
-            let result = if let Some(key) = key.as_ref() { target.connect(key).await } else { target.connect_prepared(None).await };
+            let ask = |incorrect, reply| sink.unattended_pin(incorrect, reply);
+            let result = target.connect_prepared(key.as_ref(), Some(&ask)).await;
             if result.is_err() && target.take_secret_required() {
                 sink.id_secret_required();
             }
@@ -2634,7 +2636,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                 let open = async {
                     for attempt in 0..3 {
                         let target = AccountTarget::new(viewer.clone(), member.clone(), nid, None, Some(code.clone()), None);
-                        match target.connect().await {
+                        match target.connect(None).await {
                             Ok(connected) => return Ok(connected),
                             Err(DeskError::Network(error)) if attempt < 2 => {
                                 log::debug!("waiting for the synthetic host relay: {error}");
@@ -2687,7 +2689,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                     }
                 }
                 let target = AccountTarget::new(viewer.clone(), member.clone(), nid, Some(peer), None, Some(credential));
-                let (stream, _, route) = target.connect().await.map_err(|error| error.to_string())?;
+                let (stream, _, route) = target.connect(None).await.map_err(|error| error.to_string())?;
                 if route.credential.id != id {
                     return Err("Windows 未用受信任凭据进入新的账号会话".into());
                 }
@@ -2701,7 +2703,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                             }
                             drop(stream);
                             drop(route);
-                            let result = target.connect().await;
+                            let result = target.connect(None).await;
                             if !matches!(result, Err(DeskError::Pairing(_))) || !target.take_secret_required() {
                                 return Err("撤销后没有回到验证码入口".into());
                             }

@@ -193,6 +193,11 @@ messages! {
     bad_secret: "验证码不正确，请向对方确认后重试。", "The verification code is incorrect. Check it with the remote device and try again.";
     all_devices: "全部设备", "All devices";
     connect_id: "通过设备 ID 连接", "Connect by device ID";
+    unattended_pin: "无人值守密码", "Unattended access password";
+    enter_pin: "输入被控设备上设置的六位数字密码。", "Enter the six-digit password set on the remote device.";
+    invalid_pin: "密码不正确，请重新输入六位数字密码。", "Incorrect password. Enter the six-digit password again.";
+    pin_cancelled: "已取消无人值守连接", "Unattended connection cancelled.";
+    pin_locked: "密码尝试次数过多，请稍后再试。", "Too many password attempts. Try again later.";
     secret_label: "对方的验证码或固定密码", "Remote verification code or password";
     recent_devices: "最近设备", "Recent devices";
     share_inactive: "共享未开启", "Sharing is off";

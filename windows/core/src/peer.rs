@@ -264,7 +264,9 @@ where
                     } else {
                         PeerEvent::Message(message)
                     };
-                    if read_events.send(event).await.is_err() {
+                    // A retiring host drops its session inbox while the viewer can still be
+                    // acknowledging video. Keep draining input until the final write closes.
+                    if read_events.send(event).await.is_err() && !read_handle.shared.retiring.load(Ordering::Acquire) {
                         return DeskError::Network("已断开连接".to_string());
                     }
                 }
@@ -477,6 +479,34 @@ mod tests {
         sender.retire_with_notice(&notice).unwrap();
         assert_eq!(next_message(&mut events).await.unwrap().kind, MessageKind::SessionTermination);
         assert!(next_message(&mut events).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retiring_host_delivers_its_notice_while_the_viewer_acknowledges_video() {
+        let (local, mut viewer) = tokio::io::duplex(16);
+        let (host, events) = spawn(local, PeerConfig::default());
+        assert_eq!(wire::read_message(&mut viewer).await.unwrap().unwrap().kind, MessageKind::Ping);
+
+        let video = Message::new(MessageKind::Video, vec![0; 128]);
+        host.send(&video).unwrap();
+        let size = viewer.read_u32().await.unwrap();
+        assert_eq!(size as usize, video.payload.len() + 1);
+        let notice = Message::empty(MessageKind::SessionTermination);
+        host.retire_with_notice(&notice).unwrap();
+        drop(events); // The host session has returned, with a video write still in flight.
+
+        let ack = Message::new(MessageKind::Acknowledgement, vec![0; 4]).framed().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..8 {
+                viewer.write_all(&ack).await.unwrap();
+            }
+            let mut body = vec![0; size as usize];
+            viewer.read_exact(&mut body).await.unwrap();
+            assert_eq!(body, video.framed().unwrap()[4..]);
+            assert_eq!(wire::read_message(&mut viewer).await.unwrap(), Some(notice));
+        })
+        .await
+        .expect("pending acknowledgements must not prevent delivery of the final notice");
     }
 
     #[tokio::test]

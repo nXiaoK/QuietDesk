@@ -73,7 +73,6 @@ case "$target_kind" in
         arch_mode="${2:-all}"
         source scripts/android-toolchain.sh
         work_root="${QUIETDESK_ANDROID_WORK_DIR:-$PWD/work/android-apk}"
-        ndk_bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
         if [[ "$arch_mode" == "all" ]]; then
             archs=(arm64 x86_64)
         else

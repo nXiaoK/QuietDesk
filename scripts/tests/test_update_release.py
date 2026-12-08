@@ -78,6 +78,14 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
                       self.jobs["windows-portable"])
 
+    def test_android_falls_back_to_ubuntu_and_installs_its_pinned_sdk_before_signing(self):
+        android = self.jobs["android-package"]
+        self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'ubuntu-24.04' }}", android)
+        setup, signing = android.split("name: Build and sign Android APKs")
+        self.assertIn("'ndk;27.2.12479018'", setup)
+        self.assertNotIn("secrets.QUIETDESK_ANDROID_KEYSTORE", setup)
+        self.assertIn("secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64", signing)
+
     def test_macos_checks_run_independently_and_gate_publishing(self):
         checks = self.jobs["macos-checks"]
         release = self.jobs["release"]

@@ -9,7 +9,7 @@
 | macOS | [Package.swift](../Package.swift) 声明 Swift tools 5.9 与 macOS 14。应用在 [Sources/QuietDesk](../Sources/QuietDesk)，Swift 核心在 [Sources/QuietDeskCore](../Sources/QuietDeskCore)，需要 Xcode 的 Swift SDK、`xcrun`、Go 和 Python 3。 |
 | Windows | [windows/Cargo.toml](../windows/Cargo.toml) 管理 `quietdesk-core`、Win32 `quietdesk-app`、`quietdesk-probe`、Windows 协助 SDK、Android JNI 和 Linux 客户端。Rust 版本由 [rust-toolchain.toml](../windows/rust-toolchain.toml) 固定。macOS 交叉构建需要 Rustup、Go 和脚本配置的 llvm-mingw、CMake、OpenSSL。 |
 | iOS/iPadOS | [QuietDeskMobile.xcodeproj](../ios/QuietDeskMobile.xcodeproj/project.pbxproj) 使用本地 Swift Package，需要含 iPhoneOS 与 Simulator SDK 的完整 Xcode，以及 Go、Python 3。 |
-| Android | [android/app](../android/app) 提供应用和资源，[android/rust-jni](../android/rust-jni) 提供原生桥。正式脚本使用 JDK 17、Android SDK platform/build-tools、NDK、Rustup、Go 与 Python 3，直接调用本地工具。 |
+| Android | [android/app](../android/app) 提供应用和资源，[android/rust-jni](../android/rust-jni) 提供原生桥。发布使用 JDK 21 编译 Java 17 字节码，并使用 Android SDK platform/build-tools、NDK、Rustup、Go 与 Python 3。 |
 | Linux | 在与目标架构匹配的 Debian 系统安装桌面依赖，运行 `./scripts/build-linux-client.sh amd64` 或 `arm64`。默认在 `outputs/linux-client/` 生成桌面 DEB，设置 `QUIETDESK_LINUX_CLI_ONLY=1` 可构建仅命令行版本。[依赖与运行示例](../linux/README.md) |
 | Go | [relay](../relay) 是 Linux 中继服务，[tailnet](../tailnet) 提供桌面内置节点与移动端进程内桥。各自的 `go.mod` 声明所需工具链。 |
 
@@ -67,7 +67,7 @@ python3 scripts/package-app.py
 ./scripts/build-android.sh all
 ```
 
-[android-toolchain.sh](../scripts/android-toolchain.sh) 由构建脚本加载。它解析或下载并校验 NDK r27c，配置 API 29 的 Clang 与 Rust 的 `aarch64-linux-android`、`x86_64-linux-android` 目标。用 `ANDROID_HOME` 指定 SDK，可用 `QUIETDESK_ANDROID_PLATFORM`、`QUIETDESK_ANDROID_BUILD_TOOLS` 固定已安装的 SDK 包。Java 与资源通过 `javac`、`aapt2`、`d8` 直接打包，`android/rust-jni` 生成 `libquietdesk_mobile_jni.so`，Go 另生成 `libquietdesk_tailnet.so`。
+[android-toolchain.sh](../scripts/android-toolchain.sh) 由构建脚本加载。在 macOS 上可复用本地 NDK 或下载经校验的 r27c 归档。在 Ubuntu 24.04 x86_64 上，发布任务用 SDK Manager 安装并选择 `ndk;27.2.12479018`（r27c）。两种宿主均配置 API 29 的 Clang 与 Rust 的 `aarch64-linux-android`、`x86_64-linux-android` 目标。用 `ANDROID_HOME` 指定 SDK，可用 `QUIETDESK_ANDROID_PLATFORM`、`QUIETDESK_ANDROID_BUILD_TOOLS` 固定已安装的 SDK 包。Java 与资源通过 `javac`、`aapt2`、`d8` 直接打包，`android/rust-jni` 生成 `libquietdesk_mobile_jni.so`，Go 另生成 `libquietdesk_tailnet.so`。
 
 [build-android.sh](../scripts/build-android.sh) 接受 `all`、`arm64`、`x86_64`。默认 `all` 输出 arm64-v8a 专用包和含 arm64-v8a、x86_64 的 universal 包到 `outputs/android/`，可用 `QUIETDESK_ANDROID_WORK_DIR` 和 `QUIETDESK_ANDROID_DIST_DIR` 隔离。APK 压缩 `.so` 以符合应用内更新的 64 MiB 上限，Android 在安装时解压原生库。原生库使用 16 KB ELF 页对齐，打包后执行 `zipalign -c -P 16 4` 与 `apksigner verify --print-certs`。设备上加载原生库需要 16 KB 页设备或对应测试环境验证。
 

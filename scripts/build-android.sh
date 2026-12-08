@@ -109,7 +109,7 @@ for arch in "${targets[@]}"; do
     esac
     (cd windows && cargo build --locked --release --target "$rust_triple" -p quietdesk-mobile-jni)
     so_path="$CARGO_TARGET_DIR/$rust_triple/release/libquietdesk_mobile_jni.so"
-    "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-unneeded "$so_path"
+    "$ndk_bin/llvm-strip" --strip-unneeded "$so_path"
     native_inputs+=("$abi" "$so_path")
 done
 

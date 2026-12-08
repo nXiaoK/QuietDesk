@@ -384,8 +384,11 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.android == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'macos-26' }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'ubuntu-24.04' }}
     timeout-minutes: 35
+    env:
+      QUIETDESK_ANDROID_PLATFORM: android-37.0
+      QUIETDESK_ANDROID_BUILD_TOOLS: 36.0.0
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -404,6 +407,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
           rustup target add --toolchain "$channel" aarch64-linux-android x86_64-linux-android
       - name: Cache pinned Android NDK
+        if: runner.os == 'macOS'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -417,12 +421,22 @@ jobs:
           cache-bin: false
           env-vars: ImageOS ImageVersion
           key: ${{ hashFiles('scripts/android-toolchain.sh', 'scripts/windows-cmake.sh') }}
+      - name: Prepare Android release SDK and JDK 21
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export JAVA_HOME="$JAVA_HOME_21_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
+              "platforms;$QUIETDESK_ANDROID_PLATFORM" "build-tools;$QUIETDESK_ANDROID_BUILD_TOOLS" 'ndk;27.2.12479018'
+          else
+            JAVA_HOME="$(/usr/libexec/java_home -v 21 -F)"
+          fi
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
       - name: Build and sign Android APKs
         env:
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
           QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
-          QUIETDESK_ANDROID_PLATFORM: android-37.0
-          QUIETDESK_ANDROID_BUILD_TOOLS: 36.0.0
           QUIETDESK_ANDROID_KEYSTORE_BASE64: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64 }}
           QUIETDESK_ANDROID_KEYSTORE_PASS: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_PASS }}
           QUIETDESK_ANDROID_KEY_ALIAS: ${{ vars.QUIETDESK_ANDROID_KEY_ALIAS || 'quietdesk' }}
@@ -432,15 +446,12 @@ jobs:
             echo '::error::Set the QuietDesk Android release keystore and password in Actions Secrets.'
             exit 1
           fi
-          JAVA_HOME="$(/usr/libexec/java_home -v 21 -F)"
-          export JAVA_HOME
-          export PATH="$JAVA_HOME/bin:$PATH"
           signing_dir="$(mktemp -d "$RUNNER_TEMP/quietdesk-android-signing.XXXXXX")"
           trap 'rm -rf "$signing_dir"' EXIT
           export QUIETDESK_ANDROID_KEYSTORE="$signing_dir/release.p12"
-          (umask 077; printf '%s' "$QUIETDESK_ANDROID_KEYSTORE_BASE64" | base64 -D > "$QUIETDESK_ANDROID_KEYSTORE")
+          (umask 077; printf '%s' "$QUIETDESK_ANDROID_KEYSTORE_BASE64" | base64 -d > "$QUIETDESK_ANDROID_KEYSTORE")
           unset QUIETDESK_ANDROID_KEYSTORE_BASE64
-          # SDK and Rust versions are explicit; let the build script install its checksum-pinned NDK.
+          # Ignore the runner's default NDK and let the build script select r27c.
           env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT ./scripts/build-android.sh all
       - name: Upload Android packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

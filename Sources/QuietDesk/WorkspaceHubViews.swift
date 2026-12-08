@@ -716,19 +716,14 @@ struct DiagnosticsWorkspaceView: View {
 }
 
 struct PreferencesWorkspaceView: View {
-    struct ConnectedSession: Identifiable {
-        let id: UUID
-        let title: String
-        let endpoint: String
-    }
-
     @ObservedObject var viewer: DeskModel
     @ObservedObject var updates: UpdateController
     @Binding var subTab: PreferencesWorkspaceSubTab
-    let connectedSessions: [ConnectedSession]
-    let openSession: (UUID) -> Void
+    let connectedSessions: [DeskModel]
+    let openSession: (DeskModel) -> Void
     let openBenchmark: () -> Void
     let openTraffic: () -> Void
+    @State private var selectedPrivacySessionID: UUID?
 
     var body: some View {
         DeskSettingsPageTabs(
@@ -785,18 +780,33 @@ struct PreferencesWorkspaceView: View {
 
     @ViewBuilder
     private var privacyContent: some View {
-        if !viewer.connected && !connectedSessions.isEmpty {
-            DeskSettingsGroup(title: "当前已连接会话（可在对应会话窗口即时调整）") {
-                ForEach(connectedSessions) { session in
-                    if session.id != connectedSessions.first?.id { Divider() }
-                    DeskSettingsRow(title: session.title, detail: session.endpoint) {
-                        Button("切到会话窗口") { openSession(session.id) }
+        let selected = connectedSessions.count == 1 ? connectedSessions.first : connectedSessions.first { $0.id == selectedPrivacySessionID }
+        if connectedSessions.isEmpty {
+            SessionEffectsView(model: viewer, done: {}, embedded: true)
+        } else {
+            DeskSettingsGroup(title: "已连接会话") {
+                if connectedSessions.count > 1 {
+                    Picker("配置目标", selection: Binding(get: { selected?.id }, set: { selectedPrivacySessionID = $0 })) {
+                        Text("请选择会话").tag(nil as UUID?)
+                        ForEach(connectedSessions) { session in
+                            Text("\(session.sessionWindowTitle) · \(session.sessionEndpointSubtitle)").tag(Optional(session.id))
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                if let selected {
+                    DeskSettingsRow(title: selected.sessionWindowTitle, detail: selected.sessionEndpointSubtitle) {
+                        Button("切到会话窗口") { openSession(selected) }
                             .buttonStyle(DeskButtonStyle(.secondary))
-                            .accessibilityLabel("切到 \(session.title) 的会话窗口")
+                            .accessibilityLabel("切到 \(selected.sessionWindowTitle) 的会话窗口")
                     }
                 }
             }
+            if let selected {
+                SessionEffectsView(model: selected, done: {}, embedded: true)
+                    .id(selected.id)
+                    .onAppear { selectedPrivacySessionID = selected.id }
+            }
         }
-        SessionEffectsView(model: viewer, done: {}, embedded: true)
     }
 }

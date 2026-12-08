@@ -1528,10 +1528,8 @@ struct DeskView: View {
                 viewer: models.viewer,
                 updates: updates,
                 subTab: $preferencesSubTab,
-                connectedSessions: models.viewerSessions.filter(\.connected).map {
-                    .init(id: $0.sessionID, title: $0.sessionWindowTitle, endpoint: $0.sessionEndpointSubtitle)
-                },
-                openSession: { models.focusViewerSession(id: $0) },
+                connectedSessions: ([models.viewer] + models.viewerSessions).filter { $0.connected && !$0.isRunningRouteBenchmark },
+                openSession: models.focusViewerSession,
                 openBenchmark: {
                     diagnosticsSubTab = .benchmark
                     models.workspaceSection = .benchmark

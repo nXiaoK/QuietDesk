@@ -9,7 +9,7 @@ enum KeyStore {
         .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Credentials", isDirectory: true)
     private static let store = LocalCredentialStore(directory: directory)
     // Other secrets live in their own file: older versions reject a pairing-code file holding anything else.
-    private static let secrets = LocalCredentialStore(directory: directory, filename: "session-secrets.json", holdsPairingCodes: false)
+    static let secrets = LocalCredentialStore(directory: directory, filename: "session-secrets.json", holdsPairingCodes: false)
     static let approvedConnections = ApprovedConnectionStore(directory: directory)
     static let unattendedGrants = UnattendedGrantStore(directory: directory)
 
@@ -116,6 +116,55 @@ struct AccountInstallationBinding: Codable, Equatable, Sendable {
         self.account = account.id
         installation = snapshot.device.uuid
         serverURL = snapshot.server.url
+    }
+}
+
+extension PairingKey {
+    var fingerprint: String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
+}
+
+struct UnlockPasswordBinding {
+    let preferenceID: String
+    let storageKey: String
+    private let pairingFingerprint: String?
+
+    // A record can be paired again while its sheet is open. Discard drafts for the previous key.
+    var configurationID: String { pairingFingerprint.map { storageKey + "." + $0 } ?? storageKey }
+    var usesAccountIdentity: Bool { pairingFingerprint == nil }
+
+    static func pairedStorageKey(_ record: UUID) -> String { "unlock." + record.uuidString.lowercased() }
+
+    static func paired(record: UUID, key: PairingKey) -> Self {
+        Self(preferenceID: record.uuidString, storageKey: pairedStorageKey(record), pairingFingerprint: key.fingerprint)
+    }
+
+    static func account(owner: AccountInstallationBinding, peer: UUID) -> Self {
+        let identity = "\(owner.account)/\(owner.installation)/\(peer)/\(owner.serverURL)"
+        let digest = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let id = "unlock.account." + digest
+        return Self(preferenceID: id, storageKey: id, pairingFingerprint: nil)
+    }
+
+    private struct PairedSecret: Codable { let key: String; let password: String }
+
+    func password(in store: LocalCredentialStore) throws -> String? {
+        guard let value = try store.loadSecret(account: storageKey) else { return nil }
+        guard let pairingFingerprint else { return value }
+        guard let secret = try? JSONDecoder().decode(PairedSecret.self, from: Data(value.utf8)),
+              secret.key == pairingFingerprint else { return nil }
+        return secret.password
+    }
+
+    func save(_ password: String, in store: LocalCredentialStore) throws {
+        try SessionUnlockRequest.validate(password)
+        let value: String
+        if let pairingFingerprint {
+            let secret = try JSONEncoder().encode(PairedSecret(key: pairingFingerprint, password: password))
+            value = String(decoding: secret, as: UTF8.self)
+        } else {
+            value = password
+        }
+        try store.saveSecret(value, account: storageKey)
     }
 }
 

@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 import QuietDeskCore
 import Security
 
@@ -21,6 +22,11 @@ private func expectFailure(_ body: () throws -> Void) throws {
 
 private func testKey(_ digit: Character = "A") throws -> PairingKey {
     try PairingKey(code: String(repeating: String(digit), count: 64))
+}
+
+private func installationBinding(_ account: UUID, _ installation: UUID, server: String = "https://one.example") throws -> AccountInstallationBinding {
+    let data = try JSONEncoder().encode(["account": account.uuidString, "installation": installation.uuidString, "serverURL": server])
+    return try JSONDecoder().decode(AccountInstallationBinding.self, from: data)
 }
 
 private func permissions(_ url: URL) throws -> Int {
@@ -136,12 +142,8 @@ private struct CredentialStoreChecks {
                         "Expired policy still accepted the correct password")
         }
         run("unattended password is kept in a private file, survives restart and stays removed") { folder in
-            func binding(_ account: UUID, _ installation: UUID) throws -> AccountInstallationBinding {
-                let json = ["account": account.uuidString, "installation": installation.uuidString, "serverURL": "https://one.example"]
-                return try JSONDecoder().decode(AccountInstallationBinding.self, from: JSONSerialization.data(withJSONObject: json))
-            }
-            let owner = try binding(UUID(), UUID())
-            let other = try binding(UUID(), owner.installation)
+            let owner = try installationBinding(UUID(), UUID())
+            let other = try installationBinding(UUID(), owner.installation)
             let pin = String(format: "%06d", 271828)
             let store = UnattendedPassword(directory: folder, readsLegacyKeychain: false)
             try require(try store.load(owner) == nil, "A password existed before one was set")
@@ -162,6 +164,38 @@ private struct CredentialStoreChecks {
             try Data("{".utf8).write(to: file)
             do { _ = try reopened.load(owner); throw CredentialCheckFailure("A damaged password file was read as no password") }
             catch let error as CredentialCheckFailure { throw error } catch {}
+        }
+        run("account unlock passwords survive reconnect and belong to one target and login") { folder in
+            let owner = try installationBinding(UUID(), UUID())
+            let peer = UUID()
+            let target = UnlockPasswordBinding.account(owner: owner, peer: peer)
+            let store = LocalCredentialStore(directory: folder, filename: "session-secrets.json", holdsPairingCodes: false)
+            let password = UUID().uuidString
+            try target.save(password, in: store)
+            let reopened = LocalCredentialStore(directory: folder, filename: "session-secrets.json", holdsPairingCodes: false)
+            try require(try UnlockPasswordBinding.account(owner: owner, peer: peer).password(in: reopened) == password,
+                        "A fresh connection to the account device lost its password")
+            let otherOwners = [try installationBinding(owner.account, UUID()),
+                               try installationBinding(UUID(), owner.installation),
+                               try installationBinding(owner.account, owner.installation, server: "https://two.example")]
+            for other in otherOwners {
+                try require(try UnlockPasswordBinding.account(owner: other, peer: peer).password(in: reopened) == nil,
+                            "A different server, viewer installation or account could read the unlock password")
+            }
+            try require(try UnlockPasswordBinding.account(owner: owner, peer: UUID()).password(in: reopened) == nil,
+                        "Another account device could read the unlock password")
+        }
+        run("paired unlock credentials retain their legacy format and pairing-key binding") { folder in
+            let store = LocalCredentialStore(directory: folder, filename: "session-secrets.json", holdsPairingCodes: false)
+            let record = UUID(), key = try testKey()
+            let password = UUID().uuidString
+            let fingerprint = SHA256.hash(data: key.data).map { String(format: "%02x", $0) }.joined()
+            let legacy = try JSONEncoder().encode(["key": fingerprint, "password": password])
+            try store.saveSecret(String(decoding: legacy, as: UTF8.self), account: "unlock." + record.uuidString.lowercased())
+            let paired = UnlockPasswordBinding.paired(record: record, key: key)
+            try require(try paired.password(in: store) == password, "The existing paired unlock password no longer opens")
+            try require(try UnlockPasswordBinding.paired(record: record, key: testKey("B")).password(in: store) == nil,
+                        "Re-pairing a reused record disclosed the previous password")
         }
         run("unattended grants survive restart and are device-scoped, expiring and revocable") { folder in
             let device = UnattendedGrant.Device(server: "https://one.example", account: UUID(), peer: UUID())

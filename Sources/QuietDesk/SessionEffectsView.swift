@@ -35,6 +35,7 @@ struct SessionEffectsView: View {
         }
         .sheet(isPresented: $showUnlockSheet) {
             AutoUnlockConfigurationSheet(model: model, done: { showUnlockSheet = false })
+                .id(model.unlockConfigurationID)
         }
         .onExitCommand { if !embedded { done() } }
         .onAppear { model.refreshUnlockState() }
@@ -183,14 +184,15 @@ struct SessionEffectsView: View {
 
             DeskSettingsRow(
                 title: "自动解锁",
-                detail: model.currentRecordID == nil
-                    ? "在已连接会话中打开此页，即可为该设备保存或管理锁屏密码"
+                detail: model.unlockConfigurationID == nil
+                    ? "请通过同账号设备或已配对的连接记录建立会话，再设置锁屏密码"
                     : (model.autoUnlockEnabled ? "已开启自动解锁" : (model.unlockPasswordSaved ? "已保存密码（未开启自动输入）" : "尚未保存锁屏密码"))
             ) {
                 Button("设置锁屏密码…") {
                     showUnlockSheet = true
                 }
                 .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(model.unlockConfigurationID == nil)
             }
         }
     }
@@ -244,9 +246,10 @@ private struct AutoUnlockConfigurationSheet: View {
     @ObservedObject var model: DeskModel
     let done: () -> Void
     @State private var unlockPassword = ""
+    @State private var enableAfterSaving = true
     @FocusState private var passwordFocused: Bool
 
-    private var hasRecord: Bool { model.currentRecordID != nil }
+    private var canConfigure: Bool { model.unlockConfigurationID != nil }
     private var headingTitle: String {
         let target = model.remoteName.trimmingCharacters(in: .whitespacesAndNewlines)
         return target.isEmpty ? "自动解锁" : "\(target) · 自动解锁"
@@ -259,12 +262,21 @@ private struct AutoUnlockConfigurationSheet: View {
                 .accessibilityAddTraits(.isHeader)
 
             Toggle(
-                "连接时若被控 Mac 锁屏，自动输入密码解锁",
-                isOn: Binding(get: { model.autoUnlockEnabled }, set: model.setAutoUnlock)
+                model.unlockPasswordSaved ? "连接时若被控 Mac 锁屏，自动输入密码解锁" : "保存密码后，连接到锁屏的 Mac 时自动解锁",
+                isOn: Binding(
+                    get: { model.unlockPasswordSaved ? model.autoUnlockEnabled : canConfigure && enableAfterSaving },
+                    set: { enabled in
+                        if model.unlockPasswordSaved {
+                            model.setAutoUnlock(enabled)
+                        } else {
+                            enableAfterSaving = enabled
+                        }
+                    }
+                )
             )
             .toggleStyle(.checkbox)
             .font(.system(size: 13))
-            .disabled(!hasRecord || !model.unlockPasswordSaved)
+            .disabled(!canConfigure)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("锁屏密码")
@@ -277,15 +289,16 @@ private struct AutoUnlockConfigurationSheet: View {
                 .font(.system(size: 13, design: .monospaced))
                 .focused($passwordFocused)
                 .deskInputBox(focused: passwordFocused)
-                .disabled(!hasRecord)
+                .disabled(!canConfigure)
             }
 
             HStack(spacing: 8) {
                 Button("保存密码") {
-                    if model.saveUnlockPassword(unlockPassword) { unlockPassword = "" }
+                    let enabled = model.unlockPasswordSaved ? model.autoUnlockEnabled : enableAfterSaving
+                    if model.saveUnlockPassword(unlockPassword, autoUnlock: enabled) { unlockPassword = "" }
                 }
                 .buttonStyle(DeskButtonStyle(.secondary))
-                .disabled(!hasRecord || unlockPassword.isEmpty)
+                .disabled(!canConfigure || unlockPassword.isEmpty)
 
                 if model.unlockPasswordSaved {
                     Button("删除", role: .destructive) { model.removeUnlockPassword() }
@@ -304,14 +317,16 @@ private struct AutoUnlockConfigurationSheet: View {
 
             DeskCalloutBox(
                 title: "本机凭据存储",
-                message: "按连接记录保存到本机私有文件，绑定当前配对码，未单独加密。",
+                message: model.usesAccountUnlockIdentity
+                    ? "密码按已验证的同账号设备保存在这台 Mac 的私有文件中，未单独加密。"
+                    : "按连接记录保存到本机私有文件，绑定当前配对码，未单独加密。",
                 symbol: "info.circle",
                 tone: .warning
             )
 
-            Text(hasRecord
+            Text(canConfigure
                  ? "立即输入前请确认目标仍为自己的设备；被控端需已生效辅助功能权限。"
-                 : "需先成功连接一次目标设备，并在该会话窗口中打开自动解锁配置。")
+                 : "请先连接同账号设备或已配对的设备，再打开自动解锁设置。")
                 .font(.system(size: 12))
                 .foregroundStyle(DeskPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -337,7 +352,7 @@ private struct AutoUnlockConfigurationSheet: View {
         .deskSurface()
         .onAppear {
             model.refreshUnlockState()
-            if hasRecord { passwordFocused = true }
+            if canConfigure { passwordFocused = true }
         }
         .onDisappear { unlockPassword = "" }
     }

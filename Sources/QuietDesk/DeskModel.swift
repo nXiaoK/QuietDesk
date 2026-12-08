@@ -3839,7 +3839,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 let toolBinding = SessionPermissionBinding(
                     actorID: host.accountConnection?.peer.uuid.uuidString
-                        ?? host.authenticatedCredentialID?.uuidString ?? Self.fingerprint(key),
+                        ?? host.authenticatedCredentialID?.uuidString ?? key.fingerprint,
                     targetID: owner.trafficHistoryStore.localDeviceID?.uuidString ?? "local-mac")
                 let tools = MacHostSessionTools(binding: toolBinding)
                 host.tools = tools
@@ -7074,8 +7074,17 @@ final class DeskModel: ObservableObject, Identifiable {
         } catch { self.error = error.localizedDescription; return }
         portMappings.migrateOrRemoveRecord(record.id, replacementRecordID: replacement?.id,
                                           hostDeviceID: group?.hostDeviceID ?? record.deviceID)
-        Self.setAutoUnlock(false, for: record.id)
-        do { try KeyStore.removeSecret(account: Self.unlockAccount(record.id)) }
+        Self.setAutoUnlock(false, for: record.id.uuidString)
+        do {
+            try KeyStore.removeSecret(account: UnlockPasswordBinding.pairedStorageKey(record.id))
+            if let address = try? AccountAddress.parsed(record.address), let deviceID = record.deviceID,
+               let snapshot = services.account.snapshot, let owner = AccountInstallationBinding(snapshot: snapshot),
+               snapshot.devices.contains(where: { $0.uuid == deviceID && $0.nid == address.nid && !$0.isSelf }) {
+                let binding = UnlockPasswordBinding.account(owner: owner, peer: deviceID)
+                try KeyStore.removeSecret(account: binding.storageKey)
+                Self.setAutoUnlock(false, for: binding.preferenceID)
+            }
+        }
         catch { self.error = "连接记录已移除，但保存的锁屏密码未能删除：\(error.localizedDescription)" }
     }
 
@@ -7134,9 +7143,9 @@ final class DeskModel: ObservableObject, Identifiable {
             // that record's lock screen password follows.
             if existing == nil, let source = target.recordID, source != record.id,
                connections.first(where: { $0.id == source })?.relay?.deviceID == target.relay?.deviceID,
-               let password = try? KeyStore.loadSecret(account: Self.unlockAccount(source)) {
-                try? KeyStore.saveSecret(password, account: Self.unlockAccount(record.id))
-                Self.setAutoUnlock(Self.autoUnlocks(source), for: record.id)
+               let password = try? KeyStore.loadSecret(account: UnlockPasswordBinding.pairedStorageKey(source)) {
+                try? KeyStore.saveSecret(password, account: UnlockPasswordBinding.pairedStorageKey(record.id))
+                Self.setAutoUnlock(Self.autoUnlocks(source.uuidString), for: record.id.uuidString)
             }
             let oldRelayID = record.effectiveRelayDeviceID
             let relayScope = record.relay?.endpoint == target.relay?.endpoint
@@ -8630,17 +8639,16 @@ final class DeskModel: ObservableObject, Identifiable {
     // MARK: Lock screen password
 
     private static let autoUnlockKey = "autoUnlockRecords"
-    private static func unlockAccount(_ record: UUID) -> String { "unlock." + record.uuidString.lowercased() }
-    private static func autoUnlocks(_ record: UUID) -> Bool {
-        UserDefaults.standard.stringArray(forKey: autoUnlockKey)?.contains(record.uuidString) == true
+    private static func autoUnlocks(_ id: String) -> Bool {
+        UserDefaults.standard.stringArray(forKey: autoUnlockKey)?.contains(id) == true
     }
-    private static func setAutoUnlock(_ enabled: Bool, for record: UUID) {
+    private static func setAutoUnlock(_ enabled: Bool, for id: String) {
         var records = Set(UserDefaults.standard.stringArray(forKey: autoUnlockKey) ?? [])
-        if enabled { records.insert(record.uuidString) } else { records.remove(record.uuidString) }
+        if enabled { records.insert(id) } else { records.remove(id) }
         UserDefaults.standard.set(records.sorted(), forKey: autoUnlockKey)
     }
 
-    /// The saved record of the current viewer connection; lock screen passwords are kept per record.
+    /// The saved record of the current viewer connection.
     var currentRecordID: UUID? {
         guard mode == .viewer, let target else { return nil }
         if target.reuseSavedRecord || target.tailnetHost != nil { return target.recordID }
@@ -8648,57 +8656,59 @@ final class DeskModel: ObservableObject, Identifiable {
                                         preferredID: target.recordID, relay: target.relay)?.id
     }
 
-    /// A saved lock screen password with the pairing code it was saved under. It is sent only over a
-    /// session authenticated with that same code, so a record later reused for another Mac never releases it.
-    private struct UnlockSecret: Codable { let key: String; let password: String }
-
-    private static func fingerprint(_ key: PairingKey) -> String {
-        SHA256.hash(data: key.data).map { String(format: "%02x", $0) }.joined()
+    private var unlockBinding: UnlockPasswordBinding? {
+        if let attempt = accountAttempt {
+            guard connected, viewerSession.helloReceived, let cache = attempt.cache,
+                  let snapshot = services.account.snapshot, attempt.destination.matches(snapshot) else { return nil }
+            // Only a verified personal account exchange issues a full credential.
+            if cache.credential.scope == .full {
+                guard let owner = AccountInstallationBinding(snapshot: snapshot),
+                      snapshot.devices.contains(where: { !$0.isSelf && $0.uuid == cache.host.uuid }) else { return nil }
+                return .account(owner: owner, peer: cache.host.uuid)
+            }
+        }
+        guard let id = currentRecordID, let key = target?.key else { return nil }
+        return .paired(record: id, key: key)
     }
 
-    /// The password saved for this record under the pairing code the current session authenticated with.
-    private func currentUnlockPassword() throws -> String? {
-        guard let record = currentRecordID, let key = target?.key,
-              let text = try KeyStore.loadSecret(account: Self.unlockAccount(record)),
-              let secret = try? JSONDecoder().decode(UnlockSecret.self, from: Data(text.utf8)),
-              secret.key == Self.fingerprint(key) else { return nil }
-        return secret.password
-    }
+    var unlockConfigurationID: String? { unlockBinding?.configurationID }
+    var usesAccountUnlockIdentity: Bool { unlockBinding?.usesAccountIdentity == true }
 
     func refreshUnlockState() {
-        guard let record = currentRecordID else { unlockPasswordSaved = false; autoUnlockEnabled = false; return }
-        do { unlockPasswordSaved = try currentUnlockPassword() != nil }
+        guard let binding = unlockBinding else { unlockPasswordSaved = false; autoUnlockEnabled = false; return }
+        do { unlockPasswordSaved = try binding.password(in: KeyStore.secrets) != nil }
         catch { unlockPasswordSaved = false; unlockStatus = error.localizedDescription }
-        autoUnlockEnabled = unlockPasswordSaved && Self.autoUnlocks(record)
+        autoUnlockEnabled = unlockPasswordSaved && Self.autoUnlocks(binding.preferenceID)
     }
 
-    /// Saving a password also turns on unlocking for later connections to this record.
-    func saveUnlockPassword(_ password: String) -> Bool {
-        guard let record = currentRecordID, let key = target?.key else { unlockStatus = "连接成功后才能为此连接记录保存密码"; return false }
+    func saveUnlockPassword(_ password: String, autoUnlock: Bool = true) -> Bool {
+        guard let binding = unlockBinding else { unlockStatus = "请先连接并验证要配置的设备"; return false }
         do {
-            try SessionUnlockRequest.validate(password)
-            let secret = try JSONEncoder().encode(UnlockSecret(key: Self.fingerprint(key), password: password))
-            try KeyStore.saveSecret(String(decoding: secret, as: UTF8.self), account: Self.unlockAccount(record))
-            Self.setAutoUnlock(true, for: record)
-            unlockStatus = "锁屏密码已保存在这台 Mac，之后连接到锁屏的被控 Mac 时自动解锁"
-        } catch { unlockStatus = error.localizedDescription }
-        refreshUnlockState()
-        return unlockPasswordSaved
+            try binding.save(password, in: KeyStore.secrets)
+            Self.setAutoUnlock(autoUnlock, for: binding.preferenceID)
+            unlockPasswordSaved = true
+            autoUnlockEnabled = autoUnlock
+            unlockStatus = autoUnlock ? "锁屏密码已保存，之后连接到锁屏的被控 Mac 时自动解锁" : "锁屏密码已保存，自动解锁已关闭"
+            return true
+        } catch {
+            unlockStatus = error.localizedDescription
+            return false
+        }
     }
 
     func removeUnlockPassword() {
-        guard let record = currentRecordID else { return }
+        guard let binding = unlockBinding else { return }
         do {
-            try KeyStore.removeSecret(account: Self.unlockAccount(record))
-            Self.setAutoUnlock(false, for: record)
-            unlockStatus = "已删除此连接记录保存的锁屏密码"
+            try KeyStore.removeSecret(account: binding.storageKey)
+            Self.setAutoUnlock(false, for: binding.preferenceID)
+            unlockStatus = "已删除此设备保存的锁屏密码"
         } catch { unlockStatus = error.localizedDescription }
         refreshUnlockState()
     }
 
     func setAutoUnlock(_ enabled: Bool) {
-        guard let record = currentRecordID, unlockPasswordSaved || !enabled else { return }
-        Self.setAutoUnlock(enabled, for: record)
+        guard let binding = unlockBinding, unlockPasswordSaved || !enabled else { return }
+        Self.setAutoUnlock(enabled, for: binding.preferenceID)
         refreshUnlockState()
     }
 
@@ -8737,12 +8747,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func sendUnlockRequest(automatic: Bool) {
         guard mode == .viewer, connected, supportsSessionUnlock, let peer, viewerSession.unlockRequestID == nil,
-              let record = currentRecordID else { return }
+              let binding = unlockBinding, !automatic || Self.autoUnlocks(binding.preferenceID) else { return }
         let request: SessionUnlockRequest
         do {
-            guard let password = try currentUnlockPassword() else {
-                unlockStatus = try KeyStore.loadSecret(account: Self.unlockAccount(record)) == nil ? "此连接记录尚未保存锁屏密码"
-                    : "保存的锁屏密码属于使用另一配对码的 Mac，未发送；请为这台 Mac 重新保存"
+            guard let password = try binding.password(in: KeyStore.secrets) else {
+                unlockStatus = "请为当前设备保存锁屏密码后重试"
                 return
             }
             request = try SessionUnlockRequest(password: password)

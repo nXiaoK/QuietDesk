@@ -27,9 +27,12 @@ import (
 )
 
 const nodeEnrollmentTTL = 15 * time.Minute
+const validNodeEnrollment = `digest=? AND kind=? AND expires_at>? AND issuer IN
+	(SELECT id FROM accounts WHERE role='superadmin' AND status='active')`
 
 type nodeEnrollment struct {
 	Kind, ID, Name, Address, Issuer string
+	Migrate                         bool
 }
 
 func nodeEnrollmentInput(kind, id, name, address string) (nodeEnrollment, bool) {
@@ -94,6 +97,22 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		http.Error(response, "Invalid node enrollment settings", http.StatusBadRequest)
 		return
 	}
+	if request.PostForm.Has("migrate") {
+		if request.PostForm.Get("migrate") != "1" || item.Kind != "relay" || item.ID == "" {
+			http.Error(response, "Migration requires an existing relay ID and address", http.StatusBadRequest)
+			return
+		}
+		saved, err := w.Relay.Get(ctx, item.ID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			http.Error(response, "Cannot check relay registration", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil || saved.Address != item.Address {
+			http.Error(response, "Relay ID and address must match the existing registration", http.StatusBadRequest)
+			return
+		}
+		item.Name, item.Migrate = saved.Name, true
+	}
 	origin, err := w.nodeEnrollmentOrigin(ctx)
 	if err != nil {
 		http.Error(response, "Configure a trusted HTTPS admin URL first", http.StatusServiceUnavailable)
@@ -114,8 +133,8 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		if _, err := tx.ExecContext(ctx, "DELETE FROM docker_node_enrollments WHERE expires_at<=?", now.Unix()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO docker_node_enrollments(digest,kind,issuer,node_id,name,address,expires_at)
-			VALUES(?,?,?,?,?,?,?)`, digest, item.Kind, session.Account.ID, item.ID, item.Name, item.Address, expires); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO docker_node_enrollments(digest,kind,issuer,node_id,name,address,expires_at,migrate)
+			VALUES(?,?,?,?,?,?,?,?)`, digest, item.Kind, session.Account.ID, item.ID, item.Name, item.Address, expires, item.Migrate); err != nil {
 			return err
 		}
 		return w.record(ctx, tx, session, request, "node.enrollment.mint", item.ID)
@@ -139,12 +158,65 @@ func (item nodeEnrollment) command(origin, token, issuer string) string {
 	for i := range args {
 		args[i] = quote(args[i])
 	}
+	if item.Migrate {
+		args = append(args, "--migrate")
+	}
 	return `(set +x; umask 077; f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
 		quote(origin+"/node-enrollment/install.sh") + ` && printf '%s\n' ` + quote(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
 }
 
 func (w *Web) nodeInstaller(response http.ResponseWriter, _ *http.Request) {
 	nodeAsset(response, deploy.NodeInstaller)
+}
+
+// The relay needs the image before it can start and redeem its enrollment.
+// Keeping the ticket here allows retrying a partial transfer until enrollment or expiry.
+func (w *Web) nodeRelayImage(response http.ResponseWriter, request *http.Request) {
+	if w.PublicLimit != nil && w.PublicLimit(request) != nil {
+		http.Error(response, "Too many requests", http.StatusTooManyRequests)
+		return
+	}
+	request.Body = http.MaxBytesReader(response, request.Body, 4096)
+	if !w.HTTPS(request) || request.ParseForm() != nil {
+		http.Error(response, "Enrollment requires HTTPS and form data", http.StatusBadRequest)
+		return
+	}
+	arch := request.PathValue("arch")
+	if arch != "amd64" && arch != "arm64" {
+		http.NotFound(response, request)
+		return
+	}
+	digest, err := auth.TokenDigest(request.PostForm.Get("ticket"))
+	if err != nil {
+		http.Error(response, "Invalid relay enrollment ticket", http.StatusForbidden)
+		return
+	}
+	var valid bool
+	err = w.DB.QueryRowContext(request.Context(), `SELECT EXISTS(
+		SELECT 1 FROM docker_node_enrollments WHERE `+validNodeEnrollment+`
+		AND (migrate=0 OR EXISTS(SELECT 1 FROM relay_nodes r
+			WHERE r.id=docker_node_enrollments.node_id AND r.address=docker_node_enrollments.address)))`,
+		digest, "relay", w.Clock.Now().Unix()).Scan(&valid)
+	if err != nil {
+		http.Error(response, "Cannot check relay enrollment", http.StatusServiceUnavailable)
+		return
+	}
+	if !valid {
+		http.Error(response, "Invalid relay enrollment ticket", http.StatusForbidden)
+		return
+	}
+	if w.Relay.Updates == nil {
+		http.Error(response, "Relay image is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	image, size, digestHex, err := w.Relay.Updates.OpenBootstrapImage(arch)
+	if err != nil {
+		http.Error(response, "Verified relay image is unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	defer image.Close()
+	response.Header().Set("X-QuietDesk-SHA256", digestHex)
+	serveCachedRelayFile(response, image, size)
 }
 
 func (w *Web) nodeHeadscaleConfig(response http.ResponseWriter, _ *http.Request) {
@@ -178,7 +250,7 @@ func (w *Web) claimNodeEnrollment(ctx context.Context, request *http.Request, di
 	item.Kind = kind
 	err := store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `DELETE FROM docker_node_enrollments
-			WHERE digest=? AND kind=? AND expires_at>? RETURNING issuer,node_id,name,address`,
+			WHERE `+validNodeEnrollment+` AND migrate=0 RETURNING issuer,node_id,name,address`,
 			digest, kind, w.Clock.Now().Unix()).Scan(&item.Issuer, &item.ID, &item.Name, &item.Address)
 		if err != nil {
 			return err

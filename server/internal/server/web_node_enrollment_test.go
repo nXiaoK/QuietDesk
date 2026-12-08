@@ -45,6 +45,7 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	}
 	const relayMint = "/admin/node-enrollment/relay"
 	const redeem = "/node-enrollment/redeem"
+	const relayImage = "/node-enrollment/relay-image/amd64"
 	address, pin, _ := startPlatformRelayFixture(t, f, "rdocker")
 	input := url.Values{"id": {"rdocker"}, "name": {"Docker relay"}, "address": {address}}
 	anonymous.post(relayMint, input, http.StatusSeeOther)
@@ -73,6 +74,7 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	}
 	expired := ticket(relayMint, "/admin/relays", input)
 	f.now.Add(900)
+	anonymous.post(relayImage, url.Values{"ticket": {expired}}, http.StatusForbidden)
 	claim(expired, "relay", pin, http.StatusForbidden)
 	failed := ticket(relayMint, "/admin/relays", input)
 	claim(failed, "relay", strings.Repeat("0", 64), http.StatusBadGateway)
@@ -81,6 +83,8 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	}
 	claim(failed, "relay", pin, http.StatusForbidden)
 	valid := ticket(relayMint, "/admin/relays", input)
+	// An authenticated download that cannot serve an image yet leaves enrollment usable.
+	anonymous.post(relayImage, url.Values{"ticket": {valid}}, http.StatusServiceUnavailable)
 	claim(valid, "headscale", pin, http.StatusForbidden)
 	enrolled := anonymous.post(redeem, url.Values{"ticket": {valid}, "kind": {"relay"}, "credential": {pin}}, http.StatusOK)
 	if key, err := hex.DecodeString(strings.TrimSpace(enrolled.body)); err != nil || len(key) != 32 ||
@@ -88,6 +92,7 @@ func TestDockerNodeEnrollment(t *testing.T) {
 		t.Fatal("enrolled relay did not privately receive its usage key")
 	}
 	claim(valid, "relay", pin, http.StatusForbidden)
+	anonymous.post(relayImage, url.Values{"ticket": {valid}}, http.StatusForbidden)
 	node, err := f.service.Relay.Get(t.Context(), "rdocker")
 	if err != nil || node.State(f.clock()) != "ready" || !node.UsageConfigured {
 		t.Fatal("healthy relay was not enabled with usage reporting")
@@ -102,6 +107,7 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	}
 	headscaleTicket := ticket("/admin/node-enrollment/headscale", "/admin/networks",
 		url.Values{"name": {"Docker Headscale"}, "address": {"https://headscale.example"}})
+	anonymous.post(relayImage, url.Values{"ticket": {headscaleTicket}}, http.StatusForbidden)
 	claim(headscaleTicket, "headscale", "invalid key", http.StatusBadGateway)
 	claim(headscaleTicket, "headscale", "invalid key", http.StatusForbidden)
 
@@ -137,6 +143,22 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	if strings.Contains(rejected.body+auditPage.body+f.logs.output(), tlsTicket) {
 		t.Fatal("ticket appeared in enrollment diagnostics")
 	}
+	migration := url.Values{"csrf": {hidden(t, root.get("/admin/relays", http.StatusOK).body, "csrf")},
+		"migrate": {"1"}, "id": {"rdocker"}, "name": {"Docker relay"}, "address": {"tls://other.example:7443"}}
+	root.post(relayMint, migration, http.StatusBadRequest)
+	migration.Set("address", address)
+	moveReply := root.post(relayMint, migration, http.StatusOK)
+	var move struct{ Command, Ticket string }
+	if json.Unmarshal([]byte(moveReply.body), &move) != nil || !strings.HasSuffix(move.Command, " --migrate)") {
+		t.Fatal("matching enrolled relay did not receive the migration command")
+	}
+	claim(move.Ticket, "relay", pin, http.StatusForbidden)
+	demoted := ticket(relayMint, "/admin/relays", input)
+	if _, err := f.db.Exec(`UPDATE accounts SET role='admin' WHERE username='docker-root'`); err != nil {
+		t.Fatal(err)
+	}
+	anonymous.post(relayImage, url.Values{"ticket": {demoted}}, http.StatusForbidden)
+	claim(demoted, "relay", pin, http.StatusForbidden)
 }
 
 func TestExistingHeadscaleSelfCheckReportsFailureAndRecovers(t *testing.T) {

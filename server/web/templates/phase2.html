@@ -4,6 +4,19 @@
 
 {{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale") (eq .State "draining")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
 
+{{define "relay-update-state"}}
+{{if not .Beat.At}}等待节点首次心跳
+{{else if not .BeatFresh}}等待节点重新上报
+{{else if not .Beat.ManagedUpdate}}节点尚未启用托管更新
+{{else if eq .Beat.UpdateStatus "downloading"}}正在从管理端下载
+{{else if eq .Beat.UpdateStatus "waiting_idle"}}等待现有连接结束
+{{else if eq .Beat.UpdateStatus "download_failed"}}下载失败
+{{else if eq .Beat.UpdateStatus "invalid_update"}}更新包校验失败
+{{else if eq .Beat.UpdateStatus "rolled_back"}}更新失败，节点已回退
+{{else if eq .Beat.UpdateStatus "ready"}}更新器就绪
+{{else}}节点已支持托管更新{{end}}
+{{end}}
+
 {{define "relays"}}{{$d:=.Data}}
 {{if $d.Super}}{{template "relay-docker-enrollment" .}}{{end}}
 {{if $d.UsageKey}}<section class="panel"><div class="panel-head"><h2>{{$d.UsageNode}} 的用量密钥</h2></div>
@@ -12,6 +25,22 @@
 <textarea class="copy-source" id="relay-usage-key" readonly rows="2">{{$d.UsageKey}}</textarea>
 <div class="action-row"><button class="secondary btn-sm" type="button" data-copy="relay-usage-key">复制密钥</button><small class="badge badge-neutral copy-status" role="status"></small></div>
 </section>{{end}}
+<section class="panel" id="relay-programs">
+<div class="panel-head"><div><h2>中继程序更新</h2><p class="panel-sub">管理端同步并校验发行包。开启自动下发后，节点通过心跳获取更新，从此管理端下载对应架构的程序。</p></div>
+{{if and $d.Super $d.Catalog}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary btn-sm" name="action" value="refresh-release"{{if $d.Catalog.Syncing}} disabled{{end}}>检查并同步发布版本</button></form>{{end}}</div>
+{{with $d.Catalog}}
+  {{if .Version}}<p>可下发版本 <strong>{{.Version}}</strong></p>{{else}}<p>管理端尚未缓存已验证的发布版本。</p>{{end}}
+  {{if .CheckedAt}}<small>最近检查 {{formatTime .CheckedAt}}</small>{{end}}
+  {{if .Syncing}}<p role="status">正在检查并同步发行包。<a href="/admin/relays#relay-programs">刷新状态</a></p>{{end}}
+  {{if .Error}}<p role="status">最近检查失败：{{.Error}}</p>{{end}}
+  {{if and .Version $d.Super}}<details><summary>旧节点首次启用托管更新</summary>
+  <p>原生服务按节点架构下载程序，保留现有证书、票据和用量配置，添加 <code>--update-dir /var/lib/quietdesk-relay/updates</code> 并重启。服务账号需能读写该目录。</p>
+  <div class="action-row"><a class="btn-secondary btn-sm" href="/admin/relays/program/amd64">下载 Linux amd64 程序</a><a class="btn-secondary btn-sm" href="/admin/relays/program/arm64">下载 Linux arm64 程序</a></div>
+  <p>已有 Docker 或 1Panel 部署可下载离线镜像，用 <code>docker load -i</code> 导入，再用新镜像重建中继容器并挂载原有数据卷。节点上报“更新器就绪”后，可开启自动下发；后续更新只下载中继程序。</p>
+  <div class="action-row"><a class="btn-secondary btn-sm" href="/admin/relays/image/amd64">下载 Docker amd64 镜像</a><a class="btn-secondary btn-sm" href="/admin/relays/image/arm64">下载 Docker arm64 镜像</a></div>
+  </details>{{end}}
+{{else}}<p>管理端尚未配置中继程序更新源。</p>{{end}}
+</section>
 <section class="panel">
 <div class="panel-head">
   <div><h2>票据公钥文件</h2><p class="panel-sub">轮换后请将下面的公钥文件更新到各节点，重启中继后执行自检。仍有效的旧公钥也包含在文件中。</p></div>
@@ -22,24 +51,32 @@
 <textarea class="copy-source" id="ticket-keys" readonly rows="2">{{$d.KeyFile}}</textarea>
 <div class="form-actions"><span class="foot-note">部署至中继节点的 <code>--ticket-key-file</code> 路径。</span><div class="action-row"><button class="secondary btn-sm" type="button" data-copy="ticket-keys">复制公钥</button><small class="badge badge-neutral copy-status" role="status"></small></div></div>
 {{else}}<p>暂无可用的票据公钥。</p>{{end}}</section>
-<section class="panel record-panel"><div class="panel-head"><div><h2>中继节点</h2><p class="panel-sub">查看 TLS 接入、健康与票据能力。</p></div>{{if $d.Super}}<a class="btn-secondary btn-sm" href="/admin/relays#edit-relay">新增中继</a>{{end}}</div>
-<div class="table-wrap inset-table" tabindex="0" role="region" aria-label="中继节点"><table class="relay-table{{if $d.Super}} has-actions{{end}}"><thead><tr><th>节点</th><th>健康、版本与能力</th><th>启动参数</th>{{if $d.Super}}<th class="col-actions">操作</th>{{end}}</tr></thead>
+<section class="panel record-panel"><div class="panel-head"><h2>中继节点</h2>{{if $d.Super}}<a class="btn-secondary btn-sm" href="/admin/relays#edit-relay">新增中继</a>{{end}}</div>
+<div class="table-wrap inset-table" tabindex="0" role="region" aria-label="中继节点"><table class="relay-table{{if $d.Super}} has-actions{{end}}"><thead><tr><th>节点</th><th>健康与能力</th><th>运行版本与更新</th><th>启动参数</th>{{if $d.Super}}<th class="col-actions">操作</th>{{end}}</tr></thead>
 <tbody>{{range $d.Rows}}<tr>
 <td><strong>{{.Name}}</strong><small>{{.ID}}{{if .Region}} · {{.Region}}{{end}}</small><small class="mono">{{.Address}}</small>{{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}</td>
-<td>{{template "relay-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
+<td>{{template "relay-badge" .}}
 {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
 {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
 {{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}
 {{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
 {{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}</td>
+<td>{{if .Version}}<strong>运行版本 {{.Version}}</strong><small>{{.VersionSource}} · {{formatTime .VersionAt}}</small>{{else}}<strong>运行版本未知</strong>{{end}}
+{{if .NewerVersion}}<small>管理端有新版本 {{.NewerVersion}}</small>{{end}}
+{{if .Beat.Platform}}<small>{{.Beat.Platform}}</small>{{end}}
+<small>自动下发：{{if .AutoUpdate}}已开启{{else}}已关闭{{end}}</small>
+<small>{{template "relay-update-state" .}}</small>
+{{if $d.Super}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+{{if .AutoUpdate}}<button class="secondary btn-sm" name="action" value="disable-auto-update" aria-label="暂停向{{.Name}}自动下发更新">暂停自动下发</button>
+{{else}}<button class="secondary btn-sm" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}</form>{{end}}</td>
 <td class="cmd-cell"><div class="cmd-inline"><textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="1" wrap="off">{{.Command}}</textarea><button class="secondary btn-sm" type="button" data-copy="relay-flags-{{.ID}}">复制参数</button><small class="badge badge-neutral copy-status" role="status"></small></div></td>
 {{if $d.Super}}<td class="col-actions"><form method="post" class="action-row justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 <a class="btn-secondary btn-sm" href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
 {{if not .UsageConfigured}}<button class="secondary btn-sm" name="action" value="provision-usage">生成用量密钥</button>{{end}}
-{{if .Enabled}}<button class="secondary btn-sm" name="action" value="check">自检</button><button class="secondary btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn-sm" name="action" value="enable">启用</button>{{end}}
+{{if .Enabled}}<button class="secondary btn-sm" name="action" value="check">探测版本与能力</button><button class="secondary btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn-sm" name="action" value="enable">启用</button>{{end}}
 <button class="danger btn-sm" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
-</tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}" class="empty-cell">尚未登记中继节点</td></tr>{{end}}</tbody></table></div></section>
+</tr>{{else}}<tr><td colspan="{{if $d.Super}}5{{else}}4{{end}}" class="empty-cell">尚未登记中继节点</td></tr>{{end}}</tbody></table></div></section>
 {{if $d.Super}}<section class="panel" id="edit-relay">
 <div class="panel-head"><div><h2>{{if $d.Editing}}编辑中继{{else}}新增中继{{end}}</h2><p class="panel-sub">注册平台 TLS 中继接入端点与可选叶证书指纹固定策略</p></div></div>
 <form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">

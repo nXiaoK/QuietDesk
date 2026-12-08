@@ -8,6 +8,7 @@ https() { curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-tim
 
 [ "$#" -ge 3 ] || fail 'Invalid installer arguments.'
 kind=$1 origin=$2 address=$3
+migrate=false
 case "$origin" in https://?*) ;; *) fail 'An HTTPS admin origin is required.' ;; esac
 case "$kind" in
     headscale)
@@ -16,7 +17,9 @@ case "$kind" in
         project=quietdesk-enrolled-headscale
         ;;
     relay)
-        [ "$#" -eq 7 ] || fail 'Invalid relay arguments.'
+        if [ "$#" -eq 8 ] && [ "$8" = --migrate ]; then migrate=true
+        elif [ "$#" -ne 7 ]; then fail 'Invalid relay arguments.'
+        fi
         node=$4 issuer=$5 host=$6 port=$7
         case "$node" in r[0-9a-z]*) ;; *) fail 'Invalid relay node ID.' ;; esac
         case "$node" in *[!0-9a-z]*) fail 'Invalid relay node ID.' ;; esac
@@ -63,7 +66,7 @@ run_relay() {
             --ticket-key-file /etc/quietdesk-relay/tickets.conf --ticket-issuer "$issuer" --node-id "$node" \
             --usage-url "$origin/api/v1/relay/usage" --usage-key-file /var/lib/quietdesk-relay/usage.key
     fi
-    docker run -d "$@" >/dev/null
+    docker run -d --pull never "$@" >/dev/null
 }
 
 wait_healthy() {
@@ -106,11 +109,75 @@ wait_headscale_https() {
     fail 'The container passed its local health check. Check DNS, HTTPS certificate, and reverse proxy routing to 127.0.0.1:8080. The installer did not redeem the ticket; retry the same command before the ticket expires.'
 }
 
-image='ghcr.io/nxiaok/quietdesk-relay:latest'
-if [ -f "$root/enrolled" ]; then
+load_managed_image() {
+    case "$(uname -m)" in
+        x86_64|amd64) arch=amd64 ;;
+        aarch64|arm64) arch=arm64 ;;
+        *) fail 'Unsupported Linux relay architecture.' ;;
+    esac
+    command -v sha256sum >/dev/null || fail 'Required command not found: sha256sum'
+    https --max-time 600 --max-filesize 134217728 --data-urlencode "ticket@$work/ticket" \
+        -D "$work/image-headers" -o "$work/image.tar.gz" "$origin/node-enrollment/relay-image/$arch" ||
+        fail 'Cannot download the relay image from the management server. Sync relay software there, then retry before the ticket expires.'
+    digest="$(awk 'tolower($1)=="x-quietdesk-sha256:" {gsub(/\r/,"",$2); print $2}' "$work/image-headers")"
+    [ "${#digest}" -eq 64 ] && printf '%s\n' "$digest" | grep -Eqx '[0-9a-f]{64}' || fail 'Missing verified relay image digest.'
+    (cd "$work" && printf '%s  image.tar.gz\n' "$digest" | sha256sum -c - >/dev/null) || fail 'Relay image checksum mismatch.'
+    docker load --input "$work/image.tar.gz" >"$work/load-result" || fail 'Cannot import the relay image.'
+    image_tag="$(sed -n 's/^Loaded image: //p' "$work/load-result")"
+    printf '%s\n' "$image_tag" | grep -Eqx "quietdesk-relay-bootstrap:[0-9]+\.[0-9]+\.[0-9]+-$arch" ||
+        fail 'Unexpected relay image tag.'
+    [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_tag")" = "linux/$arch" ] || fail 'Unexpected relay image architecture.'
+    image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+}
+
+finish_usage_setup() {
+    # The server returns this key once. Keep a private pending copy until the supervised container is healthy.
+    grep -Eqx '[0-9a-f]{64}' "$root/usage.pending" || fail 'Invalid stored usage credential.'
+    docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        -v "$project-state:/var/lib/quietdesk-relay" --entrypoint sh "$image" \
+        -c 'umask 077; f=$(mktemp /var/lib/quietdesk-relay/.usage.XXXXXX) && cat >"$f" && mv "$f" /var/lib/quietdesk-relay/usage.key' <"$root/usage.pending"
+    touch "$root/usage"
+    if docker container inspect "$project" >/dev/null 2>&1; then
+        [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project")" = "$project" ] ||
+            fail 'The current container is not owned by this enrollment.'
+        docker rm -f "$project" >/dev/null
+    fi
+    run_relay
+    wait_healthy
+    touch "$root/enrolled"
+    rm -f "$root/usage.pending"
+}
+
+backup="$project-before-update"
+restore_migration() {
+    if docker container inspect "$backup" >/dev/null 2>&1; then
+        [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$backup")" = "$project" ] ||
+            fail 'Cannot recover: unexpected container at rollback name.'
+        if docker container inspect "$project" >/dev/null 2>&1; then
+            [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project")" = "$project" ] ||
+                fail 'Cannot recover: current container is not owned by this installation.'
+            docker rm -f "$project" >/dev/null
+        fi
+        docker rename "$backup" "$project"
+        docker start "$project" >/dev/null
+        cp "$root/migrating" "$root/image.next" && mv "$root/image.next" "$root/image"
+    fi
+    rm -f "$root/migrating"
+}
+
+if [ "$kind" = relay ] && [ -f "$root/migrating" ]; then restore_migration; fi
+image=''
+if [ "$kind" = relay ] && [ -s "$root/image" ]; then image="$(cat "$root/image")"; fi
+if [ "$kind" = relay ] && [ -s "$root/usage.pending" ]; then
+    [ -n "$image" ] || fail 'Missing local image for interrupted relay enrollment.'
+    finish_usage_setup
+    printf '%s\n' 'Resumed relay enrollment and management heartbeat.'
+    exit 0
+fi
+if [ -f "$root/enrolled" ] && [ "$migrate" = false ]; then
     # An interrupted switch to usage reporting leaves no container behind.
     if [ "$kind" = relay ] && ! docker container inspect "$project" >/dev/null 2>&1; then
-        [ ! -s "$root/image" ] || image="$(cat "$root/image")"
+        [ -n "$image" ] || fail 'The saved relay image is missing; import the verified relay image from the management console before recovery.'
         run_relay
     else
         start_existing
@@ -127,8 +194,40 @@ IFS= read -r ticket || fail 'Missing enrollment ticket.'
 printf '%s' "$ticket" >"$work/ticket"
 unset ticket
 
+if [ "$migrate" = true ]; then
+    [ -f "$root/enrolled" ] && [ -f "$root/usage" ] ||
+        fail 'Migration requires a previously enrolled relay with a configured usage key.'
+    [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project")" = "$project" ] ||
+        fail 'Existing container does not belong to this enrollment.'
+    load_managed_image
+    old="$(docker inspect -f '{{.Image}}' "$project")"
+    if [ "$old" = "$image" ]; then
+        wait_healthy
+        printf '%s\n' 'The selected management image is already running.'
+        exit 0
+    fi
+    if docker container inspect "$backup" >/dev/null 2>&1; then fail 'Rollback container name already in use.'; fi
+    health="$(docker exec "$project" wget -q -T 3 -O - http://127.0.0.1:9091/healthz)" || fail 'Existing relay is unavailable.'
+    for field in activeTunnels pendingTunnels datagramSessions; do
+        printf '%s\n' "$health" | grep -Eq '"'"$field"'"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' ||
+            fail 'The relay has active sessions or unrecognized health data; retry during a maintenance window.'
+    done
+    printf '%s\n' "$old" >"$root/migrating"
+    docker rename "$project" "$backup"
+    if docker stop "$backup" >/dev/null && (run_relay && wait_healthy); then
+        printf '%s\n' "$image" >"$root/image.next" && mv "$root/image.next" "$root/image"
+        docker rm "$backup" >/dev/null
+        rm -f "$root/migrating"
+        printf '%s\n' 'Existing relay migrated; certificates, registration and usage key retained.'
+        exit 0
+    fi
+    restore_migration
+    fail 'The new relay failed its health check; restored the previous container.'
+fi
+
 if docker container inspect "$project" >/dev/null 2>&1; then
     start_existing
+    if [ "$kind" = relay ]; then image="$(docker inspect -f '{{.Image}}' "$project")"; fi
 elif [ "$kind" = headscale ]; then
     image='docker.io/headscale/headscale:0.29.8@sha256:f549a444481d7ab0ad8b506a7ee43cadb00001a20fbaec34b56f8ccb136735e0'
     https "$origin/node-enrollment/headscale-config" -o "$work/config"
@@ -142,14 +241,12 @@ elif [ "$kind" = headscale ]; then
         -v "$root/headscale.yaml:/etc/headscale/config.yaml:ro" -v "$project-data:/var/lib/headscale" \
         "$image" serve >/dev/null
 else
-    image_tag="$image"
-    docker pull "$image_tag" || fail "Could not pull $image_tag. The enrollment ticket has not been redeemed."
-    image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+    load_managed_image
     printf '%s\n' "$image" >"$root/image"
     https "$origin/node-enrollment/relay-keys" -o "$work/ticket.keys"
     if [ -n "$named" ]; then
         # The image only self-signs for an IP, so a named node gets its pinned certificate here.
-        docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+        docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
             --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 -e "RELAY_HOST=$host" --entrypoint sh "$image" -c '
             umask 077; cd /tmp && openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
                 -subj "/CN=QuietDesk Relay" -addext "subjectAltName=DNS:$RELAY_HOST" \
@@ -165,7 +262,7 @@ else
         tar -cf "$work/keys.tar" -C "$work" ticket.keys
         set -- --ip "$host"
     fi
-    docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
         -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay" \
         --entrypoint /usr/local/bin/provision-relay "$image" \
@@ -214,20 +311,13 @@ if status="$(https --no-fail --data-urlencode "ticket@$work/ticket" --data-urlen
 else
     fail "Enrollment confirmation failed: POST $redeem_url (transport error). Check the admin node list and audit log before generating a new ticket; the request may already have been processed."
 fi
-touch "$root/enrolled"
-rm -f "$root/headscale.key"
 if [ "$kind" = relay ] && [ "$status" = 200 ]; then
-    # The node is already on the line; a failure below only leaves it without usage reporting.
-    if grep -Eqx '[0-9a-f]{64}' "$work/redeem-body" &&
-        docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            -v "$project-state:/var/lib/quietdesk-relay" --entrypoint sh "$image" \
-            -c 'umask 077; cat >/var/lib/quietdesk-relay/usage.key' <"$work/redeem-body"; then
-        touch "$root/usage"
-        docker rm -f "$project" >/dev/null
-        run_relay
-        wait_healthy
-    else
-        printf '%s\n' 'Usage key was not installed; the node runs without usage reporting.' >&2
-    fi
+    grep -Eqx '[0-9a-f]{64}' "$work/redeem-body" || fail 'The management server returned an invalid relay usage credential.'
+    install -m 600 "$work/redeem-body" "$root/usage.next"
+    mv "$root/usage.next" "$root/usage.pending"
+    finish_usage_setup
+else
+    touch "$root/enrolled"
 fi
+rm -f "$root/headscale.key"
 printf '%s\n' 'Node is healthy and enrolled.'

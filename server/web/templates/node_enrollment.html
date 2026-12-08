@@ -12,13 +12,15 @@
 {{end}}
 
 {{define "relay-docker-enrollment"}}
-<div class="panel install-launch"><div><h2>Docker 一键安装</h2><p class="panel-sub">为新的平台中继生成一次性安装命令。</p></div><button type="button" data-open-enrollment="relay-enrollment" aria-haspopup="dialog">安装中继</button></div>
+<div class="panel install-launch"><div><h2>Docker 安装与迁移</h2><p class="panel-sub">安装平台中继，或为已通过此管理端安装的容器启用托管更新。</p></div><button type="button" data-open-enrollment="relay-enrollment" aria-haspopup="dialog">生成中继命令</button></div>
 <dialog class="enrollment-dialog" id="relay-enrollment" aria-labelledby="relay-enrollment-title">
-<div class="dialog-header"><div><span class="eyebrow">平台中继</span><h2 id="relay-enrollment-title">Docker 一键安装中继</h2></div><button type="button" class="secondary btn-sm" data-close-enrollment autofocus>关闭</button></div>
-<p class="panel-sub">填入节点可达的 IP 或域名和端口，放行对应的 TCP 和 UDP。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p>
+<div class="dialog-header"><div><span class="eyebrow">平台中继</span><h2 id="relay-enrollment-title">Docker 安装与迁移</h2></div><button type="button" class="secondary btn-sm" data-close-enrollment autofocus>关闭</button></div>
+<p class="panel-sub">填入节点可达的 IP 或域名和端口，放行对应的 TCP 和 UDP。安装命令从管理端下载已验证的中继镜像。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p>
+{{if not (and .Data.Catalog .Data.Catalog.Version)}}<p class="notice">管理端还没有可下发的镜像。请先在「中继程序更新」中同步发行包，再执行安装或迁移命令。</p>{{end}}
 <form method="post" action="/admin/node-enrollment/relay" class="form-grid" data-node-enrollment>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>节点标识（可留空自动生成）<input name="id" pattern="r[a-z0-9]{1,15}" placeholder="自动生成"></label>
+<label class="checkbox span-all"><input type="checkbox" name="migrate" value="1">迁移已通过管理端安装的容器（填写原节点标识、名称和 TLS 地址）</label>
+<label>节点标识（新节点可留空）<input name="id" pattern="r[a-z0-9]{1,15}" placeholder="新节点可自动生成"></label>
 <label>节点名称<input name="name" maxlength="64" required></label>
 <label>TLS 地址<input name="address" maxlength="512" placeholder="tls://203.0.113.10:7443 或 tls://relay.example.com:7443" required></label>
 {{template "node-enrollment-command" "relay"}}
@@ -26,7 +28,7 @@
 {{end}}
 
 {{define "node-enrollment-command"}}
-<div class="form-actions"><p class="foot-note">票据 15 分钟内仅可使用一次。命令使用可信的管理 HTTPS 地址。请在 Linux Docker 主机的私密 root 终端中运行，不要保留命令历史或分享此命令。节点通过服务端健康检查后才会启用。</p><button type="submit">生成安装命令</button></div>
+<div class="form-actions"><p class="foot-note">票据有效期为 15 分钟，可完成一次登记。命令使用可信的管理 HTTPS 地址。请在 Linux Docker 主机的私密 root 终端中运行，不要保留命令历史或分享此命令。新节点通过服务端健康检查后才会启用。</p><button type="submit">{{if eq . "relay"}}生成中继命令{{else}}生成安装命令{{end}}</button></div>
 <p class="span-all" role="status" data-enrollment-status></p>
 <div class="span-all" data-enrollment-result hidden>
 <label for="{{.}}-install-command">单行安装命令</label>

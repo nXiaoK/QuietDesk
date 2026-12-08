@@ -96,6 +96,8 @@ services:
 
   relay:
     <<: *relay-image
+    environment:
+      QUIETDESK_RELAY_USAGE_URL: ${QUIETDESK_RELAY_USAGE_URL:-}
     profiles: [relay]
     restart: unless-stopped
     ports:

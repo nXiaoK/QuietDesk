@@ -47,10 +47,14 @@ type Health struct {
 
 // Beat is the last load a node reported about itself.
 type Beat struct {
-	At       int64 `json:"at,omitempty"`
-	Devices  int   `json:"devices,omitempty"`
-	Tunnels  int   `json:"tunnels,omitempty"`
-	Draining bool  `json:"draining,omitempty"`
+	At            int64  `json:"at,omitempty"`
+	Devices       int    `json:"devices,omitempty"`
+	Tunnels       int    `json:"tunnels,omitempty"`
+	Draining      bool   `json:"draining,omitempty"`
+	RelayVersion  string `json:"relayVersion,omitempty"`
+	Platform      string `json:"platform,omitempty"`
+	ManagedUpdate bool   `json:"managedUpdate,omitempty"`
+	UpdateStatus  string `json:"updateStatus,omitempty"`
 }
 
 func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }
@@ -62,12 +66,14 @@ type Node struct {
 	Health                    Health
 	Beat                      Beat
 	UsageConfigured           bool
+	AutoUpdate                bool
 }
 
 type Service struct {
 	DB       *sql.DB
 	Ring     keys.Ring
 	ServerID string
+	Updates  *UpdateCatalog
 }
 
 func (n Node) State(now time.Time) string {
@@ -94,14 +100,14 @@ func (s *Service) TicketKeys(ctx context.Context) ([]wire.SigningKey, error) {
 	return tickets, err
 }
 
-const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL`
+const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL,auto_update`
 
 type scanner interface{ Scan(...any) error }
 
 func readNode(row scanner) (Node, error) {
 	var node Node
 	var raw, beat []byte
-	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured); err != nil {
+	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured, &node.AutoUpdate); err != nil {
 		return node, err
 	}
 	if err := json.Unmarshal(beat, &node.Beat); err != nil {
@@ -238,6 +244,20 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error
 		}
 		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID,
 			Action: "relay.enabled", Target: changed, Detail: map[string]any{"enabled": enabled}})
+	})
+}
+
+func (s *Service) SetAutoUpdate(ctx context.Context, id string, enabled bool) error {
+	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		var changed string
+		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET auto_update=? WHERE id=? RETURNING id", enabled, id).Scan(&changed); err != nil {
+			return err
+		}
+		action := "relay.auto-update.disable"
+		if enabled {
+			action = "relay.auto-update.enable"
+		}
+		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID, Action: action, Target: changed})
 	})
 }
 

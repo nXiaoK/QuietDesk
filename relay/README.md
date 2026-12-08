@@ -15,6 +15,16 @@ QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通
 | Docker Compose | 同一部署包的 `deploy.sh` 与 `compose.image.yaml`，或含源码的 `QuietDesk-Relay-<版本>-Docker.tar.gz` | Docker Engine 与 Compose v2.20+，源码方式还需能构建容器镜像 |
 | 独立程序 | `QuietDesk-Relay-<版本>-linux-amd64.tar.gz` 或 `-linux-arm64.tar.gz` | Linux，证书、状态目录和专用系统账户。用 systemd 时可采用包内服务模板 |
 
+## 接入管理端自动更新
+
+本节适用于登记到 QuietDesk 账号管理端的平台中继。Linux amd64 和 arm64 节点通过已有的票据与用量心跳凭据领取更新。更新时只访问管理端；首次部署前请让超级管理员将官方签名版本同步至「平台中继」。[管理端配置及版本检查](../server/README.md#平台中继集中更新)
+
+- **后台一键登记的 Docker 节点**：新安装已带更新器。旧节点使用管理页面的迁移命令一次，保留原 TLS 地址、凭据和状态卷。迁移前需已配置用量密钥。
+- **自行运行的 Docker / 1Panel 平台节点**：从管理页「旧节点首次启用托管更新」下载本架构的离线 Docker 镜像，传到节点后执行 `docker load -i <镜像文件>`。在原 Compose 项目或 1Panel 中选择导入的 `quietdesk-relay-bootstrap:<版本>-<架构>`，保留已有端口、授权参数和两个卷，使用本地镜像重建容器（Compose 可用 `docker compose up -d --pull never relay`）。保留已有的 `--usage-url` 和 `--usage-key-file`。采用镜像默认入口和参数时，可设置 `QUIETDESK_RELAY_USAGE_URL=https://管理域名/api/v1/relay/usage` 并把管理端为该节点签发的私有用量密钥挂载到 `/etc/quietdesk-relay/usage-key.txt`，仅允许容器服务用户读取。更新器在原状态卷的 `updates/` 保存已验证程序。
+- **独立二进制 / systemd**：从同一页下载本架构中继程序，在维护窗口替换原可执行文件，沿用原有证书、票据公钥、节点 ID、用量地址和密钥参数。启动参数加上 `--update-dir /var/lib/quietdesk-relay/updates`，或设置 `QUIETDESK_RELAY_UPDATE_DIR`。目录应由服务用户独占读写（0700），所在文件系统应允许执行。可用 `quietdesk-relay --version` 查看指定文件版本，实际在跑的版本以管理端心跳为准。
+
+只用接入码、未登记到管理端的私人中继可继续按以下方式安装和升级。
+
 ## 一键脚本
 
 <a id="一键脚本推荐"></a>

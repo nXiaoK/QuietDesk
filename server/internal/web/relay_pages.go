@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"quietdesk/account/wire"
 	protocol "quietdesk/relay"
@@ -17,10 +20,13 @@ import (
 
 type relayRow struct {
 	relay.Node
-	State, Command  string
-	CheckCurrentKey bool
-	BeatFresh       bool
-	Usage           relay.DailyUsage
+	State, Command         string
+	CheckCurrentKey        bool
+	BeatFresh              bool
+	Usage                  relay.DailyUsage
+	Version, VersionSource string
+	VersionAt              int64
+	NewerVersion           string
 }
 
 type relayPage struct {
@@ -29,6 +35,7 @@ type relayPage struct {
 	Super, Editing      bool
 	KeyFile, CurrentKey string
 	UsageKey, UsageNode string
+	Catalog             *relay.UpdateCatalogStatus
 }
 
 func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, error) {
@@ -55,8 +62,12 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 			urlArgument := "'" + strings.ReplaceAll(origin+protocol.UsagePath, "'", "'\\''") + "'"
 			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt"
 		}
-		rows = append(rows, relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
-			Command: command, Usage: usage})
+		row := relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
+			Command: command, Usage: usage, Version: node.Health.Version, VersionSource: "TLS 探测", VersionAt: node.Health.CheckedAt}
+		if node.Beat.RelayVersion != "" && (row.Version == "" || node.Beat.At >= row.VersionAt) {
+			row.Version, row.VersionSource, row.VersionAt = node.Beat.RelayVersion, "节点心跳", node.Beat.At
+		}
+		rows = append(rows, row)
 	}
 	return rows, nil
 }
@@ -68,13 +79,29 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 	if request.Method == http.MethodPost {
 		id, action := collected(request, "id"), request.PostForm.Get("action")
 		ctx = audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request))
-		if !wire.ValidRelayNodeID(id) {
+		if action != "refresh-release" && !wire.ValidRelayNodeID(id) {
 			w.fail(response, request, session, badInput("请输入有效的中继节点标识"))
 			return
 		}
 		var err error
 		shouldCheck := false
 		switch action {
+		case "refresh-release":
+			if w.Relay.Updates == nil {
+				page.Problem = "管理端尚未配置中继程序更新源。"
+			} else {
+				w.Relay.Updates.RequestRefresh()
+				page.Message = "已请求管理端检查发行版本并同步程序。"
+				err = w.record(ctx, w.DB, session, request, "relay.update.check", "")
+			}
+		case "enable-auto-update", "disable-auto-update":
+			enable := action == "enable-auto-update"
+			err = w.Relay.SetAutoUpdate(ctx, id, enable)
+			if enable {
+				page.Message = "已开启该节点的自动下发。支持托管更新的节点会在心跳时检查可用版本。"
+			} else {
+				page.Message = "已暂停向该节点下发新的更新。"
+			}
 		case "save":
 			node := relay.Node{ID: id, Name: collected(request, "name"), Address: collected(request, "address"), Region: collected(request, "region"), Enabled: request.PostForm.Has("enabled")}
 			if pin := collected(request, "certSHA256"); pin != "" {
@@ -116,13 +143,15 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 				}
 				if err := w.record(ctx, w.DB, session, request, "relay.check", id); err != nil {
 					page.Problem = "已执行探测，审计写入失败。"
+				} else if probeErr == nil && health.Version != "" {
+					page.Message = "节点探测完成，运行版本为 " + health.Version + "。"
 				}
 			}
 			if probeErr != nil && page.Problem == "" {
 				page.Problem = "探测未通过，请查看节点状态。"
 			}
 		}
-		if page.Problem == "" {
+		if page.Problem == "" && page.Message == "" {
 			page.Message = "中继操作已完成"
 		}
 	}
@@ -144,6 +173,15 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 		w.fail(response, request, session, err)
 		return
 	}
+	if w.Relay.Updates != nil {
+		catalog := w.Relay.Updates.Snapshot()
+		data.Catalog = &catalog
+		for i := range data.Rows {
+			if protocol.IsNewerRelayVersion(catalog.Version, data.Rows[i].Version) {
+				data.Rows[i].NewerVersion = catalog.Version
+			}
+		}
+	}
 	if editing := request.URL.Query().Get("id"); data.Super && editing != "" && request.Method == http.MethodGet {
 		data.Form, err = w.Relay.Get(ctx, editing)
 		if err != nil {
@@ -154,4 +192,40 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 	}
 	page.Data = data
 	w.render(response, request, http.StatusOK, page)
+}
+
+func (w *Web) relayPackage(response http.ResponseWriter, request *http.Request, session *Session) {
+	arch, artifact := request.PathValue("arch"), request.PathValue("artifact")
+	if (arch != "amd64" && arch != "arm64") || (artifact != "program" && artifact != "image") {
+		http.NotFound(response, request)
+		return
+	}
+	if w.Relay.Updates == nil {
+		w.errorPage(response, request, session, http.StatusServiceUnavailable, "管理端尚未配置中继程序更新源")
+		return
+	}
+	open := w.Relay.Updates.OpenBootstrap
+	if artifact == "image" {
+		open = w.Relay.Updates.OpenBootstrapImage
+	}
+	file, size, metadata, err := open(arch)
+	if err != nil {
+		w.errorPage(response, request, session, http.StatusServiceUnavailable, "暂无可下载的已验证中继程序，请先同步发布版本")
+		return
+	}
+	defer file.Close()
+	name := fmt.Sprintf("quietdesk-relay-%s-linux-%s", metadata, arch)
+	if artifact == "image" {
+		name = protocol.RelayImageName(arch)
+		response.Header().Set("X-QuietDesk-SHA256", metadata)
+	}
+	response.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	serveCachedRelayFile(response, file, size)
+}
+
+func serveCachedRelayFile(response http.ResponseWriter, file io.Reader, size int64) {
+	_ = http.NewResponseController(response).SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	response.Header().Set("Content-Type", "application/octet-stream")
+	response.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	_, _ = io.Copy(response, file)
 }

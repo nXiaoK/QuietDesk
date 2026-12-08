@@ -29,6 +29,7 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/oidclogin"
+	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/server"
@@ -360,6 +361,7 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, Revision: revision, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,
 		Updater: updateMgr, OIDC: providers, SCIM: provisioning,
+		RelayUpdates:     relay.NewUpdateCatalog(filepath.Join(opts.dataDir, "relay-updates")),
 		BackupPolicyFile: os.Getenv("QUIETDESK_SERVER_BACKUP_POLICY_FILE"),
 		Features:         wire.ServerFeatures{PlatformNetwork: true}}
 	handler := httpx.MeasuredHandler(server.Routes(ring.DB, ring, app, logger), opts.proxy, logger, metrics)

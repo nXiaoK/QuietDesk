@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,8 +12,10 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	protocol "quietdesk/relay"
 	"quietdesk/server/internal/accounts"
 	"quietdesk/server/internal/keys"
+	"quietdesk/server/internal/relay"
 )
 
 func phaseAccount(t *testing.T, f *fixture, username, role string) wire.AccountSummary {
@@ -110,6 +113,45 @@ func TestWebPhaseTwoRelayRolesAndKeyRotation(t *testing.T) {
 		}
 	}
 	assertScalar(t, f, `SELECT count(*) FROM audit WHERE actor_kind='admin' AND action IN ('relay.upsert','relay.enabled','relay.check','relay.delete')`, 6)
+}
+
+func TestWebRelayUpdatePolicyAndReportedVersion(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	root := phaseBrowser(f, phaseAccount(t, f, "relay-update-root", "superadmin"))
+	admin := phaseBrowser(f, phaseAccount(t, f, "relay-update-admin", "admin"))
+	const path = "/admin/relays"
+	const id = "rupdate"
+	_, secret, err := f.service.Relay.Register(t.Context(), relay.Node{ID: id, Name: "Synthetic update node", Address: "tls://relay.example:7443", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := hex.DecodeString(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"id": {id}, "action": {"enable-auto-update"}}
+	phaseRequest(admin, path, form, http.StatusForbidden)
+	form.Del("csrf")
+	root.post(path, form, http.StatusForbidden)
+	view := phaseRequest(root, path, form, http.StatusOK).body
+	if !strings.Contains(view, "自动下发：已开启") || !strings.Contains(view, "运行版本未知") || !strings.Contains(view, "等待节点首次心跳") {
+		t.Fatal("saving the management policy should not claim to know the running relay version")
+	}
+	beat := protocol.Heartbeat{Version: 1, Boot: reportNonce(t), RelayVersion: "1.2.3", Platform: "linux-arm64", ManagedUpdate: true, UpdateStatus: "waiting_idle"}
+	postHeartbeat(t, f, id, "QuietDesk relay heartbeat v1", beat, reportNonce(t), key, http.StatusOK)
+	view = admin.get(path, http.StatusOK).body
+	if !strings.Contains(view, "运行版本 1.2.3") || !strings.Contains(view, "等待现有连接结束") ||
+		strings.Contains(view, `value="disable-auto-update"`) || strings.Contains(view, secret) {
+		t.Fatal("auditor did not see actual heartbeat information or received private controls")
+	}
+	admin.get(path+"/program/amd64", http.StatusForbidden)
+	root.get(path+"/program/amd64", http.StatusServiceUnavailable)
+	form.Set("action", "disable-auto-update")
+	view = phaseRequest(root, path, form, http.StatusOK).body
+	if !strings.Contains(view, "自动下发：已关闭") || !strings.Contains(view, "运行版本 1.2.3") {
+		t.Fatal("pausing the policy must preserve the reported running version")
+	}
 }
 
 func webIDPolicy() url.Values {

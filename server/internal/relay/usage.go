@@ -3,9 +3,11 @@ package relay
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"time"
 
 	"quietdesk/account/wire"
@@ -17,9 +19,10 @@ import (
 )
 
 var (
-	ErrUsageSignature = auth.Reject(wire.CodeBadSignature, "中继用量签名无效")
-	errUsageReplay    = auth.Reject(wire.CodeReplay, "中继用量请求已提交")
-	errUsageFormat    = auth.Reject(wire.CodeBadRequest, "中继用量数据无效")
+	ErrUsageSignature    = auth.Reject(wire.CodeBadSignature, "中继用量签名无效")
+	errUsageReplay       = auth.Reject(wire.CodeReplay, "中继用量请求已提交")
+	errUsageFormat       = auth.Reject(wire.CodeBadRequest, "中继用量数据无效")
+	errUpdateUnavailable = auth.Reject(wire.CodeNotFound, "中继程序更新不可用")
 )
 
 type UsageOverrides struct {
@@ -160,9 +163,10 @@ func (s *Service) admit(ctx context.Context, tx *sql.Tx, identity protocol.Usage
 	return nil
 }
 
-// AcceptHeartbeat stores the load a node reports about itself for Ready to weigh.
-func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) error {
-	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+// AcceptHeartbeat records the authenticated report before issuing an offer under the node's current policy.
+func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) (json.RawMessage, error) {
+	var offer json.RawMessage
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var beat protocol.Heartbeat
 		if err := s.admit(ctx, tx, identity, body, protocol.UsageAuth.VerifyHeartbeat, func() (err error) {
 			beat, err = protocol.DecodeHeartbeat(body)
@@ -170,13 +174,53 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 		}); err != nil {
 			return err
 		}
-		raw, err := json.Marshal(Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining})
+		state := Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining,
+			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus}
+		raw, err := json.Marshal(state)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=?", string(raw), identity.Node)
+		var enabled, automatic bool
+		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=? RETURNING enabled,auto_update", string(raw), identity.Node).Scan(&enabled, &automatic); err != nil {
+			return err
+		}
+		if enabled && automatic && s.Updates != nil {
+			offer = s.Updates.offer(state)
+		}
+		return nil
+	})
+	return offer, err
+}
+
+func (s *Service) OpenNodeUpdate(ctx context.Context, identity protocol.UsageAuth, body []byte) (file *os.File, size int64, err error) {
+	var download struct {
+		SHA256 string `json:"sha256"`
+	}
+	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if err := s.admit(ctx, tx, identity, body, protocol.UsageAuth.VerifyUpdateDownload, func() error {
+			if json.Unmarshal(body, &download) != nil || len(download.SHA256) != 64 {
+				return errUsageFormat
+			}
+			_, err := hex.DecodeString(download.SHA256)
+			return err
+		}); err != nil {
+			return err
+		}
+		node, err := readNode(tx.QueryRowContext(ctx, "SELECT "+nodeFields+" FROM relay_nodes WHERE id=?", identity.Node))
+		if err != nil {
+			return err
+		}
+		if !node.Enabled || !node.AutoUpdate || !node.Beat.Fresh(s.Ring.Clock.Now()) || s.Updates == nil {
+			return errUpdateUnavailable
+		}
+		file, size, err = s.Updates.openUpdate(node.Beat, download.SHA256)
 		return err
 	})
+	if err != nil && file != nil {
+		file.Close()
+		file = nil
+	}
+	return
 }
 
 func (s *Service) AcceptUsage(ctx context.Context, identity protocol.UsageAuth, body []byte) error {

@@ -8,46 +8,55 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 ADMIN = "https://admin.example"
 HEADSCALE = "https://headscale.example"
-RELAY_IMAGE = "ghcr.io/nxiaok/quietdesk-relay:latest"
 LATEST_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class NodeEnrollmentTests(unittest.TestCase):
-    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body=""):
+    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body="", migrate=False):
         installer = directory / "install.sh"
         source = (ROOT / "server/deploy/enroll-node.sh").read_text()
         installer.write_text(source.replace("/var/lib/quietdesk-node-enrollment/$project",
                                             str(directory / "state")))
         tools = {
-            "uname": "echo Linux",
+            "uname": 'case "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac',
             "id": "echo 0",
             "flock": "exit 0",
             "sleep": "exit 0",
             "docker": """
 echo "$*" >>"$FIXTURE/docker-calls"
 case "$1 $2" in
-    'container inspect') [ -e "$FIXTURE/container" ] ;;
-    'pull '*)
-        [ ! -e "$FIXTURE/registry-offline" ] || exit 1
+    'container inspect')
+        case "$3" in *-before-update) [ -e "$FIXTURE/backup" ] ;; *) [ -e "$FIXTURE/container" ] ;; esac ;;
+    'rename '*)
+        case "$3" in *-before-update) mv "$FIXTURE/container" "$FIXTURE/backup" ;; *) mv "$FIXTURE/backup" "$FIXTURE/container" ;; esac ;;
+    'rm '*-before-update) rm -f "$FIXTURE/backup" ;;
+    'pull '*) exit 81 ;;
+    'load --input')
+        test -s "$3" || exit 1
+        echo 'Loaded image: quietdesk-relay-bootstrap:1.2.3-amd64'
         echo "$LATEST_IMAGE_ID" >"$FIXTURE/image-id"
         ;;
-    'image inspect') cat "$FIXTURE/image-id" ;;
+    'image inspect') case "$4" in *Architecture*) echo 'linux/amd64' ;; *) cat "$FIXTURE/image-id" ;; esac ;;
     'rm -f') rm -f "$FIXTURE/container" ;;
     'run --rm')
-        case "$*" in *usage.key*) cat >"$FIXTURE/usage.key" ;; esac
+        case "$*" in *usage.key*) [ ! -e "$FIXTURE/usage-write-fails" ] || exit 1; cat >"$FIXTURE/usage.key" ;; esac
         ;;
     'run -d')
-        touch "$FIXTURE/container"
+        echo "$LATEST_IMAGE_ID" >"$FIXTURE/container"
         echo 'Status: Downloaded newer image' >&2
         ;;
     'inspect -f')
         case "$3" in
-            *Config.Labels*) echo "$4" ;;
-            *State.Health*) echo healthy ;;
+            *Config.Labels*) echo "${4%-before-update}" ;;
+            *'{{.Image}}'*) cat "$FIXTURE/container" ;;
+            *State.Health*) if [ -e "$FIXTURE/fail-new" ] && grep -qx "$LATEST_IMAGE_ID" "$FIXTURE/container"; then echo unhealthy; else echo healthy; fi ;;
             *) echo 'Container status: restarting (exit code 1)' ;;
         esac
         ;;
-    'exec quietdesk-enrolled-relay-r1') echo 'sha256 Fingerprint=AA:BB' ;;
+    'exec quietdesk-enrolled-relay-r1')
+        if [ "$3" = wget ]; then
+            echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0}'
+        else echo 'sha256 Fingerprint=AA:BB'; fi ;;
     'exec quietdesk-enrolled-headscale')
         case "$4" in
             health) [ "$HEALTHY" = 1 ] ;;
@@ -71,6 +80,13 @@ done
 printf '%s\n' "$url" >>"$FIXTURE/requests"
 case "$url" in
     */headscale-config) echo 'fixture: true' >"$out" ;;
+    */relay-image/amd64)
+        [ ! -e "$FIXTURE/manager-offline" ] || exit 22
+        printf 'fixture image' >"$out"
+        hash="$(sha256sum "$out")"
+        [ ! -e "$FIXTURE/wrong-digest" ] || hash="0000000000000000000000000000000000000000000000000000000000000000"
+        printf 'HTTP/2 200\\r\\nX-QuietDesk-SHA256: %s\\r\\n' "${hash%% *}" >"$headers"
+        ;;
     */relay-keys) echo 'fixture relay public keys' >"$out" ;;
     */version)
         status="$(head -n 1 "$FIXTURE/statuses")"
@@ -102,6 +118,8 @@ esac
         args = ["headscale", ADMIN, HEADSCALE]
         if relay:
             args = ["relay", ADMIN, "tls://192.0.2.1:7443", "r1", "fixture-issuer", "192.0.2.1", "7443"]
+        if migrate:
+            args.append("--migrate")
         result = subprocess.run(["sh", str(installer), *args],
                                 input="fake-ticket\n", env=environment, capture_output=True,
                                 text=True, timeout=10)
@@ -111,7 +129,7 @@ esac
             self.assertNotIn(redeem_body, result.stderr + result.stdout)
         return result
 
-    def test_relay_uses_pulled_image_for_both_containers_and_can_restart_offline(self):
+    def test_relay_installs_from_management_and_restarts_without_registry(self):
         with tempfile.TemporaryDirectory() as fixture:
             directory = Path(fixture)
             (directory / "image-id").write_text("old-cached-image")
@@ -119,7 +137,9 @@ esac
             result = self.run_installer(directory, relay=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             calls = docker_log.read_text().splitlines()
-            self.assertEqual([call for call in calls if call.startswith("pull ")], [f"pull {RELAY_IMAGE}"])
+            self.assertFalse(any(call.startswith("pull ") for call in calls))
+            self.assertEqual(len([c for c in calls if c.startswith("load --input ")]), 1)
+            self.assertIn(f"{ADMIN}/node-enrollment/relay-image/amd64", (directory / "requests").read_text().splitlines())
             provision, start = [call for call in calls if call.startswith("run ")]
             self.assertIn(f"--entrypoint /usr/local/bin/provision-relay {LATEST_IMAGE_ID} ", provision)
             self.assertEqual(start.split()[-1], LATEST_IMAGE_ID)
@@ -160,18 +180,68 @@ esac
             self.assertEqual(len(resumed), 1)
             self.assertIn(f" {LATEST_IMAGE_ID} --listen :7443 ", resumed[0])
 
-    def test_relay_pull_failure_stops_before_provisioning_or_redeeming(self):
+    def test_missing_management_image_stops_before_provisioning_or_redeeming(self):
         with tempfile.TemporaryDirectory() as fixture:
             directory = Path(fixture)
             (directory / "image-id").write_text("old-cached-image")
-            (directory / "registry-offline").touch()
+            (directory / "manager-offline").touch()
             (directory / "requests").touch()
             result = self.run_installer(directory, relay=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn(f"Could not pull {RELAY_IMAGE}", result.stderr)
+            self.assertIn("Cannot download the relay image from the management server", result.stderr)
             calls = (directory / "docker-calls").read_text().splitlines()
             self.assertFalse(any(call.startswith("run ") for call in calls))
             self.assertNotIn(f"{ADMIN}/node-enrollment/redeem", (directory / "requests").read_text().splitlines())
+
+    def test_corrupt_manager_image_never_reaches_docker_or_redeems(self):
+        with tempfile.TemporaryDirectory() as fixture:
+            directory = Path(fixture)
+            (directory / "wrong-digest").touch()
+            result = self.run_installer(directory, relay=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("load --input", (directory / "docker-calls").read_text())
+            self.assertNotIn(f"{ADMIN}/node-enrollment/redeem", (directory / "requests").read_text().splitlines())
+
+    def test_interrupted_credential_install_resumes_without_a_second_redemption(self):
+        with tempfile.TemporaryDirectory() as fixture:
+            directory = Path(fixture)
+            failure = directory / "usage-write-fails"
+            failure.touch()
+            key = "3b" * 32
+            result = self.run_installer(directory, relay=True, redeem_status=200, redeem_body=key)
+            self.assertNotEqual(result.returncode, 0)
+            pending = directory / "state/usage.pending"
+            self.assertEqual(pending.read_text().strip(), key)
+            self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+            failure.unlink()
+            result = self.run_installer(directory, relay=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(pending.exists())
+            self.assertEqual((directory / "usage.key").read_text().strip(), key)
+            self.assertEqual((directory / "requests").read_text().splitlines().count(f"{ADMIN}/node-enrollment/redeem"), 1)
+
+    def test_existing_enrolled_relay_migration_preserves_registration_and_rolls_back(self):
+        old = "sha256:" + "b" * 64
+        for broken in [False, True]:
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as fixture:
+                directory = Path(fixture)
+                root = directory / "state"
+                root.mkdir()
+                (root / "usage").touch()
+                (root / "enrolled").touch()
+                (root / "image").write_text(old + "\n")
+                (directory / "container").write_text(old + "\n")
+                if broken:
+                    (directory / "fail-new").touch()
+                result = self.run_installer(directory, relay=True, migrate=True)
+                self.assertEqual(result.returncode, 1 if broken else 0, result.stderr)
+                expected = old if broken else LATEST_IMAGE_ID
+                self.assertEqual((directory / "container").read_text().strip(), expected)
+                self.assertEqual((root / "image").read_text().strip(), expected)
+                self.assertFalse((directory / "backup").exists())
+                self.assertFalse((root / "migrating").exists())
+                self.assertEqual((directory / "requests").read_text().splitlines(),
+                                 [f"{ADMIN}/node-enrollment/relay-image/amd64"])
 
     def test_public_proxy_unready_does_not_submit_ticket_and_can_resume(self):
         with tempfile.TemporaryDirectory() as fixture:

@@ -344,3 +344,26 @@ func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {
 		t.Fatalf("stale heartbeats still steer selection: %d to %d", first, second)
 	}
 }
+
+func TestRelayUpdateDownloadRequiresAuthenticatedNodeAtHTTPBoundary(t *testing.T) {
+	f := newFixture(t, false)
+	data := []byte(`{"sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`)
+	request := func(method, path string, want int) {
+		t.Helper()
+		req, err := http.NewRequest(method, f.test.URL+path, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		rsp, err := f.test.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rsp.Body.Close()
+		if rsp.StatusCode != want || rsp.Header.Get("Content-Type") == "application/octet-stream" {
+			t.Fatalf("unexpected %s response: %d", method, rsp.StatusCode)
+		}
+	}
+	request(http.MethodPost, protocol.UpdateDownloadPath, http.StatusUnauthorized)
+	request(http.MethodPost, protocol.UpdateDownloadPath+"?url=https://elsewhere.invalid", http.StatusBadRequest)
+}

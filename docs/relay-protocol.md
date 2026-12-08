@@ -56,6 +56,9 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 - 同时启用两种鉴权时，接入码与票据使用各自的在线登记。票据请求寻址到账号设备，接入码请求寻址到自托管设备。
 - 账号服务可在票据认证的 `info` 请求中询问 `rate1` 和 `usage1`。节点仅回报请求过的能力，启用用量上报后才回报 `usage1`。同一主控票据的多个 TCP 电路和 UDP 租约共用限速计量，两个方向分别限速。节点按 UTC 日累计实际转发的 TCP 和 UDP 字节，再向账号服务上报带 `usageID` 的用量。[节点计量](../relay/meter.go)
 - 配置了用量上报的节点每 30 秒向账号服务的 `/api/v1/relay/heartbeat` 发送心跳，内容为在线设备数和通道数（活动 TCP 电路加 UDP 租约），使用用量密钥签名，签名标签与用量上报不同。账号服务据此在可用节点间按负载分配新宿主：64 个设备与通道使节点的份额减半。节点正常退出时发送 `draining` 心跳，账号服务立即停止分配它。心跳 90 秒内未更新即不再参考，只按账号服务的出站探测判断可用性。账号服务不支持该路径时节点每 5 分钟重试一次，其余行为不变。[心跳](../relay/usage_reporter.go)
+- 受管节点在同一心跳中可附带 `relayVersion`（运行进程版本）、`platform`（`linux-amd64` 或 `linux-arm64`）、`managedUpdate`、`updateStatus`。管理端返回 `{"ok":true}`，仅对启用自动下发且有新版本的受管节点附加签名清单 `update`。
+- `QuietDesk-relay-update.json` 使用已有更新信封（`format:1`、`keyID`、Base64 的 `payload` 与 `signature`）。Ed25519 签名覆盖 ASCII 前缀 `QuietDesk-relay-update-v1\n` 加原始 payload 字节。载荷包含 `version`，以及按 `amd64`、`arm64` 索引的 `artifacts`（原始程序）和 `images`（Docker 引导镜像），每项含 `size` 和 `sha256`。节点使用固定的管理端同源 `POST /api/v1/relay/update/download` 获取程序，请求体为 `{"sha256":"…"}`，沿用节点用量密钥、时间戳和一次性 nonce，独立 HMAC 标签为 `QuietDesk relay update download v1`。节点验签并匹配本机架构后才安装。[节点更新协议](../relay/usage_protocol.go)
+
 - 每次建立连接或租约时检查票据到期时间。已建立的登记、电路和数据报租约继续使用自身的保活与超时规则。验证码模式通过中继电路传输 `QDAX1`，临时验证码或固定密码在两端的加密载荷内。桌面控制使用通过握手取得的凭据建立新的加密连接。
 
 ## QDR1 与重放控制

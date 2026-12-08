@@ -14,6 +14,7 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/oidclogin"
+	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/updater"
 )
@@ -37,6 +38,7 @@ type Options struct {
 	RequestMetrics     *httpx.RequestMetrics
 	MetricsTokenDigest []byte
 	Updater            *updater.Manager
+	RelayUpdates       *relay.UpdateCatalog
 }
 
 func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *http.ServeMux {

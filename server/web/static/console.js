@@ -112,6 +112,8 @@ for (const form of document.querySelectorAll("[data-node-enrollment]")) {
     const status = form.querySelector("[data-enrollment-status]");
     const result = form.querySelector("[data-enrollment-result]");
     const command = form.querySelector("[data-enrollment-command]");
+    const fields = new URLSearchParams(new FormData(form));
+    const migrating = fields.get("migrate") === "1";
     button.disabled = true;
     result.hidden = true;
     command.value = "";
@@ -119,16 +121,18 @@ for (const form of document.querySelectorAll("[data-node-enrollment]")) {
     try {
       const reply = await fetch(form.getAttribute("action"), {
         method: "POST",
-        body: new URLSearchParams(new FormData(form)),
+        body: fields,
         redirect: "error",
       });
       if (!reply.ok) throw new Error("enrollment");
       const data = await reply.json();
       command.value = data.command;
       result.hidden = false;
-      status.textContent = "安装命令已生成。";
+      status.textContent = migrating ? "迁移命令已生成。" : "安装命令已生成。";
     } catch {
-      status.textContent = "无法生成命令。请检查字段、管理员会话和已配置的 HTTPS 管理地址。";
+      status.textContent = migrating
+        ? "无法生成迁移命令。请核对已登记的节点标识、TLS 地址和管理员会话。"
+        : "无法生成命令。请检查字段、管理员会话和已配置的 HTTPS 管理地址。";
     } finally {
       button.disabled = false;
     }

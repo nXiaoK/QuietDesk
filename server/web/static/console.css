@@ -756,7 +756,7 @@ code, .mono {
   outline-offset: -2px;
 }
 .record-panel .has-actions, .record-panel .audit-table { min-width: 590px; }
-.record-panel .relay-table { min-width: 740px; }
+.record-panel .relay-table { min-width: 900px; }
 .record-panel .entity-cell > div { min-width: 94px; }
 .device-account-column { min-width: 135px; }
 
@@ -1510,10 +1510,11 @@ tbody tr:last-child td {
 }
 
 .networks-table td:last-child { width: 28%; }
-.relay-table .cmd-cell { width: 34%; min-width: 220px; }
-.relay-table td:last-child:not(.cmd-cell) { width: 24%; }
+.relay-table .cmd-cell { width: 24%; min-width: 180px; }
+.relay-table .col-actions { width: 18%; }
 
 .cmd-inline {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;

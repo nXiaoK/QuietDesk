@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"quietdesk/account/wire"
+	protocol "quietdesk/relay"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/httpx"
 )
@@ -15,7 +16,8 @@ func (s *Services) mountSessions(mux *http.ServeMux) {
 	mux.Handle("POST "+wire.APIPrefix+"/sessions/{id}/end", s.Guard.Device(http.HandlerFunc(s.endSession)))
 	mux.Handle("POST "+wire.APIPrefix+"/relay/tickets", s.Guard.Device(http.HandlerFunc(s.relayTicket)))
 	mux.HandleFunc("POST "+wire.APIPrefix+"/relay/usage", s.relayUsage)
-	mux.HandleFunc("POST "+wire.APIPrefix+"/relay/heartbeat", s.relayHeartbeat)
+	mux.HandleFunc("POST "+protocol.HeartbeatPath, s.relayHeartbeat)
+	mux.HandleFunc("POST "+protocol.UpdateDownloadPath, s.relayUpdateDownload)
 	mux.Handle("POST "+wire.APIPrefix+wire.SessionNotesPath, s.Guard.Device(deviceJSONHandler(s, s.Sessions.SessionNotes)))
 	ctx := s.options.Lifecycle
 	if ctx == nil {
@@ -27,6 +29,9 @@ func (s *Services) mountSessions(mux *http.ServeMux) {
 	if s.options.Lifecycle != nil {
 		go s.Sessions.Run(ctx)
 		go s.Relay.Run(ctx)
+		if s.Relay.Updates != nil {
+			go s.Relay.Updates.Run(ctx)
+		}
 	}
 }
 

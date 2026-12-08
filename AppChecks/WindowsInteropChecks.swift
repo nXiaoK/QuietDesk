@@ -463,23 +463,31 @@ private final class InteropClipboard: @unchecked Sendable {
     }
 }
 
-private enum StereoTone {
-    static func encode() throws -> (cookie: Data?, packets: [Data]) {
-        let encoder = try OpusAudioEncoder()
+private final class StereoTone {
+    let encoder: OpusAudioEncoder
+    private var firstFrame = 0
+
+    init() throws { encoder = try OpusAudioEncoder() }
+
+    func encodeBlock() throws -> [Data] {
         let count = RemoteAudioControl.framesPerPacket
-        var packets: [Data] = []
-        for block in 0..<20 where packets.count < 12 {
-            var samples: [Float] = []
-            for frame in block * count..<(block + 1) * count {
-                for frequency in [330.0, 660.0] {
-                    let phase = 2 * Double.pi * frequency * Double(frame) / Double(RemoteAudioControl.sampleRate)
-                    samples.append(Float(0.15 * sin(phase)))
-                }
+        var samples: [Float] = []
+        for frame in firstFrame..<(firstFrame + count) {
+            for frequency in [330.0, 660.0] {
+                let phase = 2 * Double.pi * frequency * Double(frame) / Double(RemoteAudioControl.sampleRate)
+                samples.append(Float(0.15 * sin(phase)))
             }
-            packets += try encoder.encode(interleavedStereoSamples: samples)
         }
+        firstFrame += count
+        return try encoder.encode(interleavedStereoSamples: samples)
+    }
+
+    static func encode() throws -> (cookie: Data?, packets: [Data]) {
+        let tone = try StereoTone()
+        var packets: [Data] = []
+        for _ in 0..<20 where packets.count < 12 { packets += try tone.encodeBlock() }
         try require(packets.count >= 12, "Apple's Opus encoder produced too few packets")
-        return (encoder.magicCookie, packets)
+        return (tone.encoder.magicCookie, packets)
     }
 
     static func matches(_ levels: [[Double]]) -> Bool {
@@ -3678,14 +3686,27 @@ private struct WindowsInteropChecks {
                 guard let peer = inputs.peer, let media = inputs.media else { throw Failure("Missing active host") }
                 try probe.send(["command": "remoteAudio", "enabled": true])
                 try until("the Windows viewer requests audio") { !host.state.get().audioRequests.isEmpty }
-                let request = host.state.get().audioRequests[0], epoch: UInt32 = 5, tones = try StereoTone.encode()
-                peer.send(try RemoteAudioControl.status(requestID: request.requestID, enabled: true, epoch: epoch, magicCookie: tones.cookie, redundantOpus: false).message())
+                let request = host.state.get().audioRequests[0], epoch: UInt32 = 5, tone = try StereoTone()
+                peer.send(try RemoteAudioControl.status(requestID: request.requestID, enabled: true, epoch: epoch, magicCookie: tone.encoder.magicCookie, redundantOpus: false).message())
                 _ = try probe.next("audio") { $0["enabled"] as? Bool == true && $0["pending"] as? Bool == false }
-                for (index, opus) in tones.packets.prefix(10).enumerated() {
-                    let packet = try RemoteAudioPacket(epoch: epoch, sequence: UInt64(index + 1), opusPayload: opus)
-                    try require(media.sendAudioPacket(packet), "Could not queue the Mac audio packet")
-                    usleep(20_000)
+                let audioQueue = DispatchQueue(label: "interop.stereo-tone")
+                let audioPump = DispatchSource.makeTimerSource(queue: audioQueue)
+                let emitted = Shared(UInt64(0))
+                audioPump.schedule(deadline: .now(), repeating: .milliseconds(20))
+                audioPump.setEventHandler {
+                    do {
+                        for opus in try tone.encodeBlock() {
+                            let sequence = emitted.update { $0 += 1; return $0 }
+                            let packet = try RemoteAudioPacket(epoch: epoch, sequence: sequence, opusPayload: opus)
+                            try require(media.sendAudioPacket(packet), "Could not queue the Mac audio packet")
+                        }
+                    } catch {
+                        host.state.update { $0.failures.append("Synthetic audio source: \(error)") }
+                        audioPump.cancel()
+                    }
                 }
+                audioPump.resume()
+                defer { audioPump.cancel(); audioQueue.sync {} }
                 try until("the Windows audio sink receives the stereo tones") { probe.all("audioSamples").count >= 10 }
                 let samples = probe.all("audioSamples").dropFirst(3)
                 try require(samples.allSatisfy { sample in
@@ -3719,16 +3740,16 @@ private struct WindowsInteropChecks {
                 try until("Windows resumes sequenced pointer motion on control") {
                     host.state.get().inputs.contains { $0.kind == .move && $0.x == 0.125 && $0.y == 0.875 && $0.pointerSequence != nil }
                 }
-                for (i, opus) in tones.packets.dropFirst(10).prefix(2).enumerated() {
-                    let packet = try RemoteAudioPacket(epoch: epoch, sequence: UInt64(i + 11), opusPayload: opus)
-                    try require(media.sendAudioPacket(packet), "The Mac did not accept an audio frame for fallback")
-                    usleep(20_000)
+                // Audio independently expires its UDP heartbeat. Only TCP can deliver packets emitted from here.
+                let cutover = emitted.get()
+                let first = try probe.next("audioSamples", seconds: 3) { sample in
+                    sample["epoch"] as? UInt32 == epoch && (sample["receivedSequence"] as? UInt64 ?? 0) > cutover
                 }
-                _ = try probe.next("audioSamples") { sample in
-                    guard sample["epoch"] as? Int == Int(epoch), sample["receivedSequence"] as? Int == 12,
-                          let levels = sample["levels"] as? [[Double]] else { return false }
-                    return StereoTone.matches(levels)
+                guard let firstSequence = first["receivedSequence"] as? UInt64 else { throw Failure("Missing audio sequence") }
+                let resumed = try probe.next("audioSamples", seconds: 1) { sample in
+                    sample["epoch"] as? UInt32 == epoch && (sample["receivedSequence"] as? UInt64 ?? 0) > firstSequence
                 }
+                try require(StereoTone.matches(resumed["levels"] as? [[Double]] ?? []), "TCP playback lost the stereo tones")
                 try require((route?.dropped.get() ?? 0) > 0, "The proxy did not drop any UDP records")
             }
         }

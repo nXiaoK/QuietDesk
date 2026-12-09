@@ -30,7 +30,7 @@ public enum FullScreenToolbarMetric: String, CaseIterable, Codable, Hashable, Id
 
 /// Persisted selection and column layout for metrics integrated into the pinned full-screen toolbar.
 public struct FullScreenToolbarMetricsConfig: Equatable, Sendable {
-    public static let maximumVisibleCount = 6
+    public static let maximumVisibleCount = 8
     public static let rowsPerColumn = 2
     public static let defaultEnabled: [FullScreenToolbarMetric] = [
         .latency, .frameRate, .traffic, .duration
@@ -56,7 +56,7 @@ public struct FullScreenToolbarMetricsConfig: Equatable, Sendable {
     public var rawValues: [String] { enabled.map(\.rawValue) }
 
     /// Groups enabled metrics into vertical columns of at most `rowsPerColumn` (2) items,
-    /// yielding at most 3 columns (6 values total).
+    /// yielding at most 4 columns (8 values total).
     public var columns: [[FullScreenToolbarMetric]] {
         guard !enabled.isEmpty else { return [] }
         var result: [[FullScreenToolbarMetric]] = []

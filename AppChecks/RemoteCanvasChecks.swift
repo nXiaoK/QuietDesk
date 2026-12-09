@@ -2292,12 +2292,12 @@ private struct RemoteCanvasChecks {
             canvas.canControl = true
             var inputs: [RemoteInput.Kind] = [], canary = 0, bar = CGRect.zero, strip = CGRect.zero
             canvas.onInput = { inputs.append($0.kind) }
-            let six = FullScreenToolbarMetricsConfig(enabled: [.latency, .frameRate, .traffic, .loss, .duration, .transport])
+            let eight = FullScreenToolbarMetricsConfig(enabled: FullScreenToolbarMetric.allCases)
             let interaction = OffscreenInteraction(size: size, content: PinnedToolbarMetricsFixture(
-                canvas: canvas, size: size, config: six, canary: { canary += 1 },
+                canvas: canvas, size: size, config: eight, canary: { canary += 1 },
                 measured: { bar = $0 }, stripMeasured: { strip = $0 }))
             defer { interaction.close() }
-            let name = "Pinned toolbar with 6 integrated metrics keeps 36pt height and intercepts clicks on the metrics strip"
+            let name = "Pinned toolbar with 8 integrated metrics keeps 36pt height and intercepts clicks on the metrics strip"
             try? interaction.click(at: CGPoint(x: 10, y: 10))
             if canary != 1 {
                 print("SKIP \(name): this session delivers no pointer events to an off-screen SwiftUI window")
@@ -2305,8 +2305,8 @@ private struct RemoteCanvasChecks {
                 run(name) {
                     interaction.settle()
                     try require(abs(bar.minY) < 1 && abs(bar.height - FullScreenToolbarReveal.toolbarHeight) < 1
-                                && strip.width > 120 && strip.height <= FullScreenToolbarReveal.toolbarHeight,
-                                "Integrated 6-metric toolbar broke toolbar height or strip geometry: bar=\(bar), strip=\(strip)")
+                                && strip.width > 160 && strip.height <= FullScreenToolbarReveal.toolbarHeight,
+                                "Integrated 8-metric toolbar broke toolbar height or strip geometry: bar=\(bar), strip=\(strip)")
                     inputs.removeAll()
                     try interaction.click(at: CGPoint(x: strip.midX, y: size.height - strip.midY))
                     try require(inputs.isEmpty, "Clicking the integrated toolbar metrics leaked input to the remote picture: \(inputs)")

@@ -224,7 +224,7 @@ struct FullScreenToolbarPinButton: View {
 }
 
 /// Compact 2-rows-per-column live metrics strip integrated into the pinned full-screen top toolbar
-/// (up to 6 values across 3 columns, fitting within `FullScreenToolbarReveal.toolbarHeight`).
+/// (up to 8 values across 4 columns, fitting within `FullScreenToolbarReveal.toolbarHeight`).
 struct FullScreenToolbarMetricsStrip<ItemView: View>: View {
     let columns: [[FullScreenToolbarMetric]]
     let connected: Bool
@@ -289,8 +289,8 @@ struct FullScreenToolbarMetricPicker: View {
                     .disabled(config.isDefault)
             }
             Text(pinned
-                 ? "已集成到置顶顶部工具条，每列显示 2 项，最多 6 项。"
-                 : "置顶全屏顶部工具条后集成显示，每列显示 2 项，最多 6 项。")
+                 ? "已集成到置顶顶部工具条，每列显示 2 项，最多 8 项。"
+                 : "置顶全屏顶部工具条后集成显示，每列显示 2 项，最多 8 项。")
                 .font(.caption)
                 .foregroundStyle(DeskPalette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -351,7 +351,7 @@ struct FullScreenToolbarMetricsPopoverButton<ItemView: View>: View {
                 .allowsHitTesting(false)
         }
         .onHover { hovering = $0 }
-        .help("实时连接指标；点击自定义显示项（每列 2 项，最多 6 项）")
+        .help("实时连接指标；点击自定义显示项（每列 2 项，最多 8 项）")
         .accessibilityLabel("全屏工具条实时连接指标")
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             FullScreenToolbarMetricPicker(

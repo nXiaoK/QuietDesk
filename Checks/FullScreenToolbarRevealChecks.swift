@@ -82,7 +82,7 @@ func runFullScreenToolbarRevealChecks() {
                   "A wide toolbar widened the edge or deepened the space below it")
     }
 
-    run("Full-screen toolbar metrics enforce 6-item cap, 2-per-column layout, persistence, and pinned-capsule gating") {
+    run("Full-screen toolbar metrics enforce 8-item cap, 2-per-column layout, persistence, and pinned-capsule gating") {
         // Default selection (when nothing was saved yet) uses 4 metrics -> 2 columns of 2.
         let defaults = FullScreenToolbarMetricsConfig(rawValues: nil)
         try check(defaults.enabled == FullScreenToolbarMetricsConfig.defaultEnabled
@@ -97,21 +97,25 @@ func runFullScreenToolbarRevealChecks() {
         try check(empty.enabled.isEmpty && empty.columns.isEmpty && empty.canEnableMore && !empty.isDefault,
                   "Explicitly cleared toolbar metrics did not stay empty")
 
-        // Unknown keys, duplicates, and >6 entries normalize deterministically into canonical order capped at 6.
+        // Unknown keys and duplicates normalize deterministically into canonical order up to 8 metrics (4 columns of 2).
         let noisy = FullScreenToolbarMetricsConfig(rawValues: [
             "resolution", "unknownMetric", "latency", "latency", "transport", "loss", "traffic", "frameRate", "duration", "sessionTraffic"
         ])
-        try check(noisy.enabled.count == 6
-                  && noisy.enabled == [.latency, .frameRate, .traffic, .loss, .duration, .transport]
-                  && noisy.columns == [[.latency, .frameRate], [.traffic, .loss], [.duration, .transport]]
+        try check(noisy.enabled.count == 8
+                  && noisy.enabled == [.latency, .frameRate, .traffic, .loss, .duration, .transport, .sessionTraffic, .resolution]
+                  && noisy.columns == [
+                      [.latency, .frameRate], [.traffic, .loss], [.duration, .transport], [.sessionTraffic, .resolution]
+                  ]
                   && !noisy.canEnableMore,
-                  "Noisy persisted toolbar metrics did not normalize and cap at 6")
+                  "Noisy persisted toolbar metrics did not normalize into 8 items across 4 columns")
         try check(FullScreenToolbarMetricsConfig(rawValues: noisy.rawValues) == noisy,
                   "Toolbar metrics rawValues did not round-trip")
 
-        // Interactive toggling: 1..6 chunk into 2-per-column, 7th enable is rejected, disabling frees a slot.
+        // Interactive toggling: 1..8 chunk into 2-per-column (up to 4 columns); disabling frees a slot.
         var config = FullScreenToolbarMetricsConfig(enabled: [])
-        let sequence: [FullScreenToolbarMetric] = [.resolution, .latency, .sessionTraffic, .loss, .frameRate, .traffic]
+        let sequence: [FullScreenToolbarMetric] = [
+            .resolution, .latency, .sessionTraffic, .loss, .frameRate, .traffic, .duration, .transport
+        ]
         for (index, metric) in sequence.enumerated() {
             try check(config.setEnabled(metric, true), "Failed to enable metric \(index + 1)")
             let count = index + 1
@@ -121,10 +125,12 @@ func runFullScreenToolbarRevealChecks() {
                       && config.columns.flatMap { $0 } == config.enabled,
                       "Column grouping broke for count \(count): \(config.columns)")
         }
-        try check(!config.canEnableMore && !config.setEnabled(.duration, true) && !config.isEnabled(.duration),
-                  "Enabling a 7th metric was not rejected")
-        try check(config.setEnabled(.loss, false) && config.canEnableMore && config.setEnabled(.duration, true) && config.isEnabled(.duration),
-                  "Disabling a metric did not free a slot for another metric")
+        try check(!config.canEnableMore && config.setEnabled(.duration, true) && config.enabled.count == 8,
+                  "Full 8-metric configuration did not report full capacity cleanly")
+        try check(config.setEnabled(.loss, false) && config.canEnableMore && config.enabled.count == 7
+                  && config.columns.count == 4 && config.columns.last?.count == 1
+                  && config.setEnabled(.loss, true) && !config.canEnableMore && config.enabled.count == 8,
+                  "Disabling and re-enabling a metric did not update columns cleanly")
         config.resetToDefault()
         try check(config == defaults, "resetToDefault did not restore default toolbar metrics")
 

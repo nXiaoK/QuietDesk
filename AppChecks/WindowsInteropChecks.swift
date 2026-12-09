@@ -1282,6 +1282,7 @@ private final class MacHost: @unchecked Sendable {
         var closed: String?
         var failures: [String] = []
         var receiverLimit: Int?
+        var maxAdmittedWindow = 0
         var waiting = Set<UInt32>()
         var sequence: UInt32 = 0
         var next = 0
@@ -1510,8 +1511,10 @@ private final class MacHost: @unchecked Sendable {
     private func produceFrame(recovery: Bool = false) {
         if fec != nil && !recovery { return }
         state.update { state in
+            let limit = VideoFrameFlow.maximumOutstandingFrames(for: state.applied.settings, receiverLimit: state.receiverLimit)
             guard state.streaming, !state.paused, state.prepared == recovery, let media = state.media,
-                  state.waiting.count < VideoFrameFlow.maximumOutstandingFrames(for: state.applied.settings, receiverLimit: state.receiverLimit) else { return }
+                  state.waiting.count < limit else { return }
+            state.maxAdmittedWindow = max(state.maxAdmittedWindow, limit)
             if recovery { state.next = 0 }
             let recording = state.selectedDisplay == SyntheticDisplays.external.id ? externalPackets : packets
             let source = recording[state.next]
@@ -3538,21 +3541,71 @@ private struct WindowsInteropChecks {
         }
 
         func verifyWindowsViewerWindow(_ host: MacHost, _ probe: Probe, expected: Int, onWindowVerified: () -> Void = {}) throws {
+            try verifyWindowsViewerWindow(host, probe, expected: expected...expected, onWindowVerified: onWindowVerified)
+        }
+
+        func verifyWindowsViewerWindow(_ host: MacHost, _ probe: Probe, expected: ClosedRange<Int>, onWindowVerified: () -> Void = {}) throws {
+            host.state.update { $0.maxAdmittedWindow = 0 }
             try probe.send(["command": "holdAcknowledgements", "hold": true])
-            let snapshot = host.state.get()
-            let window = VideoFrameFlow.maximumOutstandingFrames(for: snapshot.applied.settings, receiverLimit: snapshot.receiverLimit)
-            try require(window == expected, "The Mac selected \(window) credits with the Rust receiver, expected \(expected)")
-            let sequences = try (0..<window).map { _ -> UInt32 in
-                let frame = try probe.next("frame") { $0["held"] as? Bool == true }
-                guard let sequence = frame["sequence"] as? UInt32 else { throw Failure("Held frame omitted its sequence") }
-                return sequence
+            func activeWindow(from state: MacHost.State) -> Int {
+                VideoFrameFlow.maximumOutstandingFrames(for: state.applied.settings, receiverLimit: state.receiverLimit)
             }
-            // Even though the pump has had time to produce more frames, only the held pictures
-            // may be outstanding until the platform returns their actual receipts.
-            usleep(100_000)
-            let frames = probe.all("frame")
-            try require(frames.filter { $0["held"] as? Bool == true }.count == sequences.count
-                        && host.state.get().waiting == Set(sequences), "The host exceeded or prematurely released its decode window")
+            let initialWindow = activeWindow(from: host.state.get())
+            try require(expected.contains(initialWindow),
+                        "The Mac selected \(initialWindow) credits with the Rust receiver, expected \(expected)")
+            var sequences: [UInt32] = []
+            var frames: [[String: Any]] = []
+            var finalState = host.state.get()
+            var finalWindow = initialWindow
+            var finalPeak = initialWindow
+            let deadline = SessionClock.uptime + 12
+            while true {
+                let state = host.state.get()
+                let currentWindow = activeWindow(from: state)
+                let currentPeak = max(initialWindow, currentWindow, state.maxAdmittedWindow)
+                try require(expected.contains(currentWindow) && expected.contains(currentPeak),
+                            "The Mac moved outside the expected decode window (active=\(currentWindow), peak=\(currentPeak), expected=\(expected))")
+                let heldEvents = probe.all("frame").filter { $0["held"] as? Bool == true }
+                if heldEvents.count > sequences.count {
+                    for event in heldEvents[sequences.count...] {
+                        guard let sequence = event["sequence"] as? UInt32 else { throw Failure("Held frame omitted its sequence") }
+                        sequences.append(sequence)
+                    }
+                    continue
+                }
+                if sequences.count < currentWindow {
+                    guard SessionClock.uptime < deadline else {
+                        throw Failure("Timed out waiting for \(currentWindow) held frames (received \(sequences.count))")
+                    }
+                    usleep(2_000)
+                    continue
+                }
+                // Even though the pump has had time to produce more frames, only the held pictures
+                // may be outstanding until the platform returns their actual receipts. If live UDP
+                // delivery feedback legitimately widens the dynamic window during VM jitter, settle
+                // on the updated limit before checking that no excess frame was admitted.
+                usleep(100_000)
+                frames = probe.all("frame")
+                finalState = host.state.get()
+                finalWindow = activeWindow(from: finalState)
+                finalPeak = max(initialWindow, finalWindow, finalState.maxAdmittedWindow)
+                try require(expected.contains(finalWindow) && expected.contains(finalPeak),
+                            "The Mac moved outside the expected decode window (active=\(finalWindow), peak=\(finalPeak), expected=\(expected))")
+                if finalWindow > sequences.count || (finalState.waiting.count > sequences.count && finalState.waiting.count <= finalPeak) {
+                    guard SessionClock.uptime < deadline else {
+                        throw Failure("The negotiated decode window did not settle (active=\(finalWindow), peak=\(finalPeak), held=\(sequences.count), waiting=\(finalState.waiting.count))")
+                    }
+                    continue
+                }
+                break
+            }
+            let heldCount = frames.filter { $0["held"] as? Bool == true }.count
+            let uniqueSequences = Set(sequences)
+            try require(heldCount == sequences.count
+                        && uniqueSequences.count == sequences.count
+                        && finalState.waiting == uniqueSequences
+                        && sequences.count <= finalPeak,
+                        "The host exceeded or prematurely released its decode window (initial=\(initialWindow), active=\(finalWindow), peak=\(finalPeak), held=\(heldCount), collected=\(sequences.count), waiting=\(finalState.waiting.count))")
             onWindowVerified()
             try probe.send(["command": "holdAcknowledgements", "hold": false])
             for sequence in sequences { try probe.send(["command": "acknowledge", "sequence": Int(sequence)]) }
@@ -3579,11 +3632,11 @@ private struct WindowsInteropChecks {
                     }
                     route?.holdProbes(true)
                     defer { route?.holdProbes(false) }
-                    usleep(5_000)
+                    usleep(25_000)
                     guard let negotiated = host.state.get().receiverLimit, matchesLimit(negotiated) else {
                         throw Failure("The delayed UDP route lost its negotiated window: \(String(describing: host.state.get().receiverLimit))")
                     }
-                    try verifyWindowsViewerWindow(host, probe, expected: negotiated, onWindowVerified: { route?.holdProbes(false) })
+                    try verifyWindowsViewerWindow(host, probe, expected: window...maximum, onWindowVerified: { route?.holdProbes(false) })
                 }
             }
         }

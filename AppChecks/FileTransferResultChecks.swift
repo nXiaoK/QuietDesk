@@ -84,6 +84,25 @@ private struct FileTransferResultChecks {
             try check(first.id != second.id && value.title.contains("取消") && value.nextStep.contains("重新复制")
                       && !value.canOpenFolder, "Repeated results shared identity or cancellation invented an action")
         }
+        run("Passive connection clipboard status never pops up the floating clipboard activity card") {
+            let suppressed = [
+                "按需剪贴板已开启：连接与复制不自动写入远端，仅在粘贴时同步；文件确认后接收",
+                "双向剪贴板已开启：连接与复制不自动写入远端，仅在粘贴时同步；文件确认后接收",
+                "自动剪贴板已关闭",
+                "对端版本较旧，可使用手动文字同步",
+                ""
+            ]
+            for status in suppressed {
+                try check(!ClipboardActivityView.showsStatus(status: status, dismissedStatus: "",
+                                                             receivingFileID: nil, dismissedReceptionID: nil,
+                                                             keptInFolder: false),
+                          "Passive clipboard status unexpectedly popped up: \(status)")
+            }
+            try check(ClipboardActivityView.showsStatus(status: "正在等待剪贴板同步后粘贴…", dismissedStatus: "",
+                                                        receivingFileID: nil, dismissedReceptionID: nil,
+                                                        keptInFolder: false),
+                      "Active paste sync status was unexpectedly suppressed")
+        }
         runFileResultChecks()
         runFileApprovalChecks()
         runFileReceptionChecks()

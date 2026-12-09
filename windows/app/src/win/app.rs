@@ -1337,7 +1337,7 @@ pub(super) fn open_clipboard(role: Role, enabled: bool) -> Option<SessionClipboa
     use super::clipboard_storage::WindowsStorage;
 
     let exchange = Exchange::with_storage(role, storage_root().ok()?, enabled, true, Arc::new(WindowsStorage)).ok()?;
-    let owner = NativeClipboard::start(exchange.input.clone(), role == Role::Viewer).ok()?;
+    let owner = NativeClipboard::start(exchange.input.clone(), false).ok()?;
     Some(SessionClipboard::new(exchange, move |action| owner.action(action)))
 }
 

@@ -514,6 +514,7 @@ final class ClipboardSync {
     private let allowsOnDemandClipboard: Bool
     private let allowsPhysicalFilePaste: Bool
     private let deferFileOfferUntilPaste: Bool
+    private let syncOnlyOnPaste: Bool
     private let sourceGate = OnDemandSourceGate()
     private let fileRequests = ClipboardFileRequests()
     private var announcedFilePromise: ClipboardFilePromise?
@@ -556,6 +557,7 @@ final class ClipboardSync {
          allowsDecoupledFileTransfer: Bool = false, allowsOnDemandClipboard: Bool = false,
          deferFileOfferUntilPaste: Bool = false, allowsPhysicalFilePaste: Bool = false, usesFinderFilePaste: Bool = false,
          controllingRemote: Bool = false, handledChange: Int? = nil, syncInitialLocalClipboard: Bool = false,
+         syncOnlyOnPaste: Bool = false,
          pasteboard: ClipboardPasteboard? = nil, storage: URL? = nil,
          convertTIFF: @escaping (Data) -> Data? = { data in
              autoreleasepool { NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) }
@@ -569,6 +571,7 @@ final class ClipboardSync {
         self.allowsDecoupledFileTransfer = allowsDecoupledFileTransfer
         self.allowsOnDemandClipboard = allowsOnDemandClipboard
         self.allowsPhysicalFilePaste = allowsPhysicalFilePaste && allowsOnDemandClipboard && allowsFileSending
+        self.syncOnlyOnPaste = syncOnlyOnPaste
         self.usesFinderFilePaste = self.allowsPhysicalFilePaste && usesFinderFilePaste
         self.deferFileOfferUntilPaste = allowsOnDemandClipboard && (deferFileOfferUntilPaste || self.allowsPhysicalFilePaste)
         self.allowsAutomaticSending = allowsAutomaticSending
@@ -750,7 +753,7 @@ final class ClipboardSync {
             MainActor.assumeIsolated { self?.poll() }
         }
         if let timer { RunLoop.main.add(timer, forMode: .common) }
-        if observedChange != currentChange {
+        if !syncOnlyOnPaste, observedChange != currentChange {
             schedulePoll()
         }
     }
@@ -854,6 +857,16 @@ final class ClipboardSync {
         return result
     }
 
+    /// 远端内部触发复制或剪切后，放弃尚未粘贴的本机旧复制，避免后续粘贴覆盖远端刚复制的内容。
+    func discardPendingLocalCopy() {
+        guard running, controllingRemote else { return }
+        let change = pasteboard.changeCount
+        initialSeedChange = nil
+        pendingLocalChange = nil
+        if change != deferredLocalChange { observedChange = change }
+        forgetLocalCopy()
+    }
+
     /// 本机明确发起的复制（截取远端画面）在操作远端期间也照常发送。
     func sendLocalCopy() {
         guard running else { return }
@@ -930,20 +943,43 @@ final class ClipboardSync {
             return
         }
         guard !pasteboard.isSensitive else {
-            onStatus?("剪贴板内容已标记为敏感，未同步到对端")
+            if syncOnlyOnPaste {
+                initialSeedChange = nil
+                pendingLocalChange = nil
+                if currentChange != deferredLocalChange { observedChange = currentChange }
+            }
             completion(false)
+            onStatus?("剪贴板内容已标记为敏感，未同步到对端")
             return
         }
         if isOtherSessionCopy {
+            if syncOnlyOnPaste {
+                initialSeedChange = nil
+                pendingLocalChange = nil
+                if currentChange != deferredLocalChange { observedChange = currentChange }
+            }
             forgetLocalCopy()
             completion(controllingRemote)
             return
         }
         if imageApplication != nil { waiters.append(completion); return }
         let change = pasteboard.changeCount
-        if change == sharedChange { completion(true); return }
+        if change == sharedChange {
+            if syncOnlyOnPaste {
+                initialSeedChange = nil
+                pendingLocalChange = nil
+                if change != deferredLocalChange { observedChange = change }
+            }
+            completion(true)
+            return
+        }
         if allowsPhysicalFilePaste, pasteboard.inspectCurrentKind() == .files {
             guard !pasteboard.isRelayedFromOtherDevice, staleFileChange != change, receivingFileChange == nil else {
+                if syncOnlyOnPaste, pasteboard.isRelayedFromOtherDevice || staleFileChange == change {
+                    initialSeedChange = nil
+                    pendingLocalChange = nil
+                    if change != deferredLocalChange { observedChange = change }
+                }
                 completion(false)
                 return
             }
@@ -961,11 +997,21 @@ final class ClipboardSync {
                 return
             }
             if pasteboard.isRelayedFromOtherDevice {
+                if syncOnlyOnPaste {
+                    initialSeedChange = nil
+                    pendingLocalChange = nil
+                    if change != deferredLocalChange { observedChange = change }
+                }
                 completion(false)
                 onStatus?("剪贴板文件来自系统通用剪贴板（接力），已跳过 QuietDesk 文件回传")
                 return
             }
             guard staleFileChange != change else {
+                if syncOnlyOnPaste {
+                    initialSeedChange = nil
+                    pendingLocalChange = nil
+                    if change != deferredLocalChange { observedChange = change }
+                }
                 onDiagnostic?(.staleFilesSuppressed)
                 completion(false)
                 onStatus?("此文件复制早于远端请求，请在本机重新复制后再粘贴")
@@ -1033,7 +1079,38 @@ final class ClipboardSync {
             skipChangesWhileControlling()
             guard pendingLocalChange != nil else { return }
         }
+        if syncOnlyOnPaste {
+            observeLocalChangeWithoutSync()
+            return
+        }
         sendLocalCopy()
+    }
+
+    /// 仅粘贴同步模式下只跟踪系统接力与本会话标记，不读取剪贴板内容，也不向对端主动发送或通告。
+    private func observeLocalChangeWithoutSync() {
+        let change = pasteboard.changeCount
+        if initialSeedChange != nil, initialSeedChange != change { initialSeedChange = nil }
+        if pendingLocalChange != nil, pendingLocalChange != change { pendingLocalChange = nil }
+        guard change != observedChange, change != deferredLocalChange else { return }
+        if pasteboard.isRelayedFromOtherDevice {
+            if trackedRemoteManifest != nil {
+                trackedRemoteManifest?.change = change
+            }
+            if receivingFileChange != nil, receivingFileChange == observedChange {
+                receivingFileChange = change
+            }
+            initialSeedChange = nil
+            pendingLocalChange = nil
+            observedChange = change
+            forgetLocalCopy()
+            return
+        }
+        if hasSharedState, pasteboard.hasContentMarker,
+           let marker = pasteboard.contentMarker, marker.hasPrefix(session.uuidString + ":") {
+            sharedChange = change
+            observedChange = change
+            lastSharedMarker = marker
+        }
     }
 
     private func skipChangesWhileControlling() {
@@ -1176,6 +1253,9 @@ final class ClipboardSync {
     }
 
     private func publishManifest(kind: ClipboardManifestKind, change: Int, completion: ((Bool) -> Void)? = nil) {
+        initialSeedChange = nil
+        pendingLocalChange = nil
+        if change != deferredLocalChange { observedChange = change }
         let token = UUID()
         localOnDemandCopy = LocalOnDemandCopy(
             token: token,

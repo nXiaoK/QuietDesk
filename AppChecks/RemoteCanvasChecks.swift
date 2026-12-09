@@ -933,6 +933,60 @@ private struct RemoteCanvasChecks {
             try require(pastes == 1 && inputs.isEmpty, "A held paste leaked its repeat or release to the remote")
         }
 
+        run("Remote copy/cut notifications and Windows/Linux Ctrl+V paste interception match host platform") {
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = canvas
+            canvas.canControl = true
+            canvas.synchronizesClipboard = true
+            try require(window.makeFirstResponder(canvas), "Canvas did not take fixture focus")
+            var holds = true, pastes: [RemoteInput] = [], copyOrCuts = 0, inputs: [RemoteInput] = []
+            canvas.holdsPaste = { holds }
+            canvas.onPaste = { pastes.append($0) }
+            canvas.onRemoteCopyOrCut = { copyOrCuts += 1 }
+            canvas.onInput = { inputs.append($0) }
+            @MainActor func key(_ type: NSEvent.EventType, code: UInt16, chars: String,
+                                flags: NSEvent.ModifierFlags, repeating: Bool = false) throws -> NSEvent {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                    isARepeat: repeating, keyCode: code) else { throw CanvasCheckFailure("Could not create keyboard event") }
+                return event
+            }
+
+            // macOS host: ⌘C / ⌘X notify copy/cut while still forwarding keystrokes; Ctrl+V is forwarded normally.
+            canvas.keyDown(with: try key(.keyDown, code: 8, chars: "c", flags: [.command]))
+            canvas.keyDown(with: try key(.keyDown, code: 7, chars: "x", flags: [.command]))
+            canvas.keyDown(with: try key(.keyDown, code: 9, chars: "v", flags: [.control]))
+            try require(copyOrCuts == 2 && pastes.isEmpty && inputs.map(\.keyCode) == [8, 7, 9],
+                        "macOS host copy/cut or Ctrl+V routing did not match expected behavior")
+
+            // Windows/Linux host: Ctrl+V / Ctrl+Shift+V intercept paste; ⌘V passes through; Ctrl+C/Ctrl+X notify copy/cut.
+            inputs.removeAll(); pastes.removeAll(); copyOrCuts = 0
+            canvas.remoteHostUsesControlPaste = true
+            canvas.keyDown(with: try key(.keyDown, code: 9, chars: "v", flags: [.command]))
+            try require(pastes.isEmpty && inputs.map(\.keyCode) == [9],
+                        "Windows/Linux host intercepted ⌘V instead of Ctrl+V")
+            inputs.removeAll()
+            canvas.keyDown(with: try key(.keyDown, code: 9, chars: "v", flags: [.control]))
+            canvas.keyDown(with: try key(.keyDown, code: 9, chars: "v", flags: [.control], repeating: true))
+            canvas.keyUp(with: try key(.keyUp, code: 9, chars: "v", flags: [.control]))
+            try require(pastes.count == 1 && pastes[0].keyCode == 9 && inputs.isEmpty,
+                        "Windows/Linux host did not intercept held Ctrl+V cleanly")
+            canvas.keyDown(with: try key(.keyDown, code: 8, chars: "c", flags: [.control]))
+            canvas.keyDown(with: try key(.keyDown, code: 8, chars: "c", flags: [.control, .shift]))
+            canvas.keyDown(with: try key(.keyDown, code: 7, chars: "x", flags: [.control]))
+            try require(copyOrCuts == 3 && inputs.map(\.keyCode) == [8, 8, 7],
+                        "Windows/Linux host Ctrl+C/Ctrl+Shift+C/Ctrl+X did not notify copy/cut while forwarding")
+            holds = false
+            inputs.removeAll(); pastes.removeAll()
+            canvas.keyDown(with: try key(.keyDown, code: 9, chars: "v", flags: [.control]))
+            canvas.keyUp(with: try key(.keyUp, code: 9, chars: "v", flags: [.control]))
+            try require(pastes.isEmpty && inputs.map(\.kind) == [.keyDown, .keyUp],
+                        "Unheld Ctrl+V did not forward as ordinary keys on Windows/Linux host")
+        }
+
         run("Preparing media keeps temporary legacy video live until the new stream commits") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             let legacyDecoder = CanvasDecoderProbe(), mediaDecoder = CanvasDecoderProbe()

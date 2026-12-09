@@ -1598,6 +1598,7 @@ final class DeskModel: ObservableObject, Identifiable {
             self?.peer?.close(message, retryable: true)
         }
         canvas.holdsPaste = { [weak self] in self?.clipboardSync?.holdsPaste == true }
+        canvas.onRemoteCopyOrCut = { [weak self] in self?.clipboardSync?.discardPendingLocalCopy() }
         canvas.onPaste = { [weak self] input in
             guard let self, let peer = self.peer, self.connected else { return }
             self.recordSessionActivity()
@@ -8039,6 +8040,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.retryBackoff.reset()
             }
             supportsClipboard = hello.clipboardSync == true
+            canvas.remoteHostUsesControlPaste = hello.hostPlatform == "windows"
+                || hello.hostPlatform == "linux"
+                || hello.hostPlatform == "android"
+                || (hello.hostPlatform == nil && hello.physicalFilePasteV1 == true)
             if supportsClipboard {
                 clipboardSession = UUID()
                 try sendClipboardPreference(to: peer)
@@ -10318,6 +10323,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 usesFinderFilePaste: remoteProvidesFileRootNames,
                 controllingRemote: clipboardControlsRemote, handledChange: clipboardHandledChange,
                 syncInitialLocalClipboard: mode == .viewer && clipboardHandledChange == nil,
+                syncOnlyOnPaste: mode == .viewer,
                 policy: policy, sessionAuthorized: clipboardSessionAuthorization) { [weak peer, weak channel] message in
                     if let channel { channel.sendReliableData(message) }
                     else { peer?.send(message) }
@@ -10370,7 +10376,11 @@ final class DeskModel: ObservableObject, Identifiable {
                 prompt.present()
             }
             if remoteOnDemandClipboard {
-                clipboardStatus = "按需剪贴板已开启：文字和图片仅在按 ⌘V 或右键粘贴时拉取，复制不占流量；文件确认后接收"
+                clipboardStatus = mode == .viewer
+                    ? "按需剪贴板已开启：连接与复制不自动写入远端，仅在粘贴时同步；文件确认后接收"
+                    : "按需剪贴板已开启：文字和图片仅在粘贴时按需同步，复制不占流量；文件确认后接收"
+            } else if mode == .viewer {
+                clipboardStatus = "双向剪贴板已开启：连接与复制不自动写入远端，仅在粘贴时同步；文件确认后接收"
             } else {
                 clipboardStatus = remoteClipboardFocusAware
                     ? "双向剪贴板已开启：控制端复制后切回 QuietDesk 时发送，操作远端期间的复制粘贴留在远端；远端在释放控制后发送；文件确认后接收"
@@ -10972,6 +10982,7 @@ final class DeskModel: ObservableObject, Identifiable {
         receivedFilesKeptInFolder = false
         fileTransferNotice = nil
         canvas.synchronizesClipboard = false
+        canvas.remoteHostUsesControlPaste = false
         supportsClipboard = false
         remoteClipboardEnabled = false
         remoteFileApproval = false

@@ -487,12 +487,10 @@ struct DeskView: View {
     /// 接收进度约每 0.5 秒更新状态；按 × 收起的是这次接收，结束后的结果仍会显示。
     static func showsClipboardActivity(status: String, dismissedStatus: String, receivingFileID: UUID?,
                                        dismissedReceptionID: UUID?, keptInFolder: Bool) -> Bool {
-        if keptInFolder { return true }
-        if let receivingFileID, receivingFileID == dismissedReceptionID { return false }
-        return !status.isEmpty && status != dismissedStatus
-            && !status.hasPrefix("双向剪贴板已开启")
-            && !status.hasPrefix("自动剪贴板已关闭")
-            && !status.hasPrefix("对端版本较旧")
+        ClipboardActivityView.showsStatus(status: status, dismissedStatus: dismissedStatus,
+                                          receivingFileID: receivingFileID,
+                                          dismissedReceptionID: dismissedReceptionID,
+                                          keptInFolder: keptInFolder)
     }
 
     var body: some View {

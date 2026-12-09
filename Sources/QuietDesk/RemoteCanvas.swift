@@ -736,8 +736,11 @@ final class RemoteCanvas: NSView {
     var onInput: ((RemoteInput) -> Void)?
     var onUserActivity: (() -> Void)?
     var onPaste: ((RemoteInput) -> Void)?
+    var onRemoteCopyOrCut: (() -> Void)?
     var synchronizesClipboard = false
-    /// false 时 ⌘V 不等剪贴板，按普通按键送到远端。
+    /// Windows / Linux / Android 被控端以 Ctrl+V / Ctrl+C / Ctrl+X 为粘贴和复制快捷键。
+    var remoteHostUsesControlPaste = false
+    /// false 时粘贴快捷键不等剪贴板，按普通按键送到远端。
     var holdsPaste: (() -> Bool)?
     private(set) var interactionRevision: UInt64 = 0
     var onRelease: (() -> Void)?
@@ -1450,6 +1453,7 @@ final class RemoteCanvas: NSView {
         shortcutSessionActive = false
         releaseControl()
         canControl = false
+        remoteHostUsesControlPaste = false
         mediaReceiverID = nil
         displayStream = nil
         annotationDeclaration = nil
@@ -1956,6 +1960,22 @@ final class RemoteCanvas: NSView {
         onInput?(input)
     }
 
+    private func isRemotePasteShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard keyCode == 9 else { return false }
+        if remoteHostUsesControlPaste {
+            return modifiers.contains(.control) && !modifiers.contains(.command) && !modifiers.contains(.option)
+        }
+        return modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option)
+    }
+
+    private func isRemoteCopyOrCutShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard keyCode == 8 || keyCode == 7 else { return false }
+        if remoteHostUsesControlPaste {
+            return modifiers.contains(.control) && !modifiers.contains(.command) && !modifiers.contains(.option)
+        }
+        return modifiers.contains(.command) && !modifiers.contains(.control) && !modifiers.contains(.option) && !modifiers.contains(.shift)
+    }
+
     override func keyDown(with event: NSEvent) {
         onUserActivity?()
         if !event.isARepeat { interactionRevision &+= 1 }
@@ -1975,8 +1995,8 @@ final class RemoteCanvas: NSView {
             if !event.isARepeat { onCaptureFrame?() }
             return
         }
-        if synchronizesClipboard, event.keyCode == 9, modifiers.contains(.command),
-           !modifiers.contains(.control), !modifiers.contains(.option), window?.firstResponder === self,
+        if synchronizesClipboard, isRemotePasteShortcut(keyCode: event.keyCode, modifiers: modifiers),
+           window?.firstResponder === self,
            localShortcutKeys.contains(9) || (!event.isARepeat && holdsPaste?() != false) {
             localShortcutKeys.insert(9)
             if !event.isARepeat {
@@ -1986,6 +2006,10 @@ final class RemoteCanvas: NSView {
                 onPaste?(input)
             }
             return
+        }
+        if synchronizesClipboard, isRemoteCopyOrCutShortcut(keyCode: event.keyCode, modifiers: modifiers),
+           window?.firstResponder === self, !event.isARepeat {
+            onRemoteCopyOrCut?()
         }
         if usesCapsLockActions && event.keyCode == 57 { return }
         keyboard(event, .keyDown)

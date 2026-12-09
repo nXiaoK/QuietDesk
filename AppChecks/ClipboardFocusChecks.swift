@@ -3018,6 +3018,163 @@ private struct ClipboardFocusChecks {
             }
         }
 
+        run("Paste-only viewer never syncs on connect or local copy, syncs on paste, and respects remote copy/cut") { folder in
+            @MainActor func makePasteOnlyPair(
+                name: String,
+                viewerPB: MemoryPasteboard,
+                hostPB: MemoryPasteboard,
+                controllingAtInit: Bool = false,
+                onDemand: Bool = true,
+                physicalFilePaste: Bool = false
+            ) -> (viewer: ClipboardSync, host: ClipboardSync, viewerMsgs: ChannelSafeBox<[MessageKind]>, hostMsgs: ChannelSafeBox<[MessageKind]>) {
+                let session = UUID()
+                let viewerMsgs = ChannelSafeBox<[MessageKind]>([])
+                let hostMsgs = ChannelSafeBox<[MessageKind]>([])
+                var viewerSync: ClipboardSync!
+                var hostSync: ClipboardSync!
+                viewerSync = ClipboardSync(
+                    session: session,
+                    allowsFileSending: true,
+                    allowsAutomaticSending: true,
+                    allowsChunkWindow: true,
+                    allowsDecoupledFileTransfer: true,
+                    allowsOnDemandClipboard: onDemand,
+                    deferFileOfferUntilPaste: onDemand,
+                    allowsPhysicalFilePaste: physicalFilePaste,
+                    controllingRemote: controllingAtInit,
+                    syncInitialLocalClipboard: true,
+                    syncOnlyOnPaste: true,
+                    pasteboard: viewerPB,
+                    storage: folder.appendingPathComponent("\(name)-viewer"),
+                    convertTIFF: { $0 },
+                    validatePNG: { !$0.isEmpty }
+                ) { msg in
+                    viewerMsgs.append(msg.kind)
+                    DispatchQueue.main.async { hostSync?.receive(msg) }
+                }
+                hostSync = ClipboardSync(
+                    session: session,
+                    allowsFileSending: true,
+                    allowsAutomaticSending: false,
+                    allowsChunkWindow: true,
+                    allowsDecoupledFileTransfer: true,
+                    allowsOnDemandClipboard: onDemand,
+                    deferFileOfferUntilPaste: false,
+                    allowsPhysicalFilePaste: physicalFilePaste,
+                    syncInitialLocalClipboard: false,
+                    syncOnlyOnPaste: false,
+                    pasteboard: hostPB,
+                    storage: folder.appendingPathComponent("\(name)-host"),
+                    validatePNG: { !$0.isEmpty }
+                ) { msg in
+                    hostMsgs.append(msg.kind)
+                    DispatchQueue.main.async { viewerSync?.receive(msg) }
+                }
+                return (viewerSync, hostSync, viewerMsgs, hostMsgs)
+            }
+
+            // 1. Connect with pre-existing text, copy again locally, toggle focus -> host pasteboard stays untouched until paste.
+            do {
+                let viewerPB = MemoryPasteboard()
+                let hostPB = MemoryPasteboard()
+                viewerPB.copy(.text(Data("copied-before-connect".utf8)))
+                hostPB.copy(.text(Data("host-original".utf8)))
+                let p = makePasteOnlyPair(name: "text", viewerPB: viewerPB, hostPB: hostPB)
+                defer { p.viewer.stop(); p.host.stop() }
+
+                pump(for: 0.4)
+                try require(viewerPB.reads == 0 && p.viewerMsgs.snapshot().isEmpty && hostPB.writes == 0 && hostPB.copiedText == "host-original",
+                            "Paste-only viewer synced or read clipboard upon connect")
+
+                viewerPB.copy(.text(Data("copied-during-session".utf8)))
+                p.viewer.setAutomaticSendingAllowed(true)
+                pump(for: 0.4)
+                p.viewer.setControllingRemote(true)
+                pump(for: 0.4)
+                try require(viewerPB.reads == 0 && p.viewerMsgs.snapshot().isEmpty && hostPB.writes == 0 && p.viewer.holdsPaste,
+                            "Paste-only viewer synced on local copy or focus gain before paste")
+
+                var pasteReady: Bool?
+                p.viewer.prepareForPaste { pasteReady = $0 }
+                try eventually("Paste-only viewer did not sync text when paste was triggered") { pasteReady == true }
+                try require(hostPB.copiedText == "copied-during-session" && !p.viewer.holdsPaste,
+                            "Host did not receive pasted text or viewer stayed held after paste")
+
+                // Second paste without a new local copy passes straight through without sending again.
+                let msgCountAfterFirstPaste = p.viewerMsgs.snapshot().count
+                var secondPaste: Bool?
+                p.viewer.prepareForPaste { secondPaste = $0 }
+                try require(secondPaste == true && p.viewerMsgs.snapshot().count == msgCountAfterFirstPaste,
+                            "Repeated paste resent already-synced clipboard")
+            }
+
+            // 2. Copying inside remote canvas (⌘C/⌘X / Ctrl+C/Ctrl+X) discards unpasted local copy so remote paste is not clobbered.
+            do {
+                let viewerPB = MemoryPasteboard()
+                let hostPB = MemoryPasteboard()
+                viewerPB.copy(.text(Data("stale-local".utf8)))
+                hostPB.copy(.text(Data("fresh-remote".utf8)))
+                let p = makePasteOnlyPair(name: "remote-copy", viewerPB: viewerPB, hostPB: hostPB, controllingAtInit: true)
+                defer { p.viewer.stop(); p.host.stop() }
+
+                try require(p.viewer.holdsPaste, "Pending pre-connect local copy should hold paste before remote copy")
+                p.viewer.discardPendingLocalCopy()
+                try require(!p.viewer.holdsPaste, "Remote copy/cut did not discard pending local copy")
+                var pastePassThrough: Bool?
+                p.viewer.prepareForPaste { pastePassThrough = $0 }
+                pump(for: 0.1)
+                try require(pastePassThrough == true && p.viewerMsgs.snapshot().isEmpty && hostPB.copiedText == "fresh-remote",
+                            "Paste after remote copy/cut clobbered remote clipboard")
+            }
+
+            // 3. Sensitive item copied during session blocks sync once and clears pending state so later remote pastes do not wedge.
+            do {
+                let viewerPB = MemoryPasteboard()
+                let hostPB = MemoryPasteboard()
+                hostPB.copy(.text(Data("host-kept".utf8)))
+                let p = makePasteOnlyPair(name: "sensitive", viewerPB: viewerPB, hostPB: hostPB)
+                defer { p.viewer.stop(); p.host.stop() }
+
+                viewerPB.copy(.text(Data("secret-token".utf8)))
+                viewerPB.isSensitive = true
+                p.viewer.setControllingRemote(true)
+                try require(p.viewer.holdsPaste, "Pending sensitive copy did not trigger paste check")
+                var statuses: [String] = []
+                p.viewer.onStatus = { statuses.append($0) }
+                var firstPaste: Bool?
+                p.viewer.prepareForPaste { firstPaste = $0 }
+                try require(firstPaste == false && !p.viewer.holdsPaste && viewerPB.reads == 0
+                            && p.viewerMsgs.snapshot().isEmpty && statuses.contains(where: { $0.contains("敏感") }),
+                            "Sensitive paste did not reject cleanly and release subsequent pastes")
+            }
+
+            // 4. Physical file paste (Mac viewer -> Windows host) stays silent on connect/copy and publishes manifest only on paste.
+            do {
+                let file = folder.appendingPathComponent("paste-only.txt")
+                try Data("payload".utf8).write(to: file)
+                let viewerPB = MemoryPasteboard()
+                let hostPB = MemoryPasteboard()
+                viewerPB.copy(.files([file]))
+                let p = makePasteOnlyPair(name: "win-files", viewerPB: viewerPB, hostPB: hostPB, physicalFilePaste: true)
+                defer { p.viewer.stop(); p.host.stop() }
+
+                pump(for: 0.4)
+                try require(p.viewerMsgs.snapshot().isEmpty && !hostPB.hasLazyItem,
+                            "Paste-only viewer published file manifest before paste")
+                p.viewer.setControllingRemote(true)
+                try require(p.viewer.holdsPaste, "Pending local file did not hold paste")
+                var manifestReady: Bool?
+                p.viewer.prepareForPaste { manifestReady = $0 }
+                try eventually("Paste did not publish file manifest for physical file paste") {
+                    manifestReady == true && hostPB.hasLazyItem && hostPB.lazyKind == .files
+                }
+                p.viewer.discardPendingLocalCopy()
+                try eventually("Remote copy/cut did not withdraw unused physical file manifest") {
+                    !p.viewer.holdsPaste && !hostPB.hasLazyItem
+                }
+            }
+        }
+
         print("\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

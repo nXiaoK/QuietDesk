@@ -421,6 +421,28 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var fullScreenStatusCompact = UserDefaults.standard.object(forKey: "fullScreenStatusCompact") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fullScreenStatusCompact, forKey: "fullScreenStatusCompact") }
     }
+    private static let fullScreenToolbarMetricsKey = "fullScreenToolbarMetrics"
+    private static let fullScreenToolbarMetricsChanged = Notification.Name("QuietDesk.fullScreenToolbarMetricsChanged")
+    private var fullScreenToolbarMetricsObservation: AnyCancellable?
+    @Published var fullScreenToolbarMetrics = FullScreenToolbarMetricsConfig(
+        rawValues: UserDefaults.standard.stringArray(forKey: DeskModel.fullScreenToolbarMetricsKey)
+    ) {
+        didSet {
+            guard oldValue != fullScreenToolbarMetrics else { return }
+            UserDefaults.standard.set(fullScreenToolbarMetrics.rawValues, forKey: Self.fullScreenToolbarMetricsKey)
+            NotificationCenter.default.post(name: Self.fullScreenToolbarMetricsChanged, object: self)
+        }
+    }
+    func setFullScreenToolbarMetric(_ metric: FullScreenToolbarMetric, enabled: Bool) {
+        var next = fullScreenToolbarMetrics
+        guard next.setEnabled(metric, enabled) else { return }
+        fullScreenToolbarMetrics = next
+    }
+    func resetFullScreenToolbarMetrics() {
+        var next = fullScreenToolbarMetrics
+        next.resetToDefault()
+        fullScreenToolbarMetrics = next
+    }
     // The vertical status starts from its bottom-right default; a position saved for the old single row
     // ("fullScreenStatusPosition") is left for older versions and not reused.
     private static let fullScreenStatusPositionKey = "fullScreenStatusPositionV2"
@@ -1590,6 +1612,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let self, let other = note.object as? DeskModel, other !== self,
                       self.relativeMouseSensitivity != other.relativeMouseSensitivity else { return }
                 self.relativeMouseSensitivity = other.relativeMouseSensitivity
+            }
+        fullScreenToolbarMetricsObservation = NotificationCenter.default.publisher(for: Self.fullScreenToolbarMetricsChanged)
+            .sink { [weak self] note in
+                guard let self, let other = note.object as? DeskModel, other !== self,
+                      self.fullScreenToolbarMetrics != other.fullScreenToolbarMetrics else { return }
+                self.fullScreenToolbarMetrics = other.fullScreenToolbarMetrics
             }
         canvas.onRelativeMouseCaptureChanged = { [weak self] captured in
             self?.relativeMouseCaptured = captured

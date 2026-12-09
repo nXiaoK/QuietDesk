@@ -264,6 +264,46 @@ private struct ToolbarRoutingFixture: View {
     }
 }
 
+private struct PinnedToolbarMetricsFixture: View {
+    @State private var position = 0.5
+    let canvas: RemoteCanvas
+    let size: CGSize
+    let config: FullScreenToolbarMetricsConfig
+    let canary: () -> Void
+    let measured: (CGRect) -> Void
+    let stripMeasured: (CGRect) -> Void
+
+    var body: some View {
+        CanvasView(canvas: canvas)
+            .overlay(alignment: .top) {
+                FullScreenToolbarDock(pinned: true, reduceTransparency: false, position: $position, measured: measured) {
+                    FullScreenToolbarButton(title: "退出全屏", symbol: "arrow.down.right.and.arrow.up.left", action: {})
+                    FullScreenToolbarDivider()
+                    FullScreenToolbarMetricsStrip(columns: config.columns, connected: true, disconnectedLabel: "未连接") { metric in
+                        switch metric {
+                        case .latency: Text("8 ms")
+                        case .frameRate: Text("60 fps")
+                        case .traffic: Text("12.4 Mbps")
+                        case .loss: Text("丢包 0.0%")
+                        case .duration: Text("05:12")
+                        case .transport: Text("直连 UDP")
+                        case .sessionTraffic: Text("累计 128 MB")
+                        case .resolution: Text("2560×1440")
+                        }
+                    }
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { stripMeasured($0) }
+                    FullScreenToolbarDivider()
+                    FullScreenToolbarButton(title: "断开", symbol: "stop.circle", destructive: true, action: {})
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                Button(action: canary) { Color.clear.frame(width: 20, height: 20).contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+            }
+            .frame(width: size.width, height: size.height)
+    }
+}
+
 @main
 private struct RemoteCanvasChecks {
     @MainActor
@@ -2200,6 +2240,38 @@ private struct RemoteCanvasChecks {
                     let afterwards = try click(x: bar.midX, fromTop: bar.midY)
                     try require(!controller.revealed && afterwards == pressed,
                                 "A toolbar that left still kept clicks from the remote picture: \(afterwards)")
+                }
+            }
+        }
+
+        if !activationOnly {
+            let size = CGSize(width: 1100, height: 420)
+            let canvas = RemoteCanvas(frame: NSRect(origin: .zero, size: size))
+            canvas.remoteSize = size
+            canvas.canControl = true
+            var inputs: [RemoteInput.Kind] = [], canary = 0, bar = CGRect.zero, strip = CGRect.zero
+            canvas.onInput = { inputs.append($0.kind) }
+            let six = FullScreenToolbarMetricsConfig(enabled: [.latency, .frameRate, .traffic, .loss, .duration, .transport])
+            let interaction = OffscreenInteraction(size: size, content: PinnedToolbarMetricsFixture(
+                canvas: canvas, size: size, config: six, canary: { canary += 1 },
+                measured: { bar = $0 }, stripMeasured: { strip = $0 }))
+            defer { interaction.close() }
+            let name = "Pinned toolbar with 6 integrated metrics keeps 36pt height and intercepts clicks on the metrics strip"
+            try? interaction.click(at: CGPoint(x: 10, y: 10))
+            if canary != 1 {
+                print("SKIP \(name): this session delivers no pointer events to an off-screen SwiftUI window")
+            } else {
+                run(name) {
+                    interaction.settle()
+                    try require(abs(bar.minY) < 1 && abs(bar.height - FullScreenToolbarReveal.toolbarHeight) < 1
+                                && strip.width > 120 && strip.height <= FullScreenToolbarReveal.toolbarHeight,
+                                "Integrated 6-metric toolbar broke toolbar height or strip geometry: bar=\(bar), strip=\(strip)")
+                    inputs.removeAll()
+                    try interaction.click(at: CGPoint(x: strip.midX, y: size.height - strip.midY))
+                    try require(inputs.isEmpty, "Clicking the integrated toolbar metrics leaked input to the remote picture: \(inputs)")
+                    inputs.removeAll()
+                    try interaction.click(at: CGPoint(x: strip.midX, y: size.height - (bar.maxY + 12)))
+                    try require(inputs == [.down, .up], "Picture below the integrated toolbar did not receive clicks: \(inputs)")
                 }
             }
         }

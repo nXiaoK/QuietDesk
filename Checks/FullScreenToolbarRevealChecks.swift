@@ -81,4 +81,69 @@ func runFullScreenToolbarRevealChecks() {
                   && Reveal.zone(x: centre, fromTop: 111, containerWidth: width, toolbarWidth: 900) == .elsewhere,
                   "A wide toolbar widened the edge or deepened the space below it")
     }
+
+    run("Full-screen toolbar metrics enforce 6-item cap, 2-per-column layout, persistence, and pinned-capsule gating") {
+        // Default selection (when nothing was saved yet) uses 4 metrics -> 2 columns of 2.
+        let defaults = FullScreenToolbarMetricsConfig(rawValues: nil)
+        try check(defaults.enabled == FullScreenToolbarMetricsConfig.defaultEnabled
+                  && defaults.enabled.count == 4
+                  && defaults.columns == [[.latency, .frameRate], [.traffic, .duration]]
+                  && defaults.canEnableMore
+                  && defaults.isDefault,
+                  "Default toolbar metrics config did not match expected 2x2 layout")
+
+        // Explicit empty persisted array stays empty rather than silently restoring defaults.
+        let empty = FullScreenToolbarMetricsConfig(rawValues: [])
+        try check(empty.enabled.isEmpty && empty.columns.isEmpty && empty.canEnableMore && !empty.isDefault,
+                  "Explicitly cleared toolbar metrics did not stay empty")
+
+        // Unknown keys, duplicates, and >6 entries normalize deterministically into canonical order capped at 6.
+        let noisy = FullScreenToolbarMetricsConfig(rawValues: [
+            "resolution", "unknownMetric", "latency", "latency", "transport", "loss", "traffic", "frameRate", "duration", "sessionTraffic"
+        ])
+        try check(noisy.enabled.count == 6
+                  && noisy.enabled == [.latency, .frameRate, .traffic, .loss, .duration, .transport]
+                  && noisy.columns == [[.latency, .frameRate], [.traffic, .loss], [.duration, .transport]]
+                  && !noisy.canEnableMore,
+                  "Noisy persisted toolbar metrics did not normalize and cap at 6")
+        try check(FullScreenToolbarMetricsConfig(rawValues: noisy.rawValues) == noisy,
+                  "Toolbar metrics rawValues did not round-trip")
+
+        // Interactive toggling: 1..6 chunk into 2-per-column, 7th enable is rejected, disabling frees a slot.
+        var config = FullScreenToolbarMetricsConfig(enabled: [])
+        let sequence: [FullScreenToolbarMetric] = [.resolution, .latency, .sessionTraffic, .loss, .frameRate, .traffic]
+        for (index, metric) in sequence.enumerated() {
+            try check(config.setEnabled(metric, true), "Failed to enable metric \(index + 1)")
+            let count = index + 1
+            let expectedCols = (count + 1) / 2
+            try check(config.enabled.count == count && config.columns.count == expectedCols
+                      && config.columns.allSatisfy { (1...2).contains($0.count) }
+                      && config.columns.flatMap { $0 } == config.enabled,
+                      "Column grouping broke for count \(count): \(config.columns)")
+        }
+        try check(!config.canEnableMore && !config.setEnabled(.duration, true) && !config.isEnabled(.duration),
+                  "Enabling a 7th metric was not rejected")
+        try check(config.setEnabled(.loss, false) && config.canEnableMore && config.setEnabled(.duration, true) && config.isEnabled(.duration),
+                  "Disabling a metric did not free a slot for another metric")
+        config.resetToDefault()
+        try check(config == defaults, "resetToDefault did not restore default toolbar metrics")
+
+        // Integration gate: only true when immersive + pinned + visible + statistics on + single-row capsule.
+        try check(FullScreenToolbarMetricsConfig.shouldIntegrateInToolbar(
+            immersive: true, toolbarPinned: true, toolbarVisible: true, showStatistics: true, compactStyle: true),
+            "Pinned full-screen toolbar with compact statistics did not integrate")
+        let negativeCases: [(Bool, Bool, Bool, Bool, Bool)] = [
+            (false, true, true, true, true),
+            (true, false, true, true, true),
+            (true, true, false, true, true),
+            (true, true, true, false, true),
+            (true, true, true, true, false),
+        ]
+        for (immersive, pinned, visible, stats, compact) in negativeCases {
+            try check(!FullScreenToolbarMetricsConfig.shouldIntegrateInToolbar(
+                immersive: immersive, toolbarPinned: pinned, toolbarVisible: visible,
+                showStatistics: stats, compactStyle: compact),
+                "Toolbar integration triggered unexpectedly for (\((immersive, pinned, visible, stats, compact)))")
+        }
+    }
 }

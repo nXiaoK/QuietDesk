@@ -1019,6 +1019,15 @@ struct DeskView: View {
         (fullScreenToolbarPinned ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
     }
     private var fullScreenToolbarVisible: Bool { fullScreenToolbar.isVisible(pinned: fullScreenToolbarPinned) }
+    private var integratesCompactFullScreenMetricsInToolbar: Bool {
+        FullScreenToolbarMetricsConfig.shouldIntegrateInToolbar(
+            immersive: immersive,
+            toolbarPinned: fullScreenToolbarPinned,
+            toolbarVisible: fullScreenToolbarVisible,
+            showStatistics: model.showFullScreenStatistics,
+            compactStyle: model.fullScreenStatusCompact
+        )
+    }
     /// The picture whose top edge brings the full-screen toolbar, while there is one.
     private var fullScreenToolbarCanvas: ObjectIdentifier? {
         immersive && model.fullScreenToolbarEnabled ? ObjectIdentifier(model.canvas) : nil
@@ -1152,7 +1161,7 @@ struct DeskView: View {
             if model.controlling && !immersive { Rectangle().strokeBorder(DeskPalette.accent, lineWidth: 1).allowsHitTesting(false) }
         }
         .overlay {
-            if immersive && model.showFullScreenStatistics {
+            if immersive && model.showFullScreenStatistics && !integratesCompactFullScreenMetricsInToolbar {
                 FullScreenStatusOverlay(
                     position: $model.fullScreenStatusPosition,
                     backgroundOpacity: model.fullScreenStatusBackgroundOpacity,
@@ -1222,6 +1231,24 @@ struct DeskView: View {
                                     model.sendDesktopAction(action)
                                 }
                                 .disabled(model.desktopActionUnavailableReason != nil)
+                            }
+                        }
+                    }
+                    if integratesCompactFullScreenMetricsInToolbar,
+                       !model.connected || !model.fullScreenToolbarMetrics.columns.isEmpty {
+                        FullScreenToolbarDivider()
+                        FullScreenToolbarMetricsPopoverButton(
+                            config: model.fullScreenToolbarMetrics,
+                            pinned: fullScreenToolbarPinned,
+                            connected: model.connected,
+                            disconnectedLabel: model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连…" : "未连接",
+                            onOpen: { model.releaseControlForLocalUI() },
+                            onClose: { model.resumeControlAfterLocalUI() },
+                            onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
+                            onReset: { model.resetFullScreenToolbarMetrics() }
+                        ) { metric in
+                            SessionMetricsContent {
+                                toolbarFullScreenMetricValue(metric)
                             }
                         }
                     }
@@ -1708,6 +1735,37 @@ struct DeskView: View {
         case "中继 TCP 兼容模式": return "中继 TCP 兼容"
         case "直连 UDP 视频（中继打洞）": return "直连 UDP"
         default: return model.mediaTransportStatus
+        }
+    }
+
+    @ViewBuilder
+    private func toolbarFullScreenMetricValue(_ metric: FullScreenToolbarMetric) -> some View {
+        switch metric {
+        case .latency:
+            Text(model.metrics.latency.isEmpty ? "— ms" : model.metrics.latency)
+        case .frameRate:
+            Text(model.metrics.frameRate)
+        case .traffic:
+            Text(model.metrics.traffic)
+        case .loss:
+            let label = model.mediaLoss.isEmpty ? "丢包 —" : model.mediaLoss
+            if model.mediaLossHigh {
+                Text(label).foregroundStyle(DeskPalette.coral)
+            } else {
+                Text(label)
+            }
+        case .duration:
+            if let since = model.connectedSince {
+                Text(since, style: .timer)
+            } else {
+                Text("—")
+            }
+        case .transport:
+            Text(shortTransportLabel.isEmpty ? "—" : shortTransportLabel)
+        case .sessionTraffic:
+            Text(model.metrics.sessionTraffic.isEmpty ? "累计 —" : "累计 \(model.metrics.sessionTraffic)")
+        case .resolution:
+            Text(model.resolution.isEmpty ? "—" : model.resolution.replacingOccurrences(of: " × ", with: "×"))
         }
     }
 

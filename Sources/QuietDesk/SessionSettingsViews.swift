@@ -959,6 +959,7 @@ struct SessionControlsView: View {
 
 private struct FullScreenStatusSettings: View {
     @ObservedObject var model: DeskModel
+    @AppStorage("fullScreenToolbarPinned") private var fullScreenToolbarPinned = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -975,6 +976,21 @@ private struct FullScreenStatusSettings: View {
                 .onChange(of: model.fullScreenStatusCompact) { _, _ in
                     model.fullScreenStatusPosition = nil
                 }
+            }
+            if model.fullScreenStatusCompact {
+                Divider()
+                FullScreenToolbarMetricPicker(
+                    config: model.fullScreenToolbarMetrics,
+                    pinned: fullScreenToolbarPinned,
+                    onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
+                    onReset: { model.resetFullScreenToolbarMetrics() }
+                )
+                Divider()
+            }
+            if model.fullScreenStatusCompact && fullScreenToolbarPinned {
+                Text("取消工具条置顶后生效的浮层样式")
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
             }
             HStack {
                 Text("背景透明度").foregroundStyle(DeskPalette.secondary)

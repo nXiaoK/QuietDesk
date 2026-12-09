@@ -223,6 +223,152 @@ struct FullScreenToolbarPinButton: View {
     }
 }
 
+/// Compact 2-rows-per-column live metrics strip integrated into the pinned full-screen top toolbar
+/// (up to 6 values across 3 columns, fitting within `FullScreenToolbarReveal.toolbarHeight`).
+struct FullScreenToolbarMetricsStrip<ItemView: View>: View {
+    let columns: [[FullScreenToolbarMetric]]
+    let connected: Bool
+    let disconnectedLabel: String
+    @ViewBuilder let itemView: (FullScreenToolbarMetric) -> ItemView
+
+    var body: some View {
+        Group {
+            if connected {
+                HStack(alignment: .center, spacing: 10) {
+                    ForEach(Array(columns.enumerated()), id: \.offset) { _, column in
+                        VStack(alignment: .leading, spacing: 1) {
+                            ForEach(column) { metric in
+                                itemView(metric)
+                            }
+                        }
+                    }
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(DeskPalette.ink)
+            } else {
+                Text(disconnectedLabel)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .foregroundStyle(DeskPalette.amber)
+            }
+        }
+        .padding(.horizontal, 7)
+        .frame(height: 28)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+struct FullScreenToolbarMetricPicker: View {
+    let config: FullScreenToolbarMetricsConfig
+    let pinned: Bool
+    let onToggle: (FullScreenToolbarMetric, Bool) -> Void
+    let onReset: () -> Void
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 8, alignment: .leading),
+        GridItem(.flexible(), spacing: 8, alignment: .leading)
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("工具栏实时指标")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Text("\(config.enabled.count)/\(FullScreenToolbarMetricsConfig.maximumVisibleCount)")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(config.canEnableMore ? DeskPalette.secondary : DeskPalette.accent)
+                Spacer(minLength: 4)
+                Button("恢复默认", action: onReset)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(config.isDefault ? DeskPalette.muted : DeskPalette.accent)
+                    .disabled(config.isDefault)
+            }
+            Text(pinned
+                 ? "已集成到置顶顶部工具条，每列显示 2 项，最多 6 项。"
+                 : "置顶全屏顶部工具条后集成显示，每列显示 2 项，最多 6 项。")
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 6) {
+                ForEach(FullScreenToolbarMetric.allCases) { metric in
+                    let isOn = config.isEnabled(metric)
+                    Toggle(isOn: Binding(
+                        get: { isOn },
+                        set: { onToggle(metric, $0) }
+                    )) {
+                        Text(metric.title)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(!isOn && !config.canEnableMore)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+    }
+}
+
+struct FullScreenToolbarMetricsPopoverButton<ItemView: View>: View {
+    let config: FullScreenToolbarMetricsConfig
+    let pinned: Bool
+    let connected: Bool
+    let disconnectedLabel: String
+    let onOpen: () -> Void
+    let onClose: () -> Void
+    let onToggle: (FullScreenToolbarMetric, Bool) -> Void
+    let onReset: () -> Void
+    @ViewBuilder let itemView: (FullScreenToolbarMetric) -> ItemView
+    @State private var isPresented = false
+    @State private var hovering = false
+    @FocusState private var keyboardFocused: Bool
+
+    var body: some View {
+        Button {
+            if !isPresented { onOpen() }
+            isPresented.toggle()
+        } label: {
+            FullScreenToolbarMetricsStrip(
+                columns: config.columns,
+                connected: connected,
+                disconnectedLabel: disconnectedLabel,
+                itemView: itemView
+            )
+            .background(isPresented ? DeskPalette.selection : hovering ? DeskPalette.insetBackground : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($keyboardFocused)
+        .overlay {
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(keyboardFocused ? DeskPalette.accent : .clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        }
+        .onHover { hovering = $0 }
+        .help("实时连接指标；点击自定义显示项（每列 2 项，最多 6 项）")
+        .accessibilityLabel("全屏工具条实时连接指标")
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            FullScreenToolbarMetricPicker(
+                config: config,
+                pinned: pinned,
+                onToggle: onToggle,
+                onReset: onReset
+            )
+            .padding(12)
+            .frame(width: 248)
+        }
+        .onChange(of: isPresented) { _, presented in
+            if !presented { onClose() }
+        }
+    }
+}
+
 extension View {
     /// Styles a `Menu` as an item of the full-screen toolbar.
     func fullScreenToolbarMenu() -> some View {

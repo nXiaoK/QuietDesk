@@ -202,7 +202,36 @@ private struct AccountExchangeChecks {
             try require(endpoint.ip == expected && Draft(ip: " \(address) ", port: " 5908 ") == .valid(endpoint),
                         "Public address or domain draft did not validate")
         }
-        print("PASS Public IPv4/IPv6 and domain publication draft validation")
+        try require(AccountPublicDirectEndpoint(ip: "198.18.0.42", port: 5908) == nil,
+                    "Literal Fake-IP address must stay rejected")
+        let interleaved = AccountPublicDirectEndpoint.selectResolvedTargets(
+            from: ["240e:3b7:1::1", "240e:3b7:1::1", "192.168.1.5", "93.184.216.34", "198.18.0.42", "240e:3b7:1::2", "1.1.1.1", "8.8.8.8"],
+            port: 15908, allowFakeIP: true)
+        try require(interleaved == [
+            .init(host: "93.184.216.34", port: 15908),
+            .init(host: "240e:3b7:1::1", port: 15908),
+            .init(host: "1.1.1.1", port: 15908),
+            .init(host: "240e:3b7:1::2", port: 15908),
+        ], "Dual-stack resolution did not deduplicate, interleave IPv4/IPv6, cap to 4, and prefer genuine public IPs: \(interleaved)")
+        let nat64 = AccountPublicDirectEndpoint.selectResolvedTargets(
+            from: ["64:ff9b::127.0.0.1", "64:ff9b::192.168.1.1", "64:ff9b::100.64.0.1", "64:ff9b::93.184.216.34"],
+            port: 15908, allowFakeIP: true)
+        try require(nat64.count == 1 && nat64[0].host.hasPrefix("64:ff9b::") && !nat64[0].isFakeIP,
+                    "NAT64 selection did not accept public embedded IPv4 while rejecting private embedded IPv4: \(nat64)")
+        let fakeFallback = AccountPublicDirectEndpoint.selectResolvedTargets(
+            from: ["fc00::1", "192.168.1.2", "198.18.0.42", "198.18.0.42"],
+            port: 15908, allowFakeIP: true)
+        try require(fakeFallback == [.init(host: "198.18.0.42", port: 15908, isFakeIP: true)],
+                    "Fake-IP fallback did not accept 198.18.0.0/15 for resolved domains: \(fakeFallback)")
+        let fakeRefused = AccountPublicDirectEndpoint.selectResolvedTargets(
+            from: ["198.18.0.42", "127.0.0.1", "10.0.0.1", "100.64.0.1", "fe80::1"],
+            port: 15908, allowFakeIP: false)
+        try require(fakeRefused.isEmpty, "Private or Fake-IP targets were accepted when Fake-IP fallback is disabled")
+        let privateOnly = AccountPublicDirectEndpoint.selectResolvedTargets(
+            from: ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "169.254.1.1", "::1", "fe80::1", "fc00::1", "2001:db8::1"],
+            port: 15908, allowFakeIP: true)
+        try require(privateOnly.isEmpty, "Private or reserved addresses were accepted during domain resolution: \(privateOnly)")
+        print("PASS Public IPv4/IPv6, dual-stack, NAT64, Fake-IP fallback and domain publication validation")
 
         try await checkExchange(allow: true)
         try await checkExchange(allow: false)

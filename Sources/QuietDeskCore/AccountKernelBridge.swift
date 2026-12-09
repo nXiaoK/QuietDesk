@@ -134,28 +134,171 @@ public struct AccountPublicDirectEndpoint: Encodable, Equatable, Sendable {
         }
     }
 
+    /// A concrete resolved dial target for a public direct endpoint.
+    public struct ResolvedTarget: Equatable, Hashable, Sendable {
+        public let host: String
+        public let port: UInt16
+        public let isFakeIP: Bool
+
+        public init(host: String, port: UInt16, isFakeIP: Bool = false) {
+            self.host = host
+            self.port = port
+            self.isFakeIP = isFakeIP
+        }
+    }
+
+    public static let maximumResolvedTargets = 4
+
+    /// Filters, validates, and interleaves candidate addresses returned by DNS for a public direct endpoint.
+    /// Genuine public IPv4/IPv6 addresses (including NAT64 64:ff9b::/96 wrapping a public IPv4) are preferred
+    /// and interleaved IPv4-first so dual-stack domains fall back cleanly across address families.
+    /// RFC 2544 Fake-IP addresses (198.18.0.0/15, used by local TUN proxies such as Clash/Surge) are accepted
+    /// only as a fallback for validated public domains when no genuine public address was returned.
+    public static func selectResolvedTargets(from rawAddresses: [String], port: UInt16, allowFakeIP: Bool) -> [ResolvedTarget] {
+        guard port > 0 else { return [] }
+        var ipv4: [ResolvedTarget] = []
+        var ipv6: [ResolvedTarget] = []
+        var fakeIPv4: [ResolvedTarget] = []
+        var seen: Set<String> = []
+        for raw in rawAddresses {
+            if let address = AccountPublicDirectEndpoint(ip: raw, port: port), Self.domain(address.ip) == nil {
+                guard seen.insert(address.ip).inserted else { continue }
+                if address.ip.contains(":") {
+                    ipv6.append(ResolvedTarget(host: address.ip, port: port))
+                } else {
+                    ipv4.append(ResolvedTarget(host: address.ip, port: port))
+                }
+            } else if let nat64 = Self.nat64PublicIPv6(raw, port: port) {
+                guard seen.insert(nat64).inserted else { continue }
+                ipv6.append(ResolvedTarget(host: nat64, port: port))
+            } else if allowFakeIP, let fake = Self.fakeIPv4(raw) {
+                guard seen.insert(fake).inserted else { continue }
+                fakeIPv4.append(ResolvedTarget(host: fake, port: port, isFakeIP: true))
+            }
+        }
+        if !ipv4.isEmpty || !ipv6.isEmpty {
+            var ordered: [ResolvedTarget] = []
+            let count = max(ipv4.count, ipv6.count)
+            for index in 0..<count {
+                if index < ipv4.count { ordered.append(ipv4[index]) }
+                if index < ipv6.count { ordered.append(ipv6[index]) }
+                if ordered.count >= Self.maximumResolvedTargets { break }
+            }
+            return Array(ordered.prefix(Self.maximumResolvedTargets))
+        }
+        return Array(fakeIPv4.prefix(2))
+    }
+
+    private static func fakeIPv4(_ raw: String) -> String? {
+        guard !raw.contains("%"), let address = IPv4Address(raw) else { return nil }
+        let bytes = Array(address.rawValue)
+        guard bytes[0] == 198, bytes[1] == 18 || bytes[1] == 19 else { return nil }
+        return address.debugDescription
+    }
+
+    /// Accepts RFC 6052 Well-Known Prefix `64:ff9b::/96` synthesized by DNS64/NAT64 networks only when
+    /// the embedded IPv4 address in the low 32 bits is itself a valid public IPv4 address.
+    private static func nat64PublicIPv6(_ raw: String, port: UInt16) -> String? {
+        guard !raw.contains("%"), let address = IPv6Address(raw) else { return nil }
+        let bytes = Array(address.rawValue)
+        guard bytes.count == 16,
+              bytes[0] == 0x00, bytes[1] == 0x64, bytes[2] == 0xff, bytes[3] == 0x9b,
+              bytes[4] == 0, bytes[5] == 0, bytes[6] == 0, bytes[7] == 0,
+              bytes[8] == 0, bytes[9] == 0, bytes[10] == 0, bytes[11] == 0,
+              let embedded = IPv4Address(Data(bytes[12..<16])),
+              AccountPublicDirectEndpoint(ip: embedded.debugDescription, port: port) != nil else { return nil }
+        return address.debugDescription
+    }
+
+    /// Resolves all dialable targets for this public direct endpoint within `timeout`.
+    /// Literals return immediately without DNS; domains return interleaved public IPv4/IPv6 targets
+    /// (or local TUN Fake-IP targets if no public IP was returned).
+    public func resolvedTargets(timeout: Duration = .seconds(3)) async -> [ResolvedTarget] {
+        guard let domain = Self.domain(ip) else {
+            return [ResolvedTarget(host: ip, port: port, isFakeIP: false)]
+        }
+        let port = port
+        let allowFakeIP = !domain.hasSuffix(".invalid")
+        let rawAddresses = await Self.lookupHostAddresses(domain, timeout: timeout)
+        return Self.selectResolvedTargets(from: rawAddresses, port: port, allowFakeIP: allowFakeIP)
+    }
+
+    private static func lookupHostAddresses(_ name: String, timeout: Duration) async -> [String] {
+        final class OnceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<[String], Never>?
+            private var finished = false
+            private var pending: [String]?
+
+            func attach(_ continuation: CheckedContinuation<[String], Never>) {
+                lock.lock()
+                if let pending {
+                    self.pending = nil
+                    lock.unlock()
+                    continuation.resume(returning: pending)
+                } else {
+                    self.continuation = continuation
+                    lock.unlock()
+                }
+            }
+
+            func finish(_ addresses: [String]) {
+                lock.lock()
+                guard !finished else { lock.unlock(); return }
+                finished = true
+                let continuation = self.continuation
+                self.continuation = nil
+                if continuation == nil { self.pending = addresses }
+                lock.unlock()
+                continuation?.resume(returning: addresses)
+            }
+        }
+        let box = OnceBox()
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            box.finish([])
+        }
+        Task.detached(priority: .userInitiated) {
+            var hints = addrinfo()
+            hints.ai_socktype = SOCK_STREAM
+            var list: UnsafeMutablePointer<addrinfo>?
+            guard getaddrinfo(name, nil, &hints, &list) == 0 else {
+                box.finish([])
+                return
+            }
+            defer { freeaddrinfo(list) }
+            var results: [String] = []
+            var entry = list
+            while let info = entry {
+                var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &text, socklen_t(text.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    results.append(String(cString: text))
+                }
+                entry = info.pointee.ai_next
+            }
+            box.finish(results)
+        }
+        let addresses = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.attach(continuation)
+            }
+        } onCancel: {
+            box.finish([])
+        }
+        timer.cancel()
+        return addresses
+    }
+
     /// The endpoint to dial: a literal as is, a name as the first public address it resolves to.
     /// A name that resolves only to private or reserved addresses is refused, as a literal would be.
     public func resolved() async -> AccountPublicDirectEndpoint? {
         guard Self.domain(ip) != nil else { return self }
-        let name = ip, port = port
-        return await Task.detached { () -> AccountPublicDirectEndpoint? in
-            var hints = addrinfo()
-            hints.ai_socktype = SOCK_STREAM
-            var list: UnsafeMutablePointer<addrinfo>?
-            guard getaddrinfo(name, nil, &hints, &list) == 0 else { return nil }
-            defer { freeaddrinfo(list) }
-            var entry = list
-            while let info = entry {
-                var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &text, socklen_t(text.count), nil, 0, NI_NUMERICHOST) == 0,
-                   let address = AccountPublicDirectEndpoint(ip: String(cString: text), port: port), Self.domain(address.ip) == nil {
-                    return address
-                }
-                entry = info.pointee.ai_next
+        for target in await resolvedTargets() where !target.isFakeIP {
+            if let address = AccountPublicDirectEndpoint(ip: target.host, port: target.port), Self.domain(address.ip) == nil {
+                return address
             }
-            return nil
-        }.value
+        }
+        return nil
     }
 
     /// A fully qualified ASCII name, resolved by the viewer when it connects; names that only resolve locally are refused.

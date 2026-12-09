@@ -222,78 +222,92 @@ struct AccountRouteRunner {
                 continue
             }
             if proxied { onMandatoryProxyAttempt?() }
-            let lease: AccountRouteLease
-            do { lease = try await open(route, session: session, peerAssist: peerAssist) }
+            let leases: [AccountRouteLease]
+            do { leases = try await openLeases(route, session: session, peerAssist: peerAssist) }
             catch {
                 noteFailure(error)
                 continue
             }
-            do {
-                if let cached = reusable, cached.route == route, cached.valid, route.kind != .publicDirect {
-                    try Task.checkCancellation()
-                    succeeded = true
-                    return Resolved(lease: lease, cache: cached, reusedCredential: true,
-                                    selectionReason: attempted > 1 ? .routeFallback : .accountCachedRoute)
-                }
-                guard let exchangeTarget else {
-                    guard let trusted else { throw invalidRoute }
-                    succeeded = true
-                    return Resolved(lease: lease, cache: Cache(route: route, credential: trusted.credential, host: trusted.peer),
-                                    reusedCredential: true, session: session,
-                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
-                }
-                let socket = try await readyConnection(host: lease.host, port: lease.port,
-                    direct: route.usesDirectSocket, timeout: route.usesDirectSocket && !proxied ? .milliseconds(1500) : .seconds(5))
-                let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
-                    publicDirectProbe: route.kind == .publicDirect,
-                    unattendedPIN: plan.mode == .account ? unattendedPIN : nil,
-                    onAwaitingHostResult: plan.mode == .account ? nil : onAwaitingHostResult)
-                switch outcome {
-                case .approved(let credential, let host):
-                    let expectedScope: ConnectionCredentialScope = plan.mode == .account ? .full : .desktop
-                    let expectedNID = plan.mode == .organization ? plan.target.nid : target.nid
-                    guard credential.scope == expectedScope, host.nid == expectedNID,
-                          plan.mode != .organization || !credential.persistent,
-                          plan.target.uuid.map({ $0 == host.uuid }) ?? true,
-                          route.relay.map({ $0.deviceID == host.uuid }) ?? true else {
-                        throw AccountKernelError(code: "handshake", message: "对方返回的账号凭据不适用于此设备")
-                    }
-                    try Task.checkCancellation()
-                    succeeded = true
-                    return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host),
-                                    reusedCredential: false, session: session,
-                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
-                case .rejected(let rejection):
-                    throw AccountKernelError(code: rejection.reason,
-                        message: plan.mode == .code ? AccountIDConnection.message(for: rejection)
-                            : rejection.message ?? "对方拒绝了账号连接")
-                }
-            } catch let failure as AccountExchangeFailure {
-                if plan.mode == .organization, !failure.sentPrefix, failure.underlyingError is AccountKernelError {
+            let publicDirectDeadline = route.kind == .publicDirect ? ContinuousClock.now.advanced(by: .seconds(4)) : nil
+            for lease in leases {
+                if let publicDirectDeadline, ContinuousClock.now >= publicDirectDeadline {
                     lease.close()
-                    throw failure.underlyingError
+                    break
                 }
-                let relayFailure = lease.relay?.setupFailure
-                lease.close()
-                if route.kind == .publicDirect {
+                do {
+                    if let cached = reusable, cached.route == route, cached.valid, route.kind != .publicDirect {
+                        try Task.checkCancellation()
+                        succeeded = true
+                        return Resolved(lease: lease, cache: cached, reusedCredential: true,
+                                        selectionReason: attempted > 1 ? .routeFallback : .accountCachedRoute)
+                    }
+                    guard let exchangeTarget else {
+                        guard let trusted else { throw invalidRoute }
+                        succeeded = true
+                        return Resolved(lease: lease, cache: Cache(route: route, credential: trusted.credential, host: trusted.peer),
+                                        reusedCredential: true, session: session,
+                                        selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
+                    }
+                    let connectTimeout: Duration
+                    if let publicDirectDeadline {
+                        let remaining = ContinuousClock.now.duration(to: publicDirectDeadline)
+                        connectTimeout = min(.milliseconds(1500), max(.milliseconds(200), remaining))
+                    } else {
+                        connectTimeout = route.usesDirectSocket && !proxied ? .milliseconds(1500) : .seconds(5)
+                    }
+                    let socket = try await readyConnection(host: lease.host, port: lease.port,
+                        direct: route.usesDirectSocket, timeout: connectTimeout)
+                    let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
+                        publicDirectProbe: route.kind == .publicDirect,
+                        unattendedPIN: plan.mode == .account ? unattendedPIN : nil,
+                        onAwaitingHostResult: plan.mode == .account ? nil : onAwaitingHostResult)
+                    switch outcome {
+                    case .approved(let credential, let host):
+                        let expectedScope: ConnectionCredentialScope = plan.mode == .account ? .full : .desktop
+                        let expectedNID = plan.mode == .organization ? plan.target.nid : target.nid
+                        guard credential.scope == expectedScope, host.nid == expectedNID,
+                              plan.mode != .organization || !credential.persistent,
+                              plan.target.uuid.map({ $0 == host.uuid }) ?? true,
+                              route.relay.map({ $0.deviceID == host.uuid }) ?? true else {
+                            throw AccountKernelError(code: "handshake", message: "对方返回的账号凭据不适用于此设备")
+                        }
+                        try Task.checkCancellation()
+                        succeeded = true
+                        return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host),
+                                        reusedCredential: false, session: session,
+                                        selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
+                    case .rejected(let rejection):
+                        throw AccountKernelError(code: rejection.reason,
+                            message: plan.mode == .code ? AccountIDConnection.message(for: rejection)
+                                : rejection.message ?? "对方拒绝了账号连接")
+                    }
+                } catch let failure as AccountExchangeFailure {
+                    if plan.mode == .organization, !failure.sentPrefix, failure.underlyingError is AccountKernelError {
+                        lease.close()
+                        throw failure.underlyingError
+                    }
+                    let relayFailure = lease.relay?.setupFailure
+                    lease.close()
+                    if route.kind == .publicDirect {
+                        try Task.checkCancellation()
+                        continue
+                    }
+                    if !failure.allowsAlternateRoute { throw failure }
+                    noteFailure(relayFailure ?? failure)
+                    if relayFailure == nil, failure.closedAfterPrefix { closedAfterPrefix += 1 }
+                } catch let refusal as AccountKernelError where refusal.code != "no_route" {
+                    lease.close()
+                    if route.kind == .publicDirect && refusal.code == "handshake" {
+                        try Task.checkCancellation()
+                        continue
+                    }
+                    throw refusal
+                } catch {
+                    lease.close()
                     try Task.checkCancellation()
-                    continue
+                    if route.kind == .publicDirect { continue }
+                    noteFailure(error)
                 }
-                if !failure.allowsAlternateRoute { throw failure }
-                noteFailure(relayFailure ?? failure)
-                if relayFailure == nil, failure.closedAfterPrefix { closedAfterPrefix += 1 }
-            } catch let refusal as AccountKernelError where refusal.code != "no_route" {
-                lease.close()
-                if route.kind == .publicDirect && refusal.code == "handshake" {
-                    try Task.checkCancellation()
-                    continue
-                }
-                throw refusal
-            } catch {
-                lease.close()
-                try Task.checkCancellation()
-                if route.kind == .publicDirect { continue }
-                noteFailure(error)
             }
         }
         try Task.checkCancellation()
@@ -344,20 +358,23 @@ struct AccountRouteRunner {
             if requiresProxy && !proxied || route.kind == .publicDirect && !publicDirect { continue }
             requiresProxy = proxied
             if let relay = route.relay, relay.deviceID != device.uuid { throw invalidRoute }
-            let lease: AccountRouteLease
-            do { lease = try await open(route) }
+            let leases: [AccountRouteLease]
+            do { leases = try await openLeases(route) }
             catch { try Task.checkCancellation(); continue }
-            defer { lease.close() }
-            let socket: NWConnection
-            do {
-                socket = try await readyConnection(host: lease.host, port: lease.port, direct: route.usesDirectSocket,
-                    timeout: min(.milliseconds(1500), ContinuousClock.now.duration(to: deadline)))
-            } catch { try Task.checkCancellation(); continue }
-            do {
-                let jpeg = try await AccountExchange.requestPreview(connection: socket, bridge: bridge, device: device.uuid)
-                return try Self.decodePreview(jpeg)
-            } catch let error as AccountExchangeFailure where error.allowsAlternateRoute {
-                continue
+            for lease in leases {
+                guard ContinuousClock.now < deadline else { lease.close(); break }
+                defer { lease.close() }
+                let socket: NWConnection
+                do {
+                    socket = try await readyConnection(host: lease.host, port: lease.port, direct: route.usesDirectSocket,
+                        timeout: min(.milliseconds(1500), ContinuousClock.now.duration(to: deadline)))
+                } catch { try Task.checkCancellation(); continue }
+                do {
+                    let jpeg = try await AccountExchange.requestPreview(connection: socket, bridge: bridge, device: device.uuid)
+                    return try Self.decodePreview(jpeg)
+                } catch let error as AccountExchangeFailure where error.allowsAlternateRoute {
+                    continue
+                }
             }
         }
         throw AccountKernelError(code: "no_route", message: "设备预览暂不可用")
@@ -379,6 +396,18 @@ struct AccountRouteRunner {
         return image
     }
 
+    private func openLeases(_ route: AccountRoutePlan.Route, session: String? = nil,
+                            peerAssist: RelayPeerAssistMode = .off) async throws -> [AccountRouteLease] {
+        guard route.kind == .publicDirect else {
+            return [try await open(route, session: session, peerAssist: peerAssist)]
+        }
+        guard session == nil, let host = route.host,
+              let endpoint = AccountPublicDirectEndpoint(ip: host, port: route.port) else { throw invalidRoute }
+        let targets = await endpoint.resolvedTargets()
+        guard !targets.isEmpty else { throw invalidRoute }
+        return targets.map { AccountRouteLease(host: $0.host, port: $0.port, route: route, bridge: bridge) }
+    }
+
     func open(_ route: AccountRoutePlan.Route, session: String? = nil,
               peerAssist: RelayPeerAssistMode = .off) async throws -> AccountRouteLease {
         switch route.kind {
@@ -387,8 +416,8 @@ struct AccountRouteRunner {
             return AccountRouteLease(host: host, port: route.port, route: route, bridge: bridge)
         case .publicDirect:
             guard session == nil, let host = route.host,
-                  let endpoint = await AccountPublicDirectEndpoint(ip: host, port: route.port)?.resolved() else { throw invalidRoute }
-            return AccountRouteLease(host: endpoint.ip, port: endpoint.port, route: route, bridge: bridge)
+                  let target = await AccountPublicDirectEndpoint(ip: host, port: route.port)?.resolvedTargets().first else { throw invalidRoute }
+            return AccountRouteLease(host: target.host, port: target.port, route: route, bridge: bridge)
         case .line:
             guard let id = route.line, let ip = route.ip, !id.isEmpty, !ip.isEmpty, route.port > 0 else { throw invalidRoute }
             let bridge = bridge

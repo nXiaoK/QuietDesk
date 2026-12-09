@@ -271,6 +271,17 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         draft = release[release.index("gh release create"):release.index("name: Upload Linux account service packages to draft release")]
         self.assertIn('"outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_$architecture.deb"', draft)
 
+    def test_release_cancels_in_progress_runs_and_cleans_up_unpublished_drafts(self):
+        header = self.workflow.split("\njobs:\n", 1)[0]
+        self.assertRegex(header, r"(?ms)^concurrency:\n  group: quietdesk-release\n  cancel-in-progress: true$")
+        release = self.jobs["release"]
+        cleanup = release[release.index("name: Clean up unpublished draft release on cancellation"):]
+        self.assertIn("if: cancelled() && steps.draft.outputs.skip != 'true'", cleanup)
+        self.assertIn('grep -Fxq "Workflow-Run: $GITHUB_RUN_ID"', cleanup)
+        self.assertIn('if [[ "$is_draft" == "true" ]]; then', cleanup)
+        self.assertIn('gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag', cleanup)
+        self.assertIn('gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG"', cleanup)
+
 
 class CICodeSigningScriptTests(unittest.TestCase):
     def setUp(self):

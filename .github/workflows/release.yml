@@ -21,7 +21,7 @@ permissions:
 
 concurrency:
   group: quietdesk-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   release-version:
@@ -1148,4 +1148,35 @@ jobs:
           else
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
               --notes-file "$RUNNER_TEMP/quietdesk-published-notes.md"
+          fi
+      - name: Clean up unpublished draft release on cancellation
+        if: cancelled() && steps.draft.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
+        run: |
+          if [[ -z "$RELEASE_TAG" ]] || ! git rev-parse --git-dir >/dev/null 2>&1; then
+            exit 0
+          fi
+          git_auth=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
+          if ! git "${git_auth[@]}" ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            exit 0
+          fi
+          git "${git_auth[@]}" fetch --no-tags --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG" >/dev/null 2>&1 || exit 0
+          tag_msg="$(git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG")"
+          if ! printf '%s\n' "$tag_msg" | grep -Fxq "Workflow-Run: $GITHUB_RUN_ID"; then
+            echo "::notice::Tag $RELEASE_TAG belongs to another workflow run; leaving it intact."
+            exit 0
+          fi
+          err_file="$RUNNER_TEMP/quietdesk-cancel-release-view.err"
+          if is_draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>"$err_file")"; then
+            if [[ "$is_draft" == "true" ]]; then
+              echo "::notice::Removing unpublished draft release and tag $RELEASE_TAG after cancellation."
+              gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+            else
+              echo "::notice::Release $RELEASE_TAG is already published; leaving it intact."
+            fi
+          elif grep -qi 'release not found' "$err_file"; then
+            echo "::notice::Removing unpublished tag $RELEASE_TAG after cancellation."
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" || true
           fi

@@ -152,4 +152,93 @@ func runFullScreenToolbarRevealChecks() {
                 "Toolbar integration triggered unexpectedly for (\((immersive, pinned, visible, stats, compact)))")
         }
     }
+
+    run("Full-screen toolbar 4-edge docking layout, drag snapping, and 4-edge reveal work across all edges") {
+        let container = CGSize(width: 1920, height: 1080)
+        let hBar = CGSize(width: 600, height: 36)
+        let vBar = CGSize(width: 64, height: 420)
+
+        // Flush origins on all 4 edges when pinned, and inset origins when floating.
+        let topPinned = FullScreenToolbarDockLayout.origin(edge: .top, position: 0.5, pinned: true, container: container, barSize: hBar)
+        try check(topPinned == CGPoint(x: 660, y: 0), "Top pinned origin mismatch: \(topPinned)")
+        let bottomPinned = FullScreenToolbarDockLayout.origin(edge: .bottom, position: 0.5, pinned: true, container: container, barSize: hBar)
+        try check(bottomPinned == CGPoint(x: 660, y: 1044), "Bottom pinned origin mismatch: \(bottomPinned)")
+        let leadingPinned = FullScreenToolbarDockLayout.origin(edge: .leading, position: 0.5, pinned: true, container: container, barSize: vBar)
+        try check(leadingPinned == CGPoint(x: 0, y: 330), "Leading pinned origin mismatch: \(leadingPinned)")
+        let trailingPinned = FullScreenToolbarDockLayout.origin(edge: .trailing, position: 0.5, pinned: true, container: container, barSize: vBar)
+        try check(trailingPinned == CGPoint(x: 1856, y: 330), "Trailing pinned origin mismatch: \(trailingPinned)")
+
+        let bottomFloating = FullScreenToolbarDockLayout.origin(edge: .bottom, position: 0.0, pinned: false, container: container, barSize: hBar)
+        try check(bottomFloating == CGPoint(x: 0, y: 1080 - 36 - FullScreenToolbarDockLayout.floatingInset),
+                  "Bottom floating origin mismatch: \(bottomFloating)")
+        let trailingFloating = FullScreenToolbarDockLayout.origin(edge: .trailing, position: 1.0, pinned: false, container: container, barSize: vBar)
+        try check(trailingFloating == CGPoint(x: 1920 - 64 - FullScreenToolbarDockLayout.floatingInset, y: 660),
+                  "Trailing floating origin mismatch: \(trailingFloating)")
+
+        // Orientation semantics.
+        try check(FullScreenToolbarEdge.top.isHorizontal && FullScreenToolbarEdge.bottom.isHorizontal
+                  && FullScreenToolbarEdge.leading.isVertical && FullScreenToolbarEdge.trailing.isVertical,
+                  "Edge orientation predicates did not match top/bottom horizontal and left/right vertical")
+
+        // Dragging along the top stays horizontal without jumping; dragging to right/left/bottom snaps cleanly.
+        let sameEdge = FullScreenToolbarDockLayout.dragPlacement(
+            pointer: CGPoint(x: 1100, y: 20),
+            translation: CGSize(width: 132, height: 2),
+            in: container,
+            startEdge: .top,
+            startPosition: 0.5,
+            activeEdge: .top,
+            barSizeForTarget: { $0.isVertical ? vBar : hBar }
+        )
+        try check(sameEdge.edge == .top && abs(sameEdge.position - 0.6) < 0.001,
+                  "Same-edge horizontal drag did not track exact delta: \(sameEdge)")
+
+        let toTrailing = FullScreenToolbarDockLayout.dragPlacement(
+            pointer: CGPoint(x: 1880, y: 540),
+            translation: CGSize(width: 920, height: 522),
+            in: container,
+            startEdge: .top,
+            startPosition: 0.5,
+            activeEdge: .top,
+            barSizeForTarget: { $0.isVertical ? vBar : hBar }
+        )
+        try check(toTrailing.edge == .trailing && abs(toTrailing.position - 0.5) < 0.001,
+                  "Dragging to right edge did not snap vertically to center: \(toTrailing)")
+
+        let toLeading = FullScreenToolbarDockLayout.dragPlacement(
+            pointer: CGPoint(x: 40, y: 210),
+            translation: CGSize(width: -920, height: 192),
+            in: container,
+            startEdge: .top,
+            startPosition: 0.5,
+            activeEdge: .top,
+            barSizeForTarget: { $0.isVertical ? vBar : hBar }
+        )
+        try check(toLeading.edge == .leading && abs(toLeading.position - 0.0) < 0.001,
+                  "Dragging near upper-left edge did not snap vertically to leading edge: \(toLeading)")
+
+        let toBottom = FullScreenToolbarDockLayout.dragPlacement(
+            pointer: CGPoint(x: 960, y: 1050),
+            translation: CGSize(width: 0, height: 1032),
+            in: container,
+            startEdge: .top,
+            startPosition: 0.5,
+            activeEdge: .top,
+            barSizeForTarget: { $0.isVertical ? vBar : hBar }
+        )
+        try check(toBottom.edge == .bottom && abs(toBottom.position - 0.5) < 0.001,
+                  "Dragging to bottom edge did not snap horizontally to bottom: \(toBottom)")
+
+        // Generalized 4-edge auto-hide reveal zones work for top, bottom, leading, and trailing.
+        try check(Reveal.zone(point: CGPoint(x: 960, y: 1), containerSize: container, edge: .top, toolbarLength: 600, position: 0.5) == .edge
+                  && Reveal.zone(point: CGPoint(x: 960, y: 1079), containerSize: container, edge: .bottom, toolbarLength: 600, position: 0.5) == .edge
+                  && Reveal.zone(point: CGPoint(x: 1, y: 540), containerSize: container, edge: .leading, toolbarLength: 420, position: 0.5) == .edge
+                  && Reveal.zone(point: CGPoint(x: 1919, y: 540), containerSize: container, edge: .trailing, toolbarLength: 420, position: 0.5) == .edge,
+                  "4-edge reveal did not recognize docked edge zones")
+        try check(Reveal.zone(point: CGPoint(x: 1860, y: 540), containerSize: container, edge: .trailing, toolbarLength: 420, position: 0.5) == .toolbar
+                  && Reveal.zone(point: CGPoint(x: 960, y: 540), containerSize: container, edge: .trailing, toolbarLength: 420, position: 0.5) == .elsewhere
+                  && Reveal.zone(point: CGPoint(x: 960, y: 1040), containerSize: container, edge: .bottom, toolbarLength: 600, position: 0.5) == .toolbar
+                  && Reveal.zone(point: CGPoint(x: 960, y: 1), containerSize: container, edge: .bottom, toolbarLength: 600, position: 0.5) == .elsewhere,
+                  "4-edge reveal did not separate toolbar keep area from center/opposite edge")
+    }
 }

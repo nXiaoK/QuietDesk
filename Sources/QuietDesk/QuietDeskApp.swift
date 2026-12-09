@@ -425,7 +425,8 @@ struct DeskView: View {
     @State private var showFullScreenMenu = false
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
-    @AppStorage("fullScreenToolbarPinned") private var fullScreenToolbarPinned = false
+    @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
+    @AppStorage("fullScreenToolbarEdge") private var fullScreenToolbarEdgeRaw = FullScreenToolbarEdge.top.rawValue
     @AppStorage("fullScreenToolbarPosition") private var fullScreenToolbarPosition = 0.5
     @State private var showTrafficStatistics = false
     @State private var showDisplayOverview = false
@@ -676,10 +677,11 @@ struct DeskView: View {
         }
     }
 
-    @ViewBuilder private var presentationHandButton: some View {
+    @ViewBuilder private func presentationHandButton(iconOnly: Bool = false) -> some View {
         if let participant = model.viewerPresentation {
             FullScreenToolbarButton(title: participant.raised ? "放下手" : "举手",
-                                    symbol: participant.raised ? "hand.raised.fill" : "hand.raised") {
+                                    symbol: participant.raised ? "hand.raised.fill" : "hand.raised",
+                                    iconOnly: iconOnly) {
                 model.setPresentationHand(raised: !participant.raised)
             }
         }
@@ -839,7 +841,7 @@ struct DeskView: View {
 
                 HStack(spacing: 2) {
                     if model.viewerInPresentation {
-                        presentationHandButton
+                        presentationHandButton()
                     }
                     if model.supportsRemoteAudio {
                         FullScreenToolbarButton(
@@ -1002,7 +1004,7 @@ struct DeskView: View {
         showDisplayOverview = true
     }
 
-    private var sessionScreenAndSpacesMenu: some View {
+    private func sessionScreenAndSpacesMenu(compact: Bool = false) -> some View {
         let selectedDisplayTitle: String = {
             if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
                 if let index = model.remoteDisplays.firstIndex(where: { $0.id == model.remoteSelectedDisplayID }) {
@@ -1015,12 +1017,19 @@ struct DeskView: View {
         return Menu {
             sessionScreenAndSpacesMenuItems
         } label: {
-            Label(selectedDisplayTitle, systemImage: "display")
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 135)
+            if compact {
+                Image(systemName: "display")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            } else {
+                Label(selectedDisplayTitle, systemImage: "display")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 135)
+            }
         }
-        .help(model.desktopActionUnavailableReason ?? QuietDeskText.text("切换远端显示器、桌面空间与调度中心"))
+        .help(model.desktopActionUnavailableReason ?? QuietDeskText.text("切换远端显示器、桌面空间与调度中心（当前：\(selectedDisplayTitle)）"))
     }
 
     @ViewBuilder
@@ -1223,7 +1232,7 @@ struct DeskView: View {
         .help(QuietDeskText.text("隐私安全、文件传输、端口映射与流量"))
     }
 
-    private var sessionQualityMenu: some View {
+    private func sessionQualityMenu(compact: Bool = false) -> some View {
         let activePreset = model.activeVideoState.flatMap { state in
             SessionQualityPreset.allCases.first { preset in
                 (preset != .designGradient || model.sessionQualityReceipt?.preset == preset)
@@ -1247,14 +1256,20 @@ struct DeskView: View {
             Divider()
             Button("高级设置…") {
                 model.releaseControlForLocalUI()
-                // Full screen has no window toolbar to attach the popover to; its panel holds the same settings.
                 if immersive { showFullScreenMenu = true } else { showOptions = true }
             }
         } label: {
-            Label(activePreset?.title ?? "画质", systemImage: "slider.horizontal.3")
+            if compact {
+                Image(systemName: "dial.medium")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            } else {
+                Label(activePreset?.title ?? "画质", systemImage: "dial.medium")
+            }
         }
         .disabled(!model.viewerMayTuneVideo)
-        .help("当前生效的画质预设，或切换到另一项预设")
+        .help("当前生效的画质预设（\(activePreset?.title ?? "画质")），或切换到另一项预设")
     }
 
     /// A session toolbar action that finishes at once: remote keys are released for it as before, and the
@@ -1265,22 +1280,33 @@ struct DeskView: View {
         model.resumeControlAfterLocalUI()
     }
 
-    private var fullScreenToolbarBottom: CGFloat {
-        (fullScreenToolbarPinned ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
+    private var currentFullScreenToolbarEdge: FullScreenToolbarEdge {
+        FullScreenToolbarEdge(rawValue: fullScreenToolbarEdgeRaw) ?? .top
     }
-    private var fullScreenToolbarVisible: Bool { fullScreenToolbar.isVisible(pinned: fullScreenToolbarPinned) }
+    private var fullScreenToolbarEdgeBinding: Binding<FullScreenToolbarEdge> {
+        Binding(
+            get: { currentFullScreenToolbarEdge },
+            set: { fullScreenToolbarEdgeRaw = $0.rawValue }
+        )
+    }
+    private var fullScreenToolbarBottom: CGFloat {
+        (fullScreenToolbarAlwaysVisible ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
+    }
+    private var fullScreenToolbarVisible: Bool {
+        showFullScreenMenu || fullScreenToolbar.isVisible(pinned: fullScreenToolbarAlwaysVisible)
+    }
     private var integratesCompactFullScreenMetricsInToolbar: Bool {
         FullScreenToolbarMetricsConfig.shouldIntegrateInToolbar(
             immersive: immersive,
-            toolbarPinned: fullScreenToolbarPinned,
+            toolbarPinned: fullScreenToolbarAlwaysVisible,
             toolbarVisible: fullScreenToolbarVisible,
             showStatistics: model.showFullScreenStatistics,
             compactStyle: model.fullScreenStatusCompact
         )
     }
-    /// The picture whose top edge brings the full-screen toolbar, while there is one.
+    /// The picture whose docked edge reveals the full-screen toolbar while auto-hide is enabled.
     private var fullScreenToolbarCanvas: ObjectIdentifier? {
-        immersive && model.fullScreenToolbarEnabled ? ObjectIdentifier(model.canvas) : nil
+        immersive && !fullScreenToolbarAlwaysVisible ? ObjectIdentifier(model.canvas) : nil
     }
 
     private var endCurrentSessionAction: () -> Void {
@@ -1442,7 +1468,8 @@ struct DeskView: View {
                     sessionNotice(notice, symbol: model.remoteTypingWorking ? "keyboard.badge.ellipsis" : "keyboard")
                 }
             }
-            .padding(.top, immersive ? (fullScreenToolbarVisible ? fullScreenToolbarBottom + 12 : 44) : 16).allowsHitTesting(false)
+            .padding(.top, immersive ? ((fullScreenToolbarVisible && currentFullScreenToolbarEdge == .top) ? fullScreenToolbarBottom + 12 : 24) : 16)
+            .allowsHitTesting(false)
         }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1453,18 +1480,50 @@ struct DeskView: View {
             }
             .padding(12)
         }
-        .overlay(alignment: .top) {
+        .overlay {
             if immersive && fullScreenToolbarVisible {
-                FullScreenToolbarDock(pinned: fullScreenToolbarPinned, reduceTransparency: reduceTransparency,
-                                      position: $fullScreenToolbarPosition, measured: { fullScreenToolbar.toolbarWidth = $0.width }) {
-                    sessionScreenAndSpacesMenu.fullScreenToolbarMenu()
-                    if model.supportsLiveSettings {
-                        sessionQualityMenu.fullScreenToolbarMenu()
+                FullScreenToolbarDock(
+                    pinned: fullScreenToolbarAlwaysVisible,
+                    reduceTransparency: reduceTransparency,
+                    edge: fullScreenToolbarEdgeBinding,
+                    position: $fullScreenToolbarPosition,
+                    measured: { frame in
+                        fullScreenToolbar.edge = currentFullScreenToolbarEdge
+                        fullScreenToolbar.position = fullScreenToolbarPosition
+                        fullScreenToolbar.toolbarLength = currentFullScreenToolbarEdge.isVertical ? frame.height : frame.width
+                    },
+                    onDragStart: {
+                        showFullScreenMenu = false
+                        model.releaseControlForLocalUI()
                     }
-                    if model.viewerInPresentation { presentationHandButton }
-                    else if model.supportsInputOnly {
+                ) { activeEdge in
+                    let isVertical = activeEdge.isVertical
+                    Group {
+                        if isVertical {
+                            sessionScreenAndSpacesMenu(compact: true)
+                                .menuIndicator(.hidden)
+                                .fullScreenToolbarMenu(compact: true)
+                        } else {
+                            sessionScreenAndSpacesMenu(compact: false)
+                                .fullScreenToolbarMenu()
+                        }
+                    }
+                    if model.supportsLiveSettings {
+                        if isVertical {
+                            sessionQualityMenu(compact: true)
+                                .menuIndicator(.hidden)
+                                .fullScreenToolbarMenu(compact: true)
+                        } else {
+                            sessionQualityMenu(compact: false)
+                                .fullScreenToolbarMenu()
+                        }
+                    }
+                    if model.viewerInPresentation {
+                        presentationHandButton(iconOnly: isVertical)
+                    } else if model.supportsInputOnly {
                         FullScreenToolbarButton(
-                            title: QuietDeskText.text("仅键鼠控制"), symbol: "keyboard", selected: model.inputOnlyActive,
+                            title: QuietDeskText.text("仅键鼠控制"), symbol: "keyboard",
+                            selected: model.inputOnlyActive, iconOnly: isVertical,
                             help: QuietDeskText.text(model.inputOnlyActive ? "恢复远程画面"
                                 : model.inputOnlyUnavailableReason ?? "关闭远程画面 · 仅键鼠控制（内网）")
                         ) {
@@ -1473,7 +1532,7 @@ struct DeskView: View {
                         .disabled(!model.inputOnlyActive && !model.inputOnlyAvailable)
                     }
                     if model.connected, model.supportsDesktopActions, model.effectiveViewerCanControl {
-                        FullScreenToolbarDivider()
+                        FullScreenToolbarDivider(vertical: isVertical)
                         ForEach(RemoteDesktopAction.inlineOrder, id: \.self) { action in
                             if model.viewerPermits(action.requiredSessionPermissions) {
                                 FullScreenToolbarButton(title: QuietDeskText.text(action.compactTitle),
@@ -1486,75 +1545,79 @@ struct DeskView: View {
                     }
                     if integratesCompactFullScreenMetricsInToolbar,
                        !model.connected || !model.fullScreenToolbarMetrics.columns.isEmpty {
-                        FullScreenToolbarDivider()
+                        FullScreenToolbarDivider(vertical: isVertical)
                         FullScreenToolbarMetricsPopoverButton(
                             config: model.fullScreenToolbarMetrics,
-                            pinned: fullScreenToolbarPinned,
+                            pinned: fullScreenToolbarAlwaysVisible,
                             connected: model.connected,
                             disconnectedLabel: model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连…" : "未连接",
+                            vertical: isVertical,
+                            popoverEdge: activeEdge.popoverEdge,
                             onOpen: { model.releaseControlForLocalUI() },
                             onClose: { model.resumeControlAfterLocalUI() },
                             onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
                             onReset: { model.resetFullScreenToolbarMetrics() }
                         ) { metric in
                             SessionMetricsContent {
-                                toolbarFullScreenMetricValue(metric)
+                                toolbarFullScreenMetricValue(metric, vertical: isVertical)
                             }
                         }
                     }
-                    FullScreenToolbarPinButton(pinned: $fullScreenToolbarPinned)
-                    FullScreenToolbarDivider()
-                    FullScreenToolbarButton(title: SessionToolAction.fullScreen.title(fullScreen: true),
-                                            symbol: SessionToolAction.fullScreen.symbol(fullScreen: true)) {
+                    FullScreenToolbarDivider(vertical: isVertical)
+                    FullScreenToolbarButton(
+                        title: QuietDeskText.text("控制中心"),
+                        symbol: "slider.horizontal.3",
+                        selected: showFullScreenMenu,
+                        iconOnly: isVertical,
+                        help: QuietDeskText.text("展开控制中心与全部会话设置")
+                    ) {
+                        model.releaseControlForLocalUI()
+                        showFullScreenMenu.toggle()
+                    }
+                    .popover(isPresented: $showFullScreenMenu, arrowEdge: activeEdge.popoverEdge) {
+                        SessionControlsView(
+                            model: model,
+                            close: { showFullScreenMenu = false },
+                            openTraffic: openTrafficStatistics,
+                            openEffects: openSessionEffects,
+                            openPortMapping: openPortMapping,
+                            openFileTransfer: { models.openFileTransfer(for: model) },
+                            openDisplayOverview: { openDisplayOverview(stitched: $0) },
+                            endSession: endCurrentSessionAction
+                        )
+                    }
+                    FullScreenToolbarPinButton(pinned: $fullScreenToolbarAlwaysVisible)
+                    FullScreenToolbarDivider(vertical: isVertical)
+                    FullScreenToolbarButton(
+                        title: SessionToolAction.fullScreen.title(fullScreen: true),
+                        symbol: SessionToolAction.fullScreen.symbol(fullScreen: true),
+                        iconOnly: isVertical
+                    ) {
                         sessionAction { model.toggleFullScreen() }
                     }
-                    FullScreenToolbarButton(title: model.viewerInPresentation ? "退出演示" : SessionToolAction.endSession.title(),
-                                            symbol: SessionToolAction.endSession.symbol(), destructive: true,
-                                            action: endCurrentSessionAction)
+                    FullScreenToolbarButton(
+                        title: model.viewerInPresentation ? "退出演示" : SessionToolAction.endSession.title(),
+                        symbol: SessionToolAction.endSession.symbol(),
+                        destructive: true,
+                        iconOnly: isVertical,
+                        action: endCurrentSessionAction
+                    )
                 }
                 .transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.14), value: fullScreenToolbarVisible)
+        .onChange(of: fullScreenToolbarEdgeRaw, initial: true) { _, _ in
+            fullScreenToolbar.edge = currentFullScreenToolbarEdge
+        }
+        .onChange(of: fullScreenToolbarPosition, initial: true) { _, pos in
+            fullScreenToolbar.position = pos
+        }
         .overlay(alignment: .topTrailing) {
             if showClipboardActivity {
-                clipboardActivity.padding(.top, 16).padding(.trailing, immersive ? 76 : 16)
-            }
-        }
-        .overlay(alignment: .trailing) {
-            if immersive {
-                GeometryReader { geometry in
-                    HStack(spacing: 12) {
-                        Spacer(minLength: 0)
-                        if showFullScreenMenu {
-                            SessionControlsView(model: model, close: { showFullScreenMenu = false },
-                                                openTraffic: openTrafficStatistics, openEffects: openSessionEffects,
-                                                openPortMapping: openPortMapping,
-                                                openFileTransfer: { models.openFileTransfer(for: model) },
-                                                openDisplayOverview: { openDisplayOverview(stitched: $0) },
-                                                endSession: endCurrentSessionAction)
-                                .frame(height: min(708, max(0, geometry.size.height - 32)))
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .background {
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .fill(DeskPalette.cardBackground)
-                                        .shadow(color: reduceTransparency ? .clear : .black.opacity(0.28), radius: 20, y: 8)
-                                }
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(DeskPalette.hairline, lineWidth: 1)
-                                }
-                        }
-                        FullScreenControlsButton(expanded: showFullScreenMenu, dimmed: model.controlling,
-                                                 position: $model.fullScreenControlsPosition,
-                                                 containerHeight: geometry.size.height) {
-                            model.releaseControlForLocalUI()
-                            showFullScreenMenu.toggle()
-                        }
-                    }
-                    .padding(.trailing, 8)
-                    .frame(maxHeight: .infinity)
-                }
+                clipboardActivity
+                    .padding(.top, 16)
+                    .padding(.trailing, (immersive && currentFullScreenToolbarEdge == .trailing && fullScreenToolbarVisible) ? 80 : 16)
             }
         }
     }
@@ -2013,7 +2076,7 @@ struct DeskView: View {
     }
 
     @ViewBuilder
-    private func toolbarFullScreenMetricValue(_ metric: FullScreenToolbarMetric) -> some View {
+    private func toolbarFullScreenMetricValue(_ metric: FullScreenToolbarMetric, vertical: Bool = false) -> some View {
         switch metric {
         case .latency:
             Text(model.metrics.latency.isEmpty ? "— ms" : model.metrics.latency)
@@ -2037,7 +2100,11 @@ struct DeskView: View {
         case .transport:
             Text(shortTransportLabel.isEmpty ? "—" : shortTransportLabel)
         case .sessionTraffic:
-            Text(model.metrics.sessionTraffic.isEmpty ? "累计 —" : "累计 \(model.metrics.sessionTraffic)")
+            if vertical {
+                Text(model.metrics.sessionTraffic.isEmpty ? "—" : model.metrics.sessionTraffic)
+            } else {
+                Text(model.metrics.sessionTraffic.isEmpty ? "累计 —" : "累计 \(model.metrics.sessionTraffic)")
+            }
         case .resolution:
             Text(model.resolution.isEmpty ? "—" : model.resolution.replacingOccurrences(of: " × ", with: "×"))
         }

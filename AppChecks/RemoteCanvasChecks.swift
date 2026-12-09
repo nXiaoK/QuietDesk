@@ -304,6 +304,76 @@ private struct PinnedToolbarMetricsFixture: View {
     }
 }
 
+private struct FourEdgeDockFixture: View {
+    final class StateBox: ObservableObject {
+        @Published var edge: FullScreenToolbarEdge = .top
+        @Published var position: Double = 0.5
+    }
+
+    @ObservedObject var state: StateBox
+    let canvas: RemoteCanvas
+    let size: CGSize
+    let config: FullScreenToolbarMetricsConfig
+    let onControls: () -> Void
+    let onCanary: () -> Void
+    let measuredBar: (CGRect) -> Void
+    let measuredControls: (CGRect) -> Void
+    let measuredMetrics: (CGRect) -> Void
+
+    var body: some View {
+        CanvasView(canvas: canvas)
+            .overlay {
+                FullScreenToolbarDock(
+                    pinned: true,
+                    reduceTransparency: false,
+                    edge: $state.edge,
+                    position: $state.position,
+                    measured: measuredBar
+                ) { activeEdge in
+                    let isVertical = activeEdge.isVertical
+                    FullScreenToolbarMetricsStrip(
+                        columns: config.columns,
+                        connected: true,
+                        disconnectedLabel: "未连接",
+                        vertical: isVertical
+                    ) { metric in
+                        switch metric {
+                        case .latency: Text("12 ms")
+                        case .frameRate: Text("60 fps")
+                        case .traffic: Text("4.2 MB/s")
+                        case .loss: Text("丢包 0.0%")
+                        case .duration: Text("03:15")
+                        case .transport: Text("UDP")
+                        case .sessionTraffic: Text(isVertical ? "21.8 MB" : "累计 21.8 MB")
+                        case .resolution: Text("1920×1240")
+                        }
+                    }
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { measuredMetrics($0) }
+                    FullScreenToolbarDivider(vertical: isVertical)
+                    FullScreenToolbarButton(
+                        title: "控制中心",
+                        symbol: "slider.horizontal.3",
+                        iconOnly: isVertical,
+                        action: onControls
+                    )
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { measuredControls($0) }
+                    FullScreenToolbarDivider(vertical: isVertical)
+                    FullScreenToolbarButton(
+                        title: "退出全屏",
+                        symbol: "arrow.down.right.and.arrow.up.left",
+                        iconOnly: isVertical,
+                        action: {}
+                    )
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                Button(action: onCanary) { Color.clear.frame(width: 20, height: 20).contentShape(Rectangle()) }
+                    .buttonStyle(.plain)
+            }
+            .frame(width: size.width, height: size.height)
+    }
+}
+
 private struct WindowedChromeFixture: View {
     let canvas: RemoteCanvas
     let onSelectSecondDisplay: () -> Void
@@ -2361,6 +2431,84 @@ private struct RemoteCanvasChecks {
                     inputs.removeAll()
                     try interaction.click(at: CGPoint(x: strip.midX, y: size.height - (bar.maxY + 12)))
                     try require(inputs == [.down, .up], "Picture below the integrated toolbar did not receive clicks: \(inputs)")
+                }
+            }
+        }
+
+        if !activationOnly {
+            let size = CGSize(width: 1100, height: 640)
+            let canvas = RemoteCanvas(frame: NSRect(origin: .zero, size: size))
+            canvas.remoteSize = size
+            canvas.canControl = true
+            let state = FourEdgeDockFixture.StateBox()
+            var inputs: [RemoteInput.Kind] = []
+            var controlsClicks = 0, canary = 0
+            var bar = CGRect.zero, controlsFrame = CGRect.zero, metricsFrame = CGRect.zero
+            canvas.onInput = { inputs.append($0.kind) }
+            let eight = FullScreenToolbarMetricsConfig(enabled: FullScreenToolbarMetric.allCases)
+            let interaction = OffscreenInteraction(size: size, content: FourEdgeDockFixture(
+                state: state, canvas: canvas, size: size, config: eight,
+                onControls: { controlsClicks += 1 },
+                onCanary: { canary += 1 },
+                measuredBar: { bar = $0 },
+                measuredControls: { controlsFrame = $0 },
+                measuredMetrics: { metricsFrame = $0 }
+            ))
+            defer { interaction.close() }
+            let name = "Full-screen toolbar docks to all 4 edges, switches vertically on left/right, and routes integrated controls cleanly"
+            try? interaction.click(at: CGPoint(x: 10, y: 10))
+            if canary != 1 {
+                print("SKIP \(name): this session delivers no pointer events to an off-screen SwiftUI window")
+            } else {
+                run(name) {
+                    interaction.settle()
+                    // 1. Starts horizontally docked flush to top edge.
+                    try require(abs(bar.minY) < 1 && abs(bar.height - FullScreenToolbarReveal.toolbarHeight) < 1
+                                && bar.width > bar.height,
+                                "Initial top toolbar was not horizontal and flush at top: \(bar)")
+
+                    // 2. Dragging the handle from top edge across to the right edge snaps to trailing (vertical).
+                    let handlePoint = CGPoint(x: bar.minX + 12, y: size.height - bar.midY)
+                    try interaction.send(.leftMouseDown, at: handlePoint)
+                    let targetDrag = CGPoint(x: size.width - 14, y: size.height / 2)
+                    for step in 1...8 {
+                        let t = CGFloat(step) / 8
+                        let pt = CGPoint(
+                            x: handlePoint.x + (targetDrag.x - handlePoint.x) * t,
+                            y: handlePoint.y + (targetDrag.y - handlePoint.y) * t
+                        )
+                        try interaction.send(.leftMouseDragged, at: pt)
+                    }
+                    try interaction.send(.leftMouseUp, at: targetDrag)
+                    interaction.settle()
+                    try require(state.edge == .trailing && abs(bar.maxX - size.width) < 2 && bar.height > bar.width && bar.width <= 84,
+                                "Dragging toolbar to right edge did not snap vertically flush to trailing edge: edge=\(state.edge), bar=\(bar)")
+
+                    // 3. Integrated controls button & vertical 8-metric strip work and never leak input to RemoteCanvas.
+                    inputs.removeAll()
+                    try interaction.click(at: CGPoint(x: controlsFrame.midX, y: size.height - controlsFrame.midY))
+                    try require(controlsClicks == 1 && inputs.isEmpty,
+                                "Integrated controls button in vertical toolbar did not fire cleanly: clicks=\(controlsClicks), inputs=\(inputs)")
+                    inputs.removeAll()
+                    try interaction.click(at: CGPoint(x: metricsFrame.midX, y: size.height - metricsFrame.midY))
+                    try require(inputs.isEmpty, "Clicking vertical metrics strip leaked input to remote picture: \(inputs)")
+                    inputs.removeAll()
+                    try interaction.click(at: CGPoint(x: bar.minX - 24, y: size.height - bar.midY))
+                    try require(inputs == [.down, .up], "Canvas beside vertical trailing toolbar did not receive clicks: \(inputs)")
+
+                    // 4. Switching to leading (vertical left) and bottom (horizontal bottom) docks flush to each edge.
+                    state.edge = .leading
+                    state.position = 0.5
+                    interaction.settle()
+                    try require(abs(bar.minX) < 2 && bar.height > bar.width && bar.width <= 84,
+                                "Leading edge toolbar did not dock vertically flush to left: \(bar)")
+
+                    state.edge = .bottom
+                    state.position = 0.5
+                    interaction.settle()
+                    try require(abs(bar.maxY - size.height) < 2 && abs(bar.height - FullScreenToolbarReveal.toolbarHeight) < 1
+                                && bar.width > bar.height,
+                                "Bottom edge toolbar did not dock horizontally flush to bottom: \(bar)")
                 }
             }
         }

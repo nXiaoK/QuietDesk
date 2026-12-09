@@ -97,6 +97,8 @@ struct ConnectionSettingsView: View {
     var embedded: Bool = false
     var inline: Bool = false
     var inlineColumns: Bool = false
+    @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
+    @AppStorage("fullScreenToolbarEdge") private var fullScreenToolbarEdgeRaw = FullScreenToolbarEdge.top.rawValue
 
     var body: some View {
         let embeddedContent = Group {
@@ -234,8 +236,21 @@ struct ConnectionSettingsView: View {
                 .labelsHidden()
             }
             Divider()
-            DeskSettingsRow(title: "全屏顶部工具条", detail: "指针在屏幕顶部中间停留片刻时显示切换屏幕、画质、退出全屏和断开") {
-                Toggle("全屏顶部工具条", isOn: $model.fullScreenToolbarEnabled).labelsHidden()
+            DeskSettingsRow(title: "全屏始终开启工具条", detail: "全屏时始终显示工具条并集成控制中心；可拖动贴合上/下/左/右边缘（左右自动竖直显示）") {
+                Toggle("全屏始终开启工具条", isOn: $fullScreenToolbarAlwaysVisible).labelsHidden()
+            }
+            Divider()
+            DeskSettingsRow(title: "全屏工具条贴合边缘", detail: "也可直接在全屏中拖动工具条左侧/顶部把手切换贴合位置") {
+                Picker("全屏工具条贴合边缘", selection: Binding(
+                    get: { FullScreenToolbarEdge(rawValue: fullScreenToolbarEdgeRaw) ?? .top },
+                    set: { fullScreenToolbarEdgeRaw = $0.rawValue }
+                )) {
+                    ForEach(FullScreenToolbarEdge.allCases, id: \.self) { edge in
+                        Text(edge.title).tag(edge)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 152)
             }
             Divider()
             DeskSettingsRow(title: "全屏显示实时连接指标") {
@@ -318,6 +333,8 @@ private struct ConnectionOptionsSections: View {
     @State private var compactTab: CompactTab = .display
     @State private var showTypeTextSheet = false
     @State private var showShortcutConfig = false
+    @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
+    @AppStorage("fullScreenToolbarEdge") private var fullScreenToolbarEdgeRaw = FullScreenToolbarEdge.top.rawValue
 
     private var showsSessionControls: Bool { compact || model.connected }
 
@@ -518,7 +535,29 @@ private struct ConnectionOptionsSections: View {
                 disabled: model.connected && !model.supportsRemoteAudio
             )
             Divider()
-            compactToggleRow("全屏顶部工具条", detail: "指针在屏幕顶部中间停留片刻时显示", isOn: $model.fullScreenToolbarEnabled)
+            compactToggleRow(
+                "全屏始终开启工具条",
+                detail: "集成控制中心，可拖动贴合上/下/左/右（左右竖直显示）；关闭后贴边悬停唤出",
+                isOn: $fullScreenToolbarAlwaysVisible
+            )
+            HStack(spacing: 8) {
+                Text("工具条贴合边缘")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+                Spacer(minLength: 4)
+                Picker("工具条贴合边缘", selection: Binding(
+                    get: { FullScreenToolbarEdge(rawValue: fullScreenToolbarEdgeRaw) ?? .top },
+                    set: { fullScreenToolbarEdgeRaw = $0.rawValue }
+                )) {
+                    ForEach(FullScreenToolbarEdge.allCases, id: \.self) { edge in
+                        Text(edge.title).tag(edge)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 140)
+            }
+            .padding(.bottom, 8)
             Divider()
             compactToggleRow("全屏实时连接指标", isOn: $model.showFullScreenStatistics)
             if model.showFullScreenStatistics {
@@ -1008,7 +1047,7 @@ struct SessionControlsView: View {
 
 private struct FullScreenStatusSettings: View {
     @ObservedObject var model: DeskModel
-    @AppStorage("fullScreenToolbarPinned") private var fullScreenToolbarPinned = false
+    @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1030,14 +1069,14 @@ private struct FullScreenStatusSettings: View {
                 Divider()
                 FullScreenToolbarMetricPicker(
                     config: model.fullScreenToolbarMetrics,
-                    pinned: fullScreenToolbarPinned,
+                    pinned: fullScreenToolbarAlwaysVisible,
                     onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
                     onReset: { model.resetFullScreenToolbarMetrics() }
                 )
                 Divider()
             }
-            if model.fullScreenStatusCompact && fullScreenToolbarPinned {
-                Text("取消工具条置顶后生效的浮层样式")
+            if model.fullScreenStatusCompact && fullScreenToolbarAlwaysVisible {
+                Text("关闭「全屏始终开启工具条」后生效的浮层样式")
                     .font(.caption)
                     .foregroundStyle(DeskPalette.secondary)
             }

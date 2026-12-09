@@ -75,6 +75,25 @@ func runLiveSettingsChecks() {
         try check(tuning.appliedViewport == nil && tuning.applied == initial, "Removing the cap did not restore the full picture")
     }
 
+    run("Uncapped streams skip redundant viewport-only requests when the window is already larger than the picture") {
+        var tuning = try VideoTuningSession(applied: initial)
+        let larger = VideoViewport(width: initial.width + 2, height: initial.height + 2)
+        let boundary = VideoViewport(width: initial.width, height: initial.height)
+        let smaller = VideoViewport(width: initial.width - 100, height: initial.height)
+        try check(tuning.isNoOpViewportUpdate(larger),
+                  "A viewport strictly larger than an uncapped picture should be treated as a no-op")
+        try check(!tuning.isNoOpViewportUpdate(boundary) && !tuning.isNoOpViewportUpdate(smaller) && !tuning.isNoOpViewportUpdate(nil),
+                  "Boundary, shrinking, or nil viewport updates were wrongly skipped")
+
+        // A pending settings change or an active viewport cap must never be treated as a no-op.
+        tuning.chooseViewport(smaller)
+        guard let req = tuning.nextRequest() else { throw CheckFailure("Shrinking viewport sent no request") }
+        try check(!tuning.isNoOpViewportUpdate(larger), "An in-flight request was treated as a no-op")
+        let capped = VideoStreamState(settings: initial.settings, width: smaller.width, height: 1024)
+        try check(try tuning.receive(.init(id: req.id, state: capped)), "Cap reply failed")
+        try check(!tuning.isNoOpViewportUpdate(larger), "Growing a capped viewport was wrongly skipped")
+    }
+
     run("HEVC is requested only once chosen, survives later changes and is not asked again after a host keeps H.264") {
         var plain = try VideoTuningSession(applied: initial, preferred: medium)
         guard let first = plain.nextRequest() else { throw CheckFailure("A preferred quality sent no request") }

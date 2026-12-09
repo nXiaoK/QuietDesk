@@ -1230,6 +1230,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var performanceRole: DiagnosticLog.Role?
     private var performanceExport: DiagnosticExportRecorder?
     private var permissionTimer: Timer?
+    private var permissionRefreshTask: Task<Void, Never>?
     private var permissionGuide: PermissionGuide?
     var updatePromptBlocked: Bool {
         permissionGuide?.isVisible == true || error != nil || pendingFileOffer != nil
@@ -1651,13 +1652,17 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.inputStatus = "\(message)；请点击重新检测，已勾选时可完全退出后重开，无需反复添加"
             }
         }
-        refreshPermissions(checkScreenCapture: mode == .host)
+        if mode == .viewer {
+            refreshPermissionsAsync(checkScreenCapture: false)
+        } else {
+            refreshPermissions(checkScreenCapture: true)
+        }
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let guideVisible = self.permissionGuide?.isVisible == true
                 guard self.connected || self.hasIncomingControlConnection || self.capsLockEnabled || guideVisible else { return }
-                self.refreshPermissions(checkScreenCapture: guideVisible)
+                self.refreshPermissionsAsync(checkScreenCapture: guideVisible)
             }
         }
         if let permissionTimer { RunLoop.main.add(permissionTimer, forMode: .common) }
@@ -1844,11 +1849,37 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func refreshPermissions(checkScreenCapture: Bool = false, retryCapsLock: Bool = false,
                             managedDesktop: ManagedMacDesktop? = nil) {
+        permissionRefreshTask?.cancel()
+        permissionRefreshTask = nil
         let readScreen = checkScreenCapture && mode == .host
         applyPermissions(accessibility: managedDesktop?.accessibility ?? AXIsProcessTrusted(),
                          inputMonitoring: mode == .viewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
                          screenRecording: readScreen ? managedDesktop?.screenRecording ?? CGPreflightScreenCaptureAccess() : nil,
                          retryCapsLock: retryCapsLock)
+    }
+
+    private func refreshPermissionsAsync(checkScreenCapture: Bool = false, retryCapsLock: Bool = false) {
+        permissionRefreshTask?.cancel()
+        let expectedRevision = permissionRefreshRevision
+        let isHost = mode == .host
+        let isViewer = mode == .viewer
+        let readScreen = checkScreenCapture && isHost
+        permissionRefreshTask = Task { [weak self] in
+            let (accessibility, inputMonitoring, screenRecording) = await Task.detached(priority: .userInitiated) {
+                (AXIsProcessTrusted(),
+                 isViewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
+                 readScreen ? CGPreflightScreenCaptureAccess() : nil)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            let useInputSample = self.permissionRefreshRevision.input == expectedRevision.input
+            let useScreenSample = isHost && self.permissionRefreshRevision.screen == expectedRevision.screen
+            self.applyPermissions(
+                accessibility: useInputSample ? accessibility : self.localAccessibility,
+                inputMonitoring: useInputSample ? (self.mode == .viewer && inputMonitoring) : self.localInputMonitoring,
+                screenRecording: useScreenSample ? screenRecording : nil,
+                retryCapsLock: retryCapsLock
+            )
+        }
     }
 
     private func recordAccessibility(_ trusted: Bool) {
@@ -8055,7 +8086,9 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.canControl = effectiveViewerCanControl
             controlStatusUpdatesEnabled = hello.controlStatusUpdates == true
             if controlStatusUpdatesEnabled { peer.send(Message(.controlStatus)) }
-            refreshPermissions(retryCapsLock: true)
+            canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
+                accessibility: localAccessibility, inputMonitoring: localInputMonitoring, retry: false)
+            refreshPermissionsAsync(retryCapsLock: true)
             canvas.remoteSize = CGSize(width: hello.width, height: hello.height)
             resolution = "\(hello.width) × \(hello.height)"
             status = !hello.canControl
@@ -8102,7 +8135,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 remoteSelectedDisplayID = 0
                 displaySwitchStatus = ""
             }
-            refreshUnlockState()
+            refreshUnlockStateAsync(peer: peer, screenLocked: hello.screenLocked == true)
             if supportsLiveSettings {
                 let offered = supportsHigherFrameRateVideo ? (hello.preferredHigherFrameRateSettings ?? hello.preferredHighRefreshSettings ?? hello.preferredSettings ?? hello.settings)
                     : supportsHighRefreshVideoSettings ? (hello.preferredHighRefreshSettings ?? hello.preferredSettings ?? hello.settings)
@@ -8223,9 +8256,20 @@ final class DeskModel: ObservableObject, Identifiable {
                         videoTuning?.chooseInitialCursor(requestID: cursorID, enabled: lowLatencyCursorEnabled)
                     }
                 }
-                applyInitialVideoQualityIfReady()
-                sendNextVideoSettings()
-                if hello.initialStreamNegotiationV1 == true { sendInitialVideoConfirmationIfNeeded() }
+                viewerSession.expectsInitialVideoConfirmation = hello.initialStreamNegotiationV1 == true
+                let deferForViewport = hello.initialStreamNegotiationV1 == true
+                    && viewerSession.supportsVideoViewport
+                    && canvas.scalingMode == .fitWindow
+                    && canvas.videoViewport == nil
+                    && displayWindowTarget == nil
+                    && !screenWallViewer
+                    && screenWallTile == nil
+                    && activeRouteBenchmarkOverride == nil
+                if deferForViewport {
+                    scheduleInitialViewportSettle()
+                } else {
+                    completeInitialVideoSettings()
+                }
             } else {
                 videoSettingsStatus = "主机需更新到 0.4.0 才能动态调整画质"
                 supportsIndependentCursor = viewerSession.media != nil && hello.independentCursorV1 == true
@@ -8285,7 +8329,7 @@ final class DeskModel: ObservableObject, Identifiable {
             sendNextSessionPause()
             if let token = pauseTransmission.freshFrameToken { scheduleFreshFrameTimeout(token, peer: peer) }
             if activeRouteBenchmarkOverride == nil {
-                if supportsSessionUnlock, hello.screenLocked == true, autoUnlockEnabled { scheduleAutoUnlock(peer: peer) }
+                // Auto-unlock is triggered by refreshUnlockStateAsync once credential state resolves off the main actor.
                 // Sent after the cursor request so the host applies it once cursor capture has settled.
                 if supportsSessionEffects, let remembered = sessionEffectsMemory.connectionState {
                     let supported = SessionEffectsState(muted: remembered.muted, privacy: remembered.privacy,
@@ -8652,7 +8696,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func applyInitialVideoQualityIfReady() {
-        guard viewerMayTuneVideo, var tuning = videoTuning,
+        guard viewerMayTuneVideo, !viewerSession.awaitingInitialViewport, var tuning = videoTuning,
               let settings = viewerQualityPolicy.takeInitialAutomaticSettings(supportsExtended: supportsExtendedVideoSettings,
                                                                               supportsHighRefresh: supportsHighRefreshVideoSettings) else { return }
         do { try tuning.choose(settings) }
@@ -8724,13 +8768,51 @@ final class DeskModel: ObservableObject, Identifiable {
     var usesAccountUnlockIdentity: Bool { unlockBinding?.usesAccountIdentity == true }
 
     func refreshUnlockState() {
+        viewerSession.unlockStateTask?.cancel()
+        viewerSession.unlockStateTask = nil
         guard let binding = unlockBinding else { unlockPasswordSaved = false; autoUnlockEnabled = false; return }
         do { unlockPasswordSaved = try binding.password(in: KeyStore.secrets) != nil }
         catch { unlockPasswordSaved = false; unlockStatus = error.localizedDescription }
         autoUnlockEnabled = unlockPasswordSaved && Self.autoUnlocks(binding.preferenceID)
     }
 
+    private func refreshUnlockStateAsync(peer: Peer, screenLocked: Bool) {
+        let viewer = viewerSession
+        viewer.unlockStateTask?.cancel()
+        guard let binding = unlockBinding else {
+            unlockPasswordSaved = false
+            autoUnlockEnabled = false
+            return
+        }
+        let connection = generation
+        let autoUnlocks = Self.autoUnlocks(binding.preferenceID)
+        viewer.unlockStateTask = Task { [weak self, weak peer, weak viewer] in
+            let result: Result<Bool, Error> = await Task.detached(priority: .utility) {
+                Result { try binding.password(in: KeyStore.secrets) != nil }
+            }.value
+            guard let self, let peer, let viewer, !Task.isCancelled,
+                  self.generation == connection, self.peer === peer, self.viewerSession === viewer,
+                  self.connected, self.unlockBinding == binding else { return }
+            viewer.unlockStateTask = nil
+            switch result {
+            case .success(let saved):
+                self.unlockPasswordSaved = saved
+                self.autoUnlockEnabled = saved && autoUnlocks
+            case .failure(let error):
+                self.unlockPasswordSaved = false
+                self.autoUnlockEnabled = false
+                self.unlockStatus = error.localizedDescription
+            }
+            if self.activeRouteBenchmarkOverride == nil, self.supportsSessionUnlock,
+               screenLocked, self.autoUnlockEnabled {
+                self.scheduleAutoUnlock(peer: peer)
+            }
+        }
+    }
+
     func saveUnlockPassword(_ password: String, autoUnlock: Bool = true) -> Bool {
+        viewerSession.unlockStateTask?.cancel()
+        viewerSession.unlockStateTask = nil
         guard let binding = unlockBinding else { unlockStatus = "请先连接并验证要配置的设备"; return false }
         do {
             try binding.save(password, in: KeyStore.secrets)
@@ -9317,8 +9399,21 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendNextVideoSettings() {
-        guard viewerMayTuneVideo, let peer, var tuning = videoTuning,
-              var request = tuning.nextRequest() else { return }
+        guard viewerMayTuneVideo, let peer, var tuning = videoTuning else { return }
+        if viewerSession.awaitingInitialViewport {
+            viewerSession.awaitingInitialViewport = false
+            viewerSession.initialViewportSettleTask?.cancel()
+            viewerSession.initialViewportSettleTask = nil
+            if viewerSession.supportsVideoViewport, let viewport = canvas.videoViewport {
+                tuning.chooseViewport(viewport)
+            }
+        } else if viewerSession.supportsVideoViewport,
+                  tuning.desiredViewport != canvas.videoViewport,
+                  tuning.desired != tuning.applied.settings || tuning.desiredCodec != tuning.appliedCodec
+                    || tuning.desiredChroma != tuning.appliedChroma || tuning.colorPreferenceChanged {
+            tuning.chooseViewport(canvas.videoViewport)
+        }
+        guard var request = tuning.nextRequest() else { return }
         if let pending = viewerSession.pendingPreset, request.settings == pending.settings {
             viewerSession.pendingPreset = nil
             if let capabilities = viewerSession.extensions.capabilities {
@@ -9335,15 +9430,49 @@ final class DeskModel: ObservableObject, Identifiable {
         dispatchVideoSettingsRequest(request, peer: peer)
     }
 
+    private func scheduleInitialViewportSettle() {
+        let viewer = viewerSession
+        viewer.awaitingInitialViewport = true
+        viewer.initialViewportSettleTask?.cancel()
+        viewer.initialViewportSettleTask = Task { [weak self, weak viewer] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard let self, let viewer, self.viewerSession === viewer, viewer.awaitingInitialViewport else { return }
+            self.completeInitialVideoSettings()
+        }
+    }
+
+    private func completeInitialVideoSettings() {
+        let viewer = viewerSession
+        viewer.awaitingInitialViewport = false
+        viewer.initialViewportSettleTask?.cancel()
+        viewer.initialViewportSettleTask = nil
+        if viewer.supportsVideoViewport, let viewport = canvas.videoViewport {
+            videoTuning?.chooseViewport(viewport)
+        }
+        applyInitialVideoQualityIfReady()
+        sendNextVideoSettings()
+        if viewer.expectsInitialVideoConfirmation { sendInitialVideoConfirmationIfNeeded() }
+    }
+
     private func scheduleViewerVideoViewport() {
         let viewer = viewerSession
         guard connected, viewer.supportsVideoViewport else { return }
+        if viewer.awaitingInitialViewport {
+            guard canvas.videoViewport != nil else { return }
+            // Let SessionWindowFit's already-queued main-async fit complete before sending the initial viewport.
+            DispatchQueue.main.async { [weak self, weak viewer] in
+                guard let self, let viewer, self.viewerSession === viewer, viewer.awaitingInitialViewport else { return }
+                self.completeInitialVideoSettings()
+            }
+            return
+        }
         viewer.videoViewportTask?.cancel()
         viewer.videoViewportTask = Task { [weak self, weak viewer] in
             do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            guard let self, let viewer, self.viewerSession === viewer, var tuning = self.videoTuning,
-                  tuning.desiredViewport != self.canvas.videoViewport else { return }
-            tuning.chooseViewport(self.canvas.videoViewport)
+            guard let self, let viewer, self.viewerSession === viewer, var tuning = self.videoTuning else { return }
+            let nextViewport = self.canvas.videoViewport
+            guard tuning.desiredViewport != nextViewport, !tuning.isNoOpViewportUpdate(nextViewport) else { return }
+            tuning.chooseViewport(nextViewport)
             self.videoTuning = tuning
             self.sendNextVideoSettings()
         }
@@ -9761,8 +9890,12 @@ final class DeskModel: ObservableObject, Identifiable {
         if let cursorReqID = request.cursorRequestID, let wantIndependent = request.independentCursor, !host.cursorSubscribed {
             applyHostCursorRequest(CursorControl(.request, requestID: cursorReqID, enabled: wantIndependent), peer: peer)
         }
+        let viewportMatchesRunningOutput = request.viewport == host.videoViewport
+            || (host.captureTask == nil && host.pauseTask == nil && host.displayTask == nil
+                && streamer.matchesOutputDimensions(request.settings, viewport: request.viewport))
         if request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
-           request.viewport == host.videoViewport, main10PQ == streamer.sendsMain10PQ {
+           viewportMatchesRunningOutput, main10PQ == streamer.sendsMain10PQ {
+            host.videoViewport = request.viewport
             if let preset {
                 host.appliedPreset = preset
                 objectWillChange.send()
@@ -10462,7 +10595,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         canvas.onRemoteSizeChange = { [weak self] in self?.sessionWindowFit.pictureChanged() }
         canvas.onLayout = { [weak self] in self?.sessionWindowFit.canvasLaidOut() }
-        sessionWindowFit.attach(window: window, canvas: canvas)
+        sessionWindowFit.attach(window: window, canvas: canvas, fitNow: connected)
     }
 
     func attachWindow(_ window: NSWindow) {
@@ -10863,9 +10996,11 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.effectsRequestTimeout?.cancel()
         oldViewer.videoDebounceTask?.cancel()
         oldViewer.videoViewportTask?.cancel()
+        oldViewer.initialViewportSettleTask?.cancel()
         oldViewer.videoRequestTimeout?.cancel()
         oldViewer.stableTask?.cancel()
         oldViewer.clipboardPullTimeout?.cancel()
+        oldViewer.unlockStateTask?.cancel()
         oldViewer.unlockTask?.cancel()
         oldViewer.unlockTimeout?.cancel()
         oldViewer.desktopActionTimeout?.cancel()
@@ -11508,6 +11643,7 @@ final class DeskModel: ObservableObject, Identifiable {
         performanceTimer?.cancel()
         performanceDiagnostics?.setEnabled(false)
         permissionTimer?.invalidate()
+        permissionRefreshTask?.cancel()
         displayRefreshTask?.cancel()
         hostPreparationTask?.cancel()
         hostNetworkMonitor?.cancel()

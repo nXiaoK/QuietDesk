@@ -381,6 +381,9 @@ final class ViewerSession {
     var clipboardPullPending = false
     var videoDebounceTask: Task<Void, Never>?
     var videoViewportTask: Task<Void, Never>?
+    var initialViewportSettleTask: Task<Void, Never>?
+    var awaitingInitialViewport = false
+    var expectsInitialVideoConfirmation = false
     var supportsVideoViewport = false
     var videoRequestTimeout: Task<Void, Never>?
     var pendingVideoPreferenceCanSave = true
@@ -396,6 +399,7 @@ final class ViewerSession {
     var displaySwitchTimeout: Task<Void, Never>?
     var unlockRequestID: UUID?
     var unlockAutomatic = false
+    var unlockStateTask: Task<Void, Never>?
     var unlockTask: Task<Void, Never>?
     var unlockTimeout: Task<Void, Never>?
     var typeTextRequestID: UUID?

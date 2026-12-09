@@ -2258,6 +2258,10 @@ private struct RemoteCanvasChecks {
             // The host switches to a screen of another shape: the width stays and the height follows.
             canvas.remoteSize = CGSize(width: 3024, height: 1964)
             try require(area() == CGSize(width: 1220, height: 792) && window.frame.maxY == start.maxY, "A narrower picture did not grow the height: \(area())")
+            let fittedBacking = canvas.convertToBacking(area())
+            let expectedViewport = VideoViewport(width: 2 * Int(fittedBacking.width / 2), height: 2 * Int(fittedBacking.height / 2))
+            try require(canvas.videoViewport == expectedViewport,
+                        "SessionWindowFit did not synchronously update videoViewport after resizing: \(String(describing: canvas.videoViewport)) vs \(expectedViewport)")
             // The same screen at another scale is the same shape: nothing moves.
             let settled = window.frame
             canvas.remoteSize = CGSize(width: 1920, height: 1247)
@@ -2306,6 +2310,14 @@ private struct RemoteCanvasChecks {
             canvas.remoteSize = CGSize(width: 1000, height: 1000)
             drag { $0.size.width += 40 }
             try require(window.frame.height == detached.height, "A detached window was still resized")
+
+            // If Hello already set remoteSize before the dedicated session window attached, fitNow fits immediately and updates videoViewport.
+            canvas.remoteSize = CGSize(width: 1920, height: 1080)
+            fit.attach(window: window, canvas: canvas, fitNow: true)
+            let lateBacking = canvas.convertToBacking(area())
+            let lateViewport = VideoViewport(width: 2 * Int(lateBacking.width / 2), height: 2 * Int(lateBacking.height / 2))
+            try require(WindowAspectFit.fills(area(), aspect: 16.0 / 9) && canvas.videoViewport == lateViewport,
+                        "Late attach with fitNow did not immediately fit window and update videoViewport: \(area()), \(String(describing: canvas.videoViewport))")
         }
 
         print("\(passed) passed, \(failed) failed")

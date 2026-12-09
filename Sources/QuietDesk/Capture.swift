@@ -1264,6 +1264,15 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    func matchesOutputDimensions(_ settings: StreamSettings, viewport: VideoViewport?) -> Bool {
+        queue.sync {
+            guard running, captureStarted, !reconfiguring, !frameFlow.encodingFailed,
+                  cursorOperationID == nil, cursorFrameWaiter == nil else { return false }
+            let (width, height) = settings.dimensions(width: sourceWidth, height: sourceHeight, viewport: viewport)
+            return width == outputWidth && height == outputHeight
+        }
+    }
+
     // Same-size, same-codec, same-chroma changes (bitrate and/or frame rate) update the running encoder and
     // capture interval in place without draining in-flight frames or restarting the media epoch.
     func updateEncodingParameters(_ settings: StreamSettings, viewport: VideoViewport? = nil, codec: VideoCodec? = nil,

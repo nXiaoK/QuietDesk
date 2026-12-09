@@ -123,7 +123,7 @@ extension PairingKey {
     var fingerprint: String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 }
 
-struct UnlockPasswordBinding {
+struct UnlockPasswordBinding: Equatable, Sendable {
     let preferenceID: String
     let storageKey: String
     private let pairingFingerprint: String?

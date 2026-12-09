@@ -153,6 +153,21 @@ public struct VideoTuningSession {
     public mutating func chooseViewport(_ viewport: VideoViewport?) {
         desiredViewport = viewport
     }
+    /// True when changing from an uncapped viewport to `next` cannot shrink the applied picture
+    /// and no other settings change is pending, so sending a viewport-only request would be a no-op.
+    public func isNoOpViewportUpdate(_ next: VideoViewport?) -> Bool {
+        guard pending == nil,
+              appliedViewport == nil,
+              desiredViewport == nil,
+              let next,
+              desired == applied.settings,
+              desiredCodec == appliedCodec,
+              desiredChroma == appliedChroma,
+              !colorPreferenceChanged else {
+            return false
+        }
+        return next.width >= applied.width + 2 && next.height >= applied.height + 2
+    }
     /// Asks for this codec from the next request on; only for a host that advertised it.
     public mutating func chooseCodec(_ codec: VideoCodec) {
         desiredCodec = codec

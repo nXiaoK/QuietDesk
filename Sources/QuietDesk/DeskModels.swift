@@ -480,8 +480,8 @@ final class DeskModels: ObservableObject {
         }
         session.applyInitialViewerViewOnly(startViewOnly)
         registerViewerSession(session)
-        session.startLaunchedSession(launch, idSecret: idSecret, displayWindow: displayWindow, displayHostID: displayHostID)
         openSessionWindow?(session.sessionID)
+        session.startLaunchedSession(launch, idSecret: idSecret, displayWindow: displayWindow, displayHostID: displayHostID)
         return session
     }
 

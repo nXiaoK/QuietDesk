@@ -20,7 +20,9 @@ final class SessionWindowFit {
         (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
     }
 
-    func attach(window: NSWindow, canvas: RemoteCanvas) {
+    var isPending: Bool { pending }
+
+    func attach(window: NSWindow, canvas: RemoteCanvas, fitNow: Bool = false) {
         guard self.window !== window || self.canvas !== canvas else { return }
         detach()
         self.window = window
@@ -33,6 +35,7 @@ final class SessionWindowFit {
                 MainActor.assumeIsolated { self?.liveResizeEnded() }
             }
         ]
+        if fitNow { pending = true }
         if pending { fitIfReady() }
     }
 
@@ -105,5 +108,6 @@ final class SessionWindowFit {
             maximum: CGSize(width: screen.width - chrome.width, height: screen.height - chrome.height))
         guard target != area else { return }
         window.setFrame(WindowAspectFit.frame(frame, before: before, area: area, target: target, screen: screen), display: true)
+        window.layoutIfNeeded()
     }
 }

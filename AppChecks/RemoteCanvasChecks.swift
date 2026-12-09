@@ -304,6 +304,54 @@ private struct PinnedToolbarMetricsFixture: View {
     }
 }
 
+private struct WindowedChromeFixture: View {
+    let canvas: RemoteCanvas
+    let onSelectSecondDisplay: () -> Void
+    let onOpenControls: () -> Void
+    let onCanary: () -> Void
+    let onMeasureTab2: (CGRect) -> Void
+    let onMeasureControls: (CGRect) -> Void
+    let onMeasureBottomBar: (CGRect) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Button("显示屏 1 (主)") {}
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                Button("显示屏 2 (副)") { onSelectSecondDisplay() }
+                    .buttonStyle(.plain)
+                    .padding(.horizontal, 8)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { onMeasureTab2($0) }
+                Spacer(minLength: 20)
+                FullScreenToolbarButton(title: "控制中心", symbol: "slider.horizontal.3", action: onOpenControls)
+                    .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { onMeasureControls($0) }
+            }
+            .padding(.leading, 78)
+            .padding(.trailing, 8)
+            .frame(maxWidth: .infinity)
+            .frame(height: 36)
+
+            CanvasView(canvas: canvas)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            HStack {
+                Button(action: onCanary) { Text("控制中 · 8 ms · 60 fps") }
+                    .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: 28)
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { onMeasureBottomBar($0) }
+        }
+        .ignoresSafeArea(.all, edges: .top)
+    }
+}
+
 @main
 private struct RemoteCanvasChecks {
     @MainActor
@@ -2313,6 +2361,98 @@ private struct RemoteCanvasChecks {
                     inputs.removeAll()
                     try interaction.click(at: CGPoint(x: strip.midX, y: size.height - (bar.maxY + 12)))
                     try require(inputs == [.down, .up], "Picture below the integrated toolbar did not receive clicks: \(inputs)")
+                }
+            }
+        }
+
+        if !activationOnly {
+            let size = CGSize(width: 960, height: 540)
+            let canvas = RemoteCanvas(frame: NSRect(origin: .zero, size: CGSize(width: 960, height: 476)))
+            canvas.remoteSize = CGSize(width: 1920, height: 1080)
+            canvas.canControl = true
+            var inputs: [RemoteInput.Kind] = []
+            var selectedTab2 = 0, openedControls = 0, bottomCanary = 0
+            var tab2Frame = CGRect.zero, controlsFrame = CGRect.zero, bottomFrame = CGRect.zero
+            canvas.onInput = { inputs.append($0.kind) }
+
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.toolbar = nil
+            let hosting = NSHostingView(rootView: WindowedChromeFixture(
+                canvas: canvas,
+                onSelectSecondDisplay: { selectedTab2 += 1 },
+                onOpenControls: { openedControls += 1 },
+                onCanary: { bottomCanary += 1 },
+                onMeasureTab2: { tab2Frame = $0 },
+                onMeasureControls: { controlsFrame = $0 },
+                onMeasureBottomBar: { bottomFrame = $0 }
+            ))
+            window.contentView = hosting
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderFrontRegardless()
+            defer { window.close() }
+
+            func settleWindow() {
+                for _ in 0..<4 {
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                    hosting.layoutSubtreeIfNeeded()
+                }
+            }
+            var eventNumber = 0
+            func clickWindow(at point: CGPoint) throws {
+                for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                    eventNumber += 1
+                    guard let event = NSEvent.mouseEvent(
+                        with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: eventNumber, clickCount: 1,
+                        pressure: type == .leftMouseUp ? 0 : 1
+                    ) else { throw CanvasCheckFailure("Could not build windowed chrome click") }
+                    window.sendEvent(event)
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+                }
+                settleWindow()
+            }
+
+            settleWindow()
+            let contentHeight = hosting.bounds.height
+            let name = "Hidden-titlebar windowed chrome exposes clickable display tabs, right controls, and bottom status bar"
+            if bottomFrame.height > 0 {
+                try? clickWindow(at: CGPoint(x: 40, y: contentHeight - bottomFrame.midY))
+            }
+            if bottomCanary != 1 {
+                print("SKIP \(name): this session delivers no pointer events to an off-screen titled SwiftUI window (bottom=\(bottomFrame), tab2=\(tab2Frame), controls=\(controlsFrame))")
+            } else {
+                run(name) {
+                    let zoomMaxX = window.standardWindowButton(.zoomButton).map { $0.convert($0.bounds, to: nil).maxX } ?? 0
+                    try require(window.titleVisibility == .hidden && window.titlebarAppearsTransparent
+                                && window.styleMask.contains(.fullSizeContentView) && window.toolbar == nil,
+                                "Window chrome lost hidden transparent full-size titlebar settings")
+                    try require(tab2Frame.minY >= 0 && tab2Frame.maxY <= 37 && tab2Frame.minX >= zoomMaxX,
+                                "Display tab 2 was occluded or collided with traffic lights: tab2=\(tab2Frame), zoomMaxX=\(zoomMaxX)")
+                    try require(controlsFrame.minY >= 0 && controlsFrame.maxY <= 37 && controlsFrame.maxX <= size.width,
+                                "Right control button was not inside the 36pt fused titlebar: \(controlsFrame)")
+                    try require(abs(bottomFrame.height - 28) < 1 && abs(bottomFrame.maxY - contentHeight) < 2,
+                                "Bottom real-time status bar was not anchored at bottom: \(bottomFrame) vs height \(contentHeight)")
+                    inputs.removeAll()
+                    try clickWindow(at: CGPoint(x: tab2Frame.midX, y: contentHeight - tab2Frame.midY))
+                    try require(selectedTab2 == 1 && inputs.isEmpty,
+                                "Clicking display tab 2 in the fused titlebar did not fire or leaked to canvas: selected=\(selectedTab2), inputs=\(inputs), tab2=\(tab2Frame), hit=\(String(describing: window.contentView?.superview?.hitTest(CGPoint(x: tab2Frame.midX, y: contentHeight - tab2Frame.midY))))")
+                    inputs.removeAll()
+                    try clickWindow(at: CGPoint(x: controlsFrame.midX, y: contentHeight - controlsFrame.midY))
+                    try require(openedControls == 1 && inputs.isEmpty,
+                                "Clicking right controls in the fused titlebar did not fire or leaked to canvas: opened=\(openedControls), inputs=\(inputs), controls=\(controlsFrame), hit=\(String(describing: window.contentView?.superview?.hitTest(CGPoint(x: controlsFrame.midX, y: contentHeight - controlsFrame.midY))))")
+                    inputs.removeAll()
+                    try clickWindow(at: CGPoint(x: size.width / 2, y: contentHeight / 2))
+                    try require(inputs == [.down, .up],
+                                "Remote canvas between fused top bar and bottom status bar did not receive clicks: \(inputs)")
                 }
             }
         }

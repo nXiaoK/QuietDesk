@@ -313,6 +313,7 @@ private struct ConnectionOptionsSections: View {
     var inline: Bool = false
     var inlineColumns: Bool = false
     var settingsActions: ConnectionSettingsActions? = nil
+    var openDisplayOverview: ((Bool) -> Void)? = nil
     @State private var inlineTab: InlineTab = .displayAndInput
     @State private var compactTab: CompactTab = .display
     @State private var showTypeTextSheet = false
@@ -446,6 +447,18 @@ private struct ConnectionOptionsSections: View {
                             .font(.caption)
                             .foregroundStyle(DeskPalette.secondary)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let openDisplayOverview, model.remoteDisplays.count > 1 {
+                        HStack(spacing: 6) {
+                            Text("多屏观看")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeskPalette.secondary)
+                            Spacer(minLength: 4)
+                            Button("缩略图…") { openDisplayOverview(false) }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                            Button("拼接观看…") { openDisplayOverview(true) }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                        }
                     }
                     Divider()
                 }
@@ -604,12 +617,19 @@ private struct ConnectionOptionsSections: View {
                             }
                             .buttonStyle(DeskButtonStyle(.danger))
                         } else {
-                            Button("输入文字 / 密码…") {
-                                model.canvas.releaseControl()
-                                showTypeTextSheet = true
+                            HStack(spacing: 6) {
+                                Button("键入剪贴板") {
+                                    model.typeLocalClipboardText()
+                                }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: compact))
+                                .disabled(model.remoteTypingUnavailableReason != nil)
+                                Button("输入文字 / 密码…") {
+                                    model.canvas.releaseControl()
+                                    showTypeTextSheet = true
+                                }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: compact))
+                                .disabled(model.remoteTypingUnavailableReason != nil)
                             }
-                            .buttonStyle(DeskButtonStyle(.secondary))
-                            .disabled(model.remoteTypingUnavailableReason != nil)
                         }
                     }
                     if !model.remoteTypingStatus.isEmpty {
@@ -883,6 +903,7 @@ struct SessionControlsView: View {
     let openEffects: () -> Void
     let openPortMapping: () -> Void
     var openFileTransfer: () -> Void = {}
+    var openDisplayOverview: ((Bool) -> Void)? = nil
     var endSession: (() -> Void)? = nil
 
     private var presentation: SessionToolsPresentation {
@@ -893,7 +914,7 @@ struct SessionControlsView: View {
                 inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
                 localViewOnly: model.viewerViewOnlyLock),
             keyboardSummary: "Caps Lock " + (!model.capsLockEnabled ? "关闭" : model.capsLockRunning ? "已就绪" : "待生效"),
-            fileTransferAvailable: model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
+            fileTransferAvailable: model.activeAccountFileTransferTarget != nil || model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
             standaloneServicesAvailable: !model.isDesktopIDSession)
     }
 
@@ -918,7 +939,9 @@ struct SessionControlsView: View {
                         MacReverseShareControls(share: model.viewerReverseShare)
                     }
                 } else {
-                    ConnectionOptionsSections(model: model, compact: true)
+                    ConnectionOptionsSections(model: model, compact: true, openDisplayOverview: openDisplayOverview.map { open in
+                        { stitched in close(); open(stitched) }
+                    })
                     SessionToolStack {
                     SessionToolGroup(title: "远程工具") {
                         MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)

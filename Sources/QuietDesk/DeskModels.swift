@@ -438,13 +438,23 @@ final class DeskModels: ObservableObject {
         return spawnViewerSession(with: launch, idSecret: idSecret, startViewOnly: startViewOnly)
     }
 
-    func displayAvailable(_ displayID: UInt32, beside source: DeskModel) -> Bool {
-        !viewerSessions.contains { session in
+    func sessionShowingDisplay(_ displayID: UInt32, beside source: DeskModel) -> DeskModel? {
+        viewerSessions.first { session in
             session !== source && session.displayWindowGroup == source.displayWindowGroup
                 && (session.displayWindowTarget == displayID
                     || (session.connected && (session.remoteSelectedDisplayID == displayID
                         || session.pendingRemoteDisplayID == displayID)))
         }
+    }
+
+    func primarySession(inGroupOf source: DeskModel) -> DeskModel? {
+        viewerSessions.first { session in
+            session.displayWindowGroup == source.displayWindowGroup && session.displayWindowTarget == nil
+        }
+    }
+
+    func displayAvailable(_ displayID: UInt32, beside source: DeskModel) -> Bool {
+        sessionShowingDisplay(displayID, beside: source) == nil
     }
 
     func displayPreviewFrame(for display: RemoteDisplayInfo, beside source: DeskModel) -> RemoteCanvas.DisplayPreview? {

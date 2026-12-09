@@ -101,7 +101,7 @@ struct QuietDeskApp: App {
             RemoteSessionSceneView(models: models, updates: updates, sessionID: sessionID)
         }
         .defaultSize(width: 1220, height: 800)
-        .windowToolbarStyle(.unified)
+        .windowStyle(.hiddenTitleBar)
         Window("文件中心", id: "file-center") {
             FileCenterView(models: models, account: models.services.account, manager: models.fileTransfers, viewer: models.viewer, host: models.host)
         }
@@ -450,6 +450,7 @@ struct DeskView: View {
     @State private var dismissedClipboardStatus = ""
     @State private var dismissedReceptionID: UUID?
     @State private var clipboardNoticeRevision: UInt64 = 0
+    @State private var titlebarLeadingInset: CGFloat = 78
 
     // Sharing and remote session windows run independently; only an active inline benchmark locks the hub.
     private var roleLocked: Bool { !isDedicatedSessionWindow && (routeBenchmarkRunner != nil || models.viewer.isRunningRouteBenchmark) }
@@ -500,6 +501,10 @@ struct DeskView: View {
                     if !immersive { windowedSessionToolbar }
                     if updates.showBanner && !immersive { UpdateBanner(controller: updates) }
                     remoteContent
+                    if !immersive {
+                        Divider()
+                        statusBar
+                    }
                 }
             } else {
                 VStack(spacing: 0) {
@@ -517,6 +522,12 @@ struct DeskView: View {
                 sessionChrome: sessionLayout && !immersive,
                 immersiveFullScreen: sessionLayout,
                 restorable: !isDedicatedSessionWindow,
+                windowTitle: sessionLayout ? remoteTitle : "",
+                leadingInset: { inset in
+                    if abs(titlebarLeadingInset - inset) > 0.5 {
+                        titlebarLeadingInset = inset
+                    }
+                },
                 resolved: { window in
                     if isDedicatedSessionWindow {
                         window.tabbingIdentifier = "QuietDesk.ViewerSession"
@@ -543,8 +554,6 @@ struct DeskView: View {
         .focusedSceneValue(\.viewerSession, isDedicatedSessionWindow ? model : nil)
         .frame(minWidth: 700, minHeight: 560)
         .ignoresSafeArea(.all, edges: immersive ? .all : (sessionLayout ? .top : []))
-        .navigationTitle(sessionLayout ? remoteTitle : "")
-        .navigationSubtitle(sessionLayout ? remoteSubtitle : "")
         .onChange(of: viewerHasSession) { _, activeSession in
             if activeSession, models.workspaceSection != .connect {
                 models.workspaceSection = .connect
@@ -676,20 +685,35 @@ struct DeskView: View {
         }
     }
 
-    private var windowedDisplayTabTitle: String {
-        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty,
-           let index = model.remoteDisplays.firstIndex(where: { $0.id == model.remoteSelectedDisplayID }) {
-            let name = model.remoteDisplays[index].name.trimmingCharacters(in: .whitespacesAndNewlines)
-            return name.isEmpty ? "显示屏 \(index + 1)" : "显示屏 \(index + 1) (\(name))"
+    private func windowedDisplayTabTitle(for display: RemoteDisplayInfo, index: Int) -> String {
+        let name = display.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "显示屏 \(index + 1)" : "显示屏 \(index + 1) (\(name))"
+    }
+
+    private func selectOrFocusWindowedDisplay(_ display: RemoteDisplayInfo) {
+        guard model.connected else { return }
+        if display.id == model.remoteSelectedDisplayID { return }
+        if let otherSession = models.sessionShowingDisplay(display.id, beside: model) {
+            models.focusViewerSession(otherSession)
+            return
         }
-        return "屏幕与空间"
+        if model.displayWindowTarget == nil {
+            guard !model.displaySwitchWorking else { return }
+            sessionAction { model.selectRemoteDisplay(display.id) }
+            return
+        }
+        if let main = models.primarySession(inGroupOf: model),
+           main !== model, main.connected, !main.displaySwitchWorking,
+           models.displayAvailable(display.id, beside: main) {
+            models.focusViewerSession(main)
+            main.selectRemoteDisplay(display.id)
+        } else {
+            models.openDisplayWindow(display.id, beside: model)
+        }
     }
 
     private var windowedSessionToolbar: some View {
-        let tabShape = UnevenRoundedRectangle(topLeadingRadius: 8, bottomLeadingRadius: 0,
-                                              bottomTrailingRadius: 0, topTrailingRadius: 8, style: .continuous)
-        return ZStack(alignment: .bottom) {
-            WindowTitlebarDragArea()
+        ZStack(alignment: .bottom) {
             Rectangle()
                 .fill(DeskPalette.hairline)
                 .frame(height: 1)
@@ -705,45 +729,57 @@ struct DeskView: View {
                         .foregroundStyle(DeskPalette.ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                        .frame(maxWidth: 136, alignment: .leading)
+                        .frame(maxWidth: 124, alignment: .leading)
                     Image(systemName: "lock.shield")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(DeskPalette.secondary)
-                        .help("端到端加密连接")
                 }
                 .padding(.trailing, 4)
+                .frame(maxHeight: .infinity)
+                .background { WindowTitlebarDragArea() }
+                .help("端到端加密连接（拖动此处可移动窗口）")
 
-                windowedDisplayTabMenu
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .padding(.horizontal, 10)
-                    .frame(height: 30)
-                    .background(DeskPalette.cardBackground, in: tabShape)
-                    .overlay {
-                        tabShape.strokeBorder(DeskPalette.hairline, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(DeskPalette.cardBackground)
-                            .frame(height: 1)
-                            .padding(.horizontal, 1)
-                            .allowsHitTesting(false)
-                    }
-                    .padding(.top, 6)
+                windowedDisplayTabs
 
-                if model.supportsDisplayWindows, model.displayWindowLaunch != nil, model.remoteDisplays.count > 1 {
+                if model.connected {
                     Menu {
-                        Section("在新窗口打开") {
-                            ForEach(model.remoteDisplays.filter { $0.id != model.remoteSelectedDisplayID }) { display in
-                                Button(display.summary) { models.openDisplayWindow(display.id, beside: model) }
-                                    .disabled(!model.connected || model.displaySwitchWorking
-                                              || !models.displayAvailable(display.id, beside: model))
+                        if model.supportsDisplayWindows, model.displayWindowLaunch != nil, model.remoteDisplays.count > 1 {
+                            Section("在新窗口打开") {
+                                ForEach(model.remoteDisplays.filter { $0.id != model.remoteSelectedDisplayID }) { display in
+                                    Button(display.summary) { models.openDisplayWindow(display.id, beside: model) }
+                                        .disabled(!model.connected || model.displaySwitchWorking
+                                                  || !models.displayAvailable(display.id, beside: model))
+                                }
                             }
                         }
-                        Divider()
-                        Button(QuietDeskText.text("缩略图…")) { openDisplayOverview(stitched: false) }
-                        Button(QuietDeskText.text("拼接观看…")) { openDisplayOverview(stitched: true) }
+                        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+                            Section("多屏观看") {
+                                Button(QuietDeskText.text("缩略图…")) { openDisplayOverview(stitched: false) }
+                                Button(QuietDeskText.text("拼接观看…")) { openDisplayOverview(stitched: true) }
+                            }
+                        }
+                        Section("远端桌面空间") {
+                            Button {
+                                sessionAction { model.sendDesktopAction(.previousSpace) }
+                            } label: {
+                                Label(RemoteDesktopAction.previousSpace.title, systemImage: RemoteDesktopAction.previousSpace.toolbarSymbol)
+                            }
+                            .disabled(model.desktopActionUnavailableReason != nil)
+
+                            Button {
+                                sessionAction { model.sendDesktopAction(.missionControl) }
+                            } label: {
+                                Label(QuietDeskText.text("调度中心…"), systemImage: RemoteDesktopAction.missionControl.toolbarSymbol)
+                            }
+                            .disabled(model.desktopActionUnavailableReason != nil)
+
+                            Button {
+                                sessionAction { model.sendDesktopAction(.nextSpace) }
+                            } label: {
+                                Label(RemoteDesktopAction.nextSpace.title, systemImage: RemoteDesktopAction.nextSpace.toolbarSymbol)
+                            }
+                            .disabled(model.desktopActionUnavailableReason != nil)
+                        }
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 12, weight: .medium))
@@ -754,7 +790,7 @@ struct DeskView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
-                    .help("在新窗口打开其他屏幕或查看多屏总览")
+                    .help("在新窗口打开显示器、多屏观看或切换远端桌面空间")
                 }
 
                 SessionMetricsTriggerPopover(
@@ -797,7 +833,9 @@ struct DeskView: View {
                     }
                 )
 
-                Spacer(minLength: 12)
+                Color.clear
+                    .frame(minWidth: 20, maxWidth: .infinity, maxHeight: .infinity)
+                    .background { WindowTitlebarDragArea() }
 
                 HStack(spacing: 2) {
                     if model.viewerInPresentation {
@@ -826,7 +864,7 @@ struct DeskView: View {
                         title: "控制中心",
                         symbol: "slider.horizontal.3",
                         selected: showOptions,
-                        help: QuietDeskText.text("打开控制中心（画质、键鼠、剪贴板、音频与会话工具）")
+                        help: QuietDeskText.text("展开控制中心与全部功能菜单（画质、多屏、键鼠、快捷键、剪贴板、音频、文件传输与会话工具）")
                     ) {
                         model.releaseControlForLocalUI()
                         showOptions.toggle()
@@ -839,6 +877,7 @@ struct DeskView: View {
                             openEffects: openSessionEffects,
                             openPortMapping: openPortMapping,
                             openFileTransfer: { models.openFileTransfer(for: model) },
+                            openDisplayOverview: { openDisplayOverview(stitched: $0) },
                             endSession: endCurrentSessionAction
                         )
                     }
@@ -859,8 +898,9 @@ struct DeskView: View {
                         Button(QuietDeskText.text("取消"), role: .cancel) {}
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.leading, 76)
+            .padding(.leading, titlebarLeadingInset)
             .padding(.trailing, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -872,18 +912,88 @@ struct DeskView: View {
         .accessibilityLabel(QuietDeskText.text("远程会话工具栏"))
     }
 
-    private var windowedDisplayTabMenu: some View {
-        Menu {
-            sessionScreenAndSpacesMenuItems
-        } label: {
-            Label(windowedDisplayTabTitle, systemImage: "display")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(DeskPalette.ink)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: 210, alignment: .leading)
+    @ViewBuilder
+    private var windowedDisplayTabs: some View {
+        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+            let displays = model.remoteDisplays
+            let maxTabWidth: CGFloat = displays.count <= 1 ? 210 : (displays.count == 2 ? 168 : 138)
+            ViewThatFits(in: .horizontal) {
+                windowedDisplayTabsRow(displays: displays, maxTabWidth: maxTabWidth)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    windowedDisplayTabsRow(displays: displays, maxTabWidth: maxTabWidth)
+                }
+                .frame(maxWidth: 460)
+            }
+        } else {
+            WindowedDisplayTabButton(
+                title: "显示屏 1",
+                active: true,
+                switching: false,
+                openedElsewhere: false,
+                maxWidth: 160,
+                help: model.desktopActionUnavailableReason ?? "当前远程显示屏",
+                action: {}
+            )
+            .contextMenu { sessionScreenAndSpacesMenuItems }
         }
-        .help(model.desktopActionUnavailableReason ?? QuietDeskText.text("切换远端显示器、桌面空间与调度中心"))
+    }
+
+    private func windowedDisplayTabsRow(displays: [RemoteDisplayInfo], maxTabWidth: CGFloat) -> some View {
+        HStack(alignment: .bottom, spacing: 3) {
+            ForEach(Array(displays.enumerated()), id: \.element.id) { index, display in
+                let active = display.id == model.remoteSelectedDisplayID
+                let switching = model.displaySwitchWorking && model.pendingRemoteDisplayID == display.id
+                let otherSession = models.sessionShowingDisplay(display.id, beside: model)
+                let title = windowedDisplayTabTitle(for: display, index: index)
+                let helpText: String = {
+                    if active { return "\(display.summary)（当前显示，右键可展开多屏与空间操作）" }
+                    if otherSession != nil { return "\(display.summary)（已在独立窗口显示，点按切换过去）" }
+                    return "切换到 \(display.summary)"
+                }()
+                WindowedDisplayTabButton(
+                    title: title,
+                    active: active,
+                    switching: switching,
+                    openedElsewhere: otherSession != nil,
+                    maxWidth: maxTabWidth,
+                    help: helpText,
+                    action: { selectOrFocusWindowedDisplay(display) }
+                )
+                .disabled(!model.connected || (model.displaySwitchWorking && !active && otherSession == nil))
+                .contextMenu {
+                    if !active {
+                        Button(otherSession != nil ? "切换到该显示器的窗口" : "切换到此显示器") {
+                            selectOrFocusWindowedDisplay(display)
+                        }
+                        .disabled(!model.connected || (model.displaySwitchWorking && otherSession == nil))
+                    }
+                    if model.supportsDisplayWindows, model.displayWindowLaunch != nil, displays.count > 1,
+                       !active, otherSession == nil {
+                        Button("在新窗口打开此显示器") {
+                            models.openDisplayWindow(display.id, beside: model)
+                        }
+                        .disabled(!model.connected || model.displaySwitchWorking)
+                    }
+                    Divider()
+                    Button(QuietDeskText.text("缩略图…")) { openDisplayOverview(stitched: false) }
+                    Button(QuietDeskText.text("拼接观看…")) { openDisplayOverview(stitched: true) }
+                    Divider()
+                    Button(RemoteDesktopAction.previousSpace.title) {
+                        sessionAction { model.sendDesktopAction(.previousSpace) }
+                    }
+                    .disabled(model.desktopActionUnavailableReason != nil)
+                    Button(QuietDeskText.text("调度中心…")) {
+                        sessionAction { model.sendDesktopAction(.missionControl) }
+                    }
+                    .disabled(model.desktopActionUnavailableReason != nil)
+                    Button(RemoteDesktopAction.nextSpace.title) {
+                        sessionAction { model.sendDesktopAction(.nextSpace) }
+                    }
+                    .disabled(model.desktopActionUnavailableReason != nil)
+                }
+            }
+        }
+        .frame(height: 36, alignment: .bottom)
     }
 
     private func openDisplayOverview(stitched: Bool) {
@@ -1421,6 +1531,7 @@ struct DeskView: View {
                                                 openTraffic: openTrafficStatistics, openEffects: openSessionEffects,
                                                 openPortMapping: openPortMapping,
                                                 openFileTransfer: { models.openFileTransfer(for: model) },
+                                                openDisplayOverview: { openDisplayOverview(stitched: $0) },
                                                 endSession: endCurrentSessionAction)
                                 .frame(height: min(708, max(0, geometry.size.height - 32)))
                                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1771,10 +1882,10 @@ struct DeskView: View {
                     statusPill(model.metrics.traffic)
                 }
             } else if sessionLayout {
-                HStack(spacing: 9) {
+                HStack(spacing: 7) {
                     Circle()
                         .fill(model.controlling ? DeskPalette.emerald : model.reconnecting ? DeskPalette.amber : DeskPalette.muted)
-                        .frame(width: 6.5, height: 6.5)
+                        .frame(width: 6, height: 6)
                         .accessibilityHidden(true)
                     Text(sessionStatusHeadline)
                         .fontWeight(.semibold)
@@ -1783,19 +1894,41 @@ struct DeskView: View {
                         .lineLimit(1)
                     if model.connected {
                         if !shortTransportLabel.isEmpty {
-                            Text(shortTransportLabel).help(model.mediaTransportStatus)
+                            Text("·").foregroundStyle(DeskPalette.hairline)
+                            Text(shortTransportLabel)
+                                .foregroundStyle(DeskPalette.secondary)
+                                .help(model.mediaTransportStatus)
                         }
                         SessionMetricsContent {
-                            Text(model.metrics.latency).help("控制通道往返延迟（RTT）")
-                            Text(model.metrics.frameRate).help("已解码的帧率")
+                            if !model.metrics.latency.isEmpty {
+                                Text("·").foregroundStyle(DeskPalette.hairline)
+                                Text(model.metrics.latency)
+                                    .foregroundStyle(DeskPalette.secondary)
+                                    .help("控制通道往返延迟（RTT）")
+                            }
+                            Text("·").foregroundStyle(DeskPalette.hairline)
+                            Text(model.metrics.frameRate)
+                                .foregroundStyle(DeskPalette.secondary)
+                                .help("已解码的帧率")
+                            Text("·").foregroundStyle(DeskPalette.hairline)
+                            Text(model.metrics.traffic)
+                                .foregroundStyle(DeskPalette.secondary)
+                                .help("实时收发速率")
+                            if !model.mediaLoss.isEmpty {
+                                Text("·").foregroundStyle(DeskPalette.hairline)
+                                Text(model.mediaLoss)
+                                    .foregroundStyle(model.mediaLossHigh ? DeskPalette.coral : DeskPalette.secondary)
+                                    .help("近 5 秒 UDP 视频分片丢包率")
+                            }
                         }
-                        if !model.resolution.isEmpty { Text(model.resolution) }
+                        if !model.resolution.isEmpty {
+                            Text("·").foregroundStyle(DeskPalette.hairline)
+                            Text(model.resolution.replacingOccurrences(of: " × ", with: "×"))
+                                .foregroundStyle(DeskPalette.secondary)
+                        }
                     }
                 }
                 .lineLimit(1)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 7))
 
                 Spacer(minLength: 6)
 
@@ -1804,10 +1937,11 @@ struct DeskView: View {
                         .foregroundStyle(DeskPalette.amber)
                         .lineLimit(1)
                 }
-                if model.connected && model.effectiveViewerCanControl {
-                    Text("⌃⌥Esc 释放键鼠").fixedSize()
+                if model.connected && model.effectiveViewerCanControl,
+                   let releaseCombo = model.shortcutPreferences.combo(for: .releaseControl) {
+                    Text("\(releaseCombo.displayString) 释放键鼠").fixedSize()
                 }
-                SessionMetricsPopover { SessionMetricsContent { metrics } }
+                SessionMetricsPopover(arrowEdge: .top) { SessionMetricsContent { metrics } }
             } else {
                 if models.viewer.working {
                     ProgressView().controlSize(.mini)
@@ -1835,9 +1969,9 @@ struct DeskView: View {
         .font(.system(size: 11))
         .monospacedDigit()
         .foregroundStyle(DeskPalette.muted)
-        .padding(.horizontal, sessionLayout ? 16 : 24)
-        .frame(height: sessionLayout ? 38 : 30)
-        .background(sessionLayout ? DeskPalette.cardBackground : DeskPalette.canvasBackground)
+        .padding(.horizontal, sessionLayout ? 12 : 24)
+        .frame(height: sessionLayout ? 28 : 30)
+        .background(sessionLayout ? DeskPalette.sidebarBackground : DeskPalette.canvasBackground)
         .help(sessionLayout ? "⌃⌥Esc 释放键鼠 · ⌃⌘F 全屏 · ⌃⌘S 远端截图 · Esc 发送到远端" : "")
     }
 
@@ -2097,7 +2231,83 @@ private struct WindowTitlebarDragArea: NSViewRepresentable {
     }
 }
 
+private struct WindowedDisplayTabButton: View {
+    let title: String
+    let active: Bool
+    let switching: Bool
+    let openedElsewhere: Bool
+    let maxWidth: CGFloat
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    private let activeShape = UnevenRoundedRectangle(
+        topLeadingRadius: 8, bottomLeadingRadius: 0,
+        bottomTrailingRadius: 0, topTrailingRadius: 8,
+        style: .continuous
+    )
+    private let inactiveShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if switching {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.72)
+                        .frame(width: 12, height: 12)
+                } else {
+                    Image(systemName: openedElsewhere ? "macwindow" : "display")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(active ? DeskPalette.ink : DeskPalette.secondary)
+                }
+                Text(title)
+                    .font(.system(size: 11.5, weight: active ? .medium : .regular))
+                    .foregroundStyle(active ? DeskPalette.ink : DeskPalette.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: maxWidth, alignment: .leading)
+            }
+            .padding(.horizontal, active ? 10 : 8)
+            .frame(height: active ? 30 : 25)
+            .background {
+                if active {
+                    activeShape.fill(DeskPalette.cardBackground)
+                } else if hovering {
+                    inactiveShape.fill(DeskPalette.insetBackground)
+                } else {
+                    inactiveShape.fill(Color.clear)
+                }
+            }
+            .overlay {
+                if active {
+                    activeShape
+                        .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if active {
+                    Rectangle()
+                        .fill(DeskPalette.cardBackground)
+                        .frame(height: 1)
+                        .padding(.horizontal, 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .padding(.top, active ? 6 : 5)
+            .padding(.bottom, active ? 0 : 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .help(help)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
 private struct SessionMetricsPopover<Content: View>: View {
+    var arrowEdge: Edge = .bottom
     @ViewBuilder let content: () -> Content
     @State private var isPresented = false
 
@@ -2110,7 +2320,7 @@ private struct SessionMetricsPopover<Content: View>: View {
         .buttonStyle(DeskButtonStyle(.quiet))
         .accessibilityLabel(QuietDeskText.text("连接信息"))
         .help(QuietDeskText.text("连接信息"))
-        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+        .popover(isPresented: $isPresented, arrowEdge: arrowEdge) {
             VStack(alignment: .leading, spacing: 10) {
                 Label(QuietDeskText.text("连接信息"), systemImage: "info.circle")
                     .font(.system(size: 14, weight: .semibold))
@@ -2826,6 +3036,8 @@ private struct WindowReader: NSViewRepresentable {
     let sessionChrome: Bool
     var immersiveFullScreen: Bool = false
     var restorable: Bool = true
+    var windowTitle: String = ""
+    var leadingInset: ((CGFloat) -> Void)? = nil
     let resolved: (NSWindow) -> Void
     let fullScreen: (Bool) -> Void
     var willClose: (() -> Void)? = nil
@@ -2834,22 +3046,27 @@ private struct WindowReader: NSViewRepresentable {
         view.sessionChrome = sessionChrome
         view.immersiveFullScreen = immersiveFullScreen
         view.restorable = restorable
+        view.windowTitle = windowTitle
+        view.leadingInset = leadingInset
         view.resolved = resolved
         view.fullScreen = fullScreen
         view.willClose = willClose
         return view
     }
     func updateNSView(_ view: Probe, context: Context) {
-        let chromeChanged = view.sessionChrome != sessionChrome
+        let propsChanged = view.sessionChrome != sessionChrome
             || view.immersiveFullScreen != immersiveFullScreen
             || view.restorable != restorable
+            || view.windowTitle != windowTitle
         view.sessionChrome = sessionChrome
         view.immersiveFullScreen = immersiveFullScreen
         view.restorable = restorable
+        view.windowTitle = windowTitle
+        view.leadingInset = leadingInset
         view.resolved = resolved
         view.fullScreen = fullScreen
         view.willClose = willClose
-        if chromeChanged {
+        if propsChanged || view.needsChromeSync {
             view.applyWindowChrome()
             DispatchQueue.main.async { [weak view] in
                 view?.applyWindowChrome()
@@ -2860,14 +3077,53 @@ private struct WindowReader: NSViewRepresentable {
         var sessionChrome = false
         var immersiveFullScreen = false
         var restorable = true
+        var windowTitle = ""
+        var leadingInset: ((CGFloat) -> Void)?
         var resolved: ((NSWindow) -> Void)?
         var fullScreen: ((Bool) -> Void)?
         var willClose: (() -> Void)?
         private var enteringFullScreen = false
         private var observers: [NSObjectProtocol] = []
+
+        var needsChromeSync: Bool {
+            guard let window else { return false }
+            if window.isRestorable != restorable { return true }
+            if !windowTitle.isEmpty, window.title != windowTitle { return true }
+            let inFullScreen = enteringFullScreen || window.styleMask.contains(.fullScreen)
+            if inFullScreen {
+                return immersiveFullScreen && (!window.styleMask.contains(.fullSizeContentView)
+                    || window.titleVisibility != .hidden
+                    || !window.titlebarAppearsTransparent
+                    || window.titlebarSeparatorStyle != .none
+                    || window.toolbar?.isVisible == true)
+            }
+            if sessionChrome {
+                return !window.styleMask.contains(.fullSizeContentView)
+                    || !window.titlebarAppearsTransparent
+                    || window.titleVisibility != .hidden
+                    || window.titlebarSeparatorStyle != .none
+                    || !window.subtitle.isEmpty
+                    || window.toolbar != nil
+            }
+            return window.styleMask.contains(.fullSizeContentView)
+                || window.titlebarAppearsTransparent
+                || window.titleVisibility != .hidden
+                || window.titlebarSeparatorStyle != .none
+                || window.toolbar?.isVisible == true
+        }
+
+        private func reportLeadingInset(for window: NSWindow) {
+            guard sessionChrome, let zoom = window.standardWindowButton(.zoomButton) else { return }
+            let frameInWindow = zoom.convert(zoom.bounds, to: nil)
+            if frameInWindow.maxX.isFinite, frameInWindow.maxX > 40, frameInWindow.maxX < 140 {
+                leadingInset?(max(78, ceil(frameInWindow.maxX) + 12))
+            }
+        }
+
         func applyWindowChrome() {
             guard let window else { return }
             if window.isRestorable != restorable { window.isRestorable = restorable }
+            if !windowTitle.isEmpty, window.title != windowTitle { window.title = windowTitle }
             let inFullScreen = enteringFullScreen || window.styleMask.contains(.fullScreen)
             if inFullScreen {
                 if immersiveFullScreen {
@@ -2892,6 +3148,11 @@ private struct WindowReader: NSViewRepresentable {
                 if !window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = true }
                 if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
                 if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
+                if !window.subtitle.isEmpty { window.subtitle = "" }
+                if window.toolbar != nil {
+                    window.toolbar?.isVisible = false
+                    window.toolbar = nil
+                }
             } else {
                 // AppKit reserves the title bar above the workspace, including after a resize.
                 if window.styleMask.contains(.fullSizeContentView) {
@@ -2900,14 +3161,15 @@ private struct WindowReader: NSViewRepresentable {
                 if window.titlebarAppearsTransparent { window.titlebarAppearsTransparent = false }
                 if window.titleVisibility != .hidden { window.titleVisibility = .hidden }
                 if window.titlebarSeparatorStyle != .none { window.titlebarSeparatorStyle = .none }
+                if window.toolbar?.isVisible == true { window.toolbar?.isVisible = false }
             }
-            if window.toolbar?.isVisible == true { window.toolbar?.isVisible = false }
             for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(buttonType) {
                     if button.isHidden { button.isHidden = false }
                     if button.superview?.isHidden == true { button.superview?.isHidden = false }
                 }
             }
+            reportLeadingInset(for: window)
         }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -2922,6 +3184,19 @@ private struct WindowReader: NSViewRepresentable {
             }
             resolved?(window)
             fullScreen?(window.styleMask.contains(.fullScreen))
+            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if self.needsChromeSync { self.applyWindowChrome() }
+                    else if let window = self.window { self.reportLeadingInset(for: window) }
+                }
+            })
+            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window = self.window else { return }
+                    self.reportLeadingInset(for: window)
+                }
+            })
             observers.append(NotificationCenter.default.addObserver(forName: NSWindow.willEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.enteringFullScreen = true

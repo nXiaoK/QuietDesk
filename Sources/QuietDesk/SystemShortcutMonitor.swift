@@ -6,7 +6,9 @@ import QuietDeskCore
 @MainActor
 final class SystemShortcutMonitor {
     var scope: () -> SystemShortcutScope = { SystemShortcutScope() }
+    var preferences: () -> SystemShortcutPreferences = { SystemShortcutPreferences() }
     var onEvent: ((NSEvent) -> Void)?
+    var onLocalException: (() -> Void)?
     var onFailure: ((String) -> Void)?
     private var tap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -51,7 +53,20 @@ final class SystemShortcutMonitor {
                     default: return Unmanaged.passUnretained(event)
                     }
                     let code = event.getIntegerValueField(.keyboardEventKeycode)
-                    guard (0...127).contains(code), monitor.routing.route(kind: kind, keyCode: UInt16(code), scope: scope) == .capture else {
+                    let flags = SystemShortcutMonitor.normalizedModifierFlags(from: event.flags)
+                    let preferences = monitor.preferences()
+                    guard (0...127).contains(code) else {
+                        return Unmanaged.passUnretained(event)
+                    }
+                    let keyCode = UInt16(code)
+                    guard monitor.routing.route(kind: kind, keyCode: keyCode, flags: flags, scope: scope, preferences: preferences) == .capture else {
+                        if kind == .keyDown, preferences.isLocalException(keyCode: keyCode, flags: flags) {
+                            let token = monitor.generation
+                            DispatchQueue.main.async { [weak monitor] in
+                                guard let monitor, monitor.generation == token, monitor.scope().isActive else { return }
+                                monitor.onLocalException?()
+                            }
+                        }
                         return Unmanaged.passUnretained(event)
                     }
                     guard let copy = event.copy() else {
@@ -89,6 +104,15 @@ final class SystemShortcutMonitor {
         routing.reset()
         if let tap { CGEvent.tapEnable(tap: tap, enable: false); CFMachPortInvalidate(tap); self.tap = nil }
         if let runLoopSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes); self.runLoopSource = nil }
+    }
+
+    private static func normalizedModifierFlags(from cgFlags: CGEventFlags) -> UInt64 {
+        var flags: UInt64 = 0
+        if cgFlags.contains(.maskShift) { flags |= KeyboardShortcutCombo.shiftMask }
+        if cgFlags.contains(.maskControl) { flags |= KeyboardShortcutCombo.controlMask }
+        if cgFlags.contains(.maskAlternate) { flags |= KeyboardShortcutCombo.optionMask }
+        if cgFlags.contains(.maskCommand) { flags |= KeyboardShortcutCombo.commandMask }
+        return flags
     }
 
     deinit {

@@ -180,6 +180,10 @@ final class DeskModels: ObservableObject {
             viewer.onConnectionDiagnosticReport = onConnectionDiagnosticReport
             for session in viewerSessions {
                 session.onConnectionDiagnosticReport = onConnectionDiagnosticReport
+        session.onOpenFileTransferShortcut = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.openFileTransfer(for: session)
+        }
             }
         }
     }
@@ -200,6 +204,10 @@ final class DeskModels: ObservableObject {
         let initialHost = host.autoStartSharing
         selected = initialHost ? .host : .viewer
         workspaceSection = initialHost ? .sharing : .connect
+        viewer.onOpenFileTransferShortcut = { [weak self, weak viewer] in
+            guard let self, let viewer else { return }
+            self.openFileTransfer(for: viewer)
+        }
     }
 
     var changes: AnyPublisher<Void, Never> {
@@ -467,6 +475,10 @@ final class DeskModels: ObservableObject {
     ) -> DeskModel {
         let session = DeskModel(mode: .viewer, services: services)
         session.onConnectionDiagnosticReport = onConnectionDiagnosticReport
+        session.onOpenFileTransferShortcut = { [weak self, weak session] in
+            guard let self, let session else { return }
+            self.openFileTransfer(for: session)
+        }
         session.displayWindowGroup = group
         session.displayAvailableInWindow = { [weak self, weak session] display in
             guard let self, let session else { return false }

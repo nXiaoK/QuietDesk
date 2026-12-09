@@ -316,6 +316,7 @@ private struct ConnectionOptionsSections: View {
     @State private var inlineTab: InlineTab = .displayAndInput
     @State private var compactTab: CompactTab = .display
     @State private var showTypeTextSheet = false
+    @State private var showShortcutConfig = false
 
     private var showsSessionControls: Bool { compact || model.connected }
 
@@ -355,6 +356,9 @@ private struct ConnectionOptionsSections: View {
         .toggleStyle(.switch)
         .controlSize(.small)
         .tint(DeskPalette.accent)
+        .sheet(isPresented: $showShortcutConfig) {
+            ShortcutConfigurationSheet(model: model, done: { showShortcutConfig = false })
+        }
     }
 
     private var inlineOptions: some View {
@@ -518,6 +522,28 @@ private struct ConnectionOptionsSections: View {
                 detail: model.viewerViewOnlyLock ? "已锁定键鼠发送，画面照常播放" : nil,
                 isOn: Binding(get: { model.viewerViewOnlyLock }, set: { model.setViewerViewOnlyLock($0) })
             )
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                compactToggleRow(
+                    "发送系统快捷键到被控端",
+                    detail: "开启时，系统快捷键（如 Command+Tab）将传给被控端。可通过「配置快捷键」配置例外的按键。",
+                    isOn: $model.sendSystemShortcutsToRemote
+                )
+                HStack(spacing: 8) {
+                    if !model.shortcutPreferences.localExceptions.isEmpty {
+                        Text("已配置 \(model.shortcutPreferences.localExceptions.count) 项例外")
+                            .font(.caption)
+                            .foregroundStyle(DeskPalette.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Button("配置快捷键") {
+                        model.releaseControlForLocalUI()
+                        showShortcutConfig = true
+                    }
+                    .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                }
+                .padding(.bottom, compact ? 6 : 8)
+            }
             Divider()
             compactToggleRow(
                 "本地即时光标",
@@ -1060,6 +1086,7 @@ private struct CapsLockDetails: View {
     @ObservedObject var model: DeskModel
     var embedded = false
     var compact = false
+    @State private var showShortcutConfig = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 12 : 16) {
@@ -1094,6 +1121,9 @@ private struct CapsLockDetails: View {
             }
         }
         .tint(DeskPalette.accent)
+        .sheet(isPresented: $showShortcutConfig) {
+            ShortcutConfigurationSheet(model: model, done: { showShortcutConfig = false })
+        }
     }
 
     private var forwardingGroup: some View {
@@ -1111,23 +1141,31 @@ private struct CapsLockDetails: View {
                     }
                 }
                 Divider()
-                DeskSettingsRow(title: "系统快捷键") {
+                DeskSettingsRow(title: "发送系统快捷键到被控端",
+                                detail: "开启时，系统快捷键（如 Command+Tab）将传给被控端。可通过「配置快捷键」配置例外的按键。") {
+                    HStack(spacing: 8) {
+                        Button("配置快捷键") {
+                            model.releaseControlForLocalUI()
+                            showShortcutConfig = true
+                        }
+                        .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                        Toggle("发送系统快捷键到被控端", isOn: $model.sendSystemShortcutsToRemote)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                    }
+                }
+                Divider()
+                DeskSettingsRow(title: "系统快捷键状态") {
                     Text(model.systemShortcutStatus)
                         .font(.system(size: 12.5))
                         .foregroundStyle(model.systemShortcutsRunning ? DeskPalette.emerald : DeskPalette.secondary)
-                }
-                Divider()
-                DeskSettingsRow(title: "窗口模式也转发系统快捷键",
-                                detail: "控制画面有焦点时转发 ⌘Tab、⌘空格等快捷键。按 ⌃⌥Esc 释放控制，关闭此项时仅在全屏转发。") {
-                    Toggle("窗口模式也转发系统快捷键", isOn: $model.systemShortcutsInWindow)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .multilineTextAlignment(.trailing)
                 }
                 if model.canEditDeviceKeyboardPreset {
                     Divider()
-                    DeskSettingsRow(title: "此设备的窗口快捷键") {
-                        Picker("此设备的窗口快捷键", selection: Binding<Bool?>(
+                    DeskSettingsRow(title: "此设备的系统快捷键") {
+                        Picker("此设备的系统快捷键", selection: Binding<Bool?>(
                             get: { model.keyboardShortcutOverride }, set: model.setDeviceKeyboardShortcutOverride
                         )) {
                             Text("使用全局设置").tag(Bool?.none)
@@ -1139,24 +1177,20 @@ private struct CapsLockDetails: View {
                 Divider()
                 DeskSettingsRow(title: "释放控制 / 退出全屏") {
                     HStack(spacing: 8) {
-                        keycap("⌃⌥Esc", help: "Control + Option + Esc")
-                        keycap("⌃⌘F", help: "Control + Command + F")
+                        if let release = model.shortcutPreferences.combo(for: .releaseControl) {
+                            ShortcutKeycapRow(combo: release)
+                        } else {
+                            Text("未设置").font(.caption).foregroundStyle(DeskPalette.muted)
+                        }
+                        if let full = model.shortcutPreferences.combo(for: .toggleFullScreen) {
+                            ShortcutKeycapRow(combo: full)
+                        } else {
+                            Text("未设置").font(.caption).foregroundStyle(DeskPalette.muted)
+                        }
                     }
                 }
             }
         }
-    }
-
-    private func keycap(_ label: String, help: String) -> some View {
-        Text(label)
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(DeskPalette.ink)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 5))
-            .overlay { RoundedRectangle(cornerRadius: 5).strokeBorder(DeskPalette.hairline, lineWidth: 1) }
-            .help(help)
-            .accessibilityLabel(help)
     }
 
     private var behaviorGroup: some View {
@@ -1377,6 +1411,368 @@ struct RemoteTypeTextSheet: View {
             done()
         } else {
             localError = model.remoteTypingStatus
+        }
+    }
+}
+
+private struct ShortcutKeycapRow: View {
+    let combo: KeyboardShortcutCombo
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(combo.keycapTokens.enumerated()), id: \.offset) { _, token in
+                Text(token)
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(DeskPalette.accent)
+                    .padding(.horizontal, token.count > 1 ? 7 : 6)
+                    .frame(minWidth: 24, minHeight: 22)
+                    .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(combo.displayString)
+    }
+}
+
+private struct ShortcutConfigurationSheet: View {
+    private enum RecordingTarget: Equatable {
+        case newException
+        case function(LocalControlShortcut)
+    }
+
+    @ObservedObject var model: DeskModel
+    let done: () -> Void
+    @State private var recordingTarget: RecordingTarget?
+    @State private var validationHint: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("配置快捷键")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(DeskPalette.ink)
+                    Text("设置保留在控制端本机执行的例外按键，以及 QuietDesk 本地功能快捷键。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+                Spacer(minLength: 8)
+                Button(recordingTarget == .newException ? "取消录入" : "添加控制端快捷键") {
+                    validationHint = nil
+                    recordingTarget = recordingTarget == .newException ? nil : .newException
+                }
+                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                .disabled(recordingTarget != .newException
+                          && model.shortcutPreferences.localExceptions.count >= SystemShortcutPreferences.maximumExceptions)
+            }
+
+            if let validationHint {
+                Text(validationHint)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.amber)
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    exceptionsSection
+                    functionShortcutsSection
+                }
+                .padding(.trailing, 2)
+            }
+            .frame(maxHeight: 440)
+
+            Divider()
+
+            HStack(spacing: 10) {
+                Button("恢复默认") {
+                    recordingTarget = nil
+                    validationHint = nil
+                    model.resetShortcutPreferences()
+                }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(model.shortcutPreferences.isDefault)
+
+                Spacer()
+
+                Button("完成") {
+                    recordingTarget = nil
+                    done()
+                }
+                .buttonStyle(DeskButtonStyle(.primary))
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 548)
+        .deskSurface()
+        .background {
+            ShortcutKeyCaptureBridge(
+                active: recordingTarget != nil,
+                onCancel: {
+                    recordingTarget = nil
+                    validationHint = nil
+                },
+                onCapture: { keyCode, flags in
+                    handleCapturedKey(keyCode: keyCode, flags: flags)
+                }
+            )
+            .frame(width: 0, height: 0)
+        }
+        .onAppear { model.releaseControlForLocalUI() }
+        .onDisappear {
+            recordingTarget = nil
+            model.resumeControlAfterLocalUI()
+        }
+    }
+
+    private var exceptionsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("例外快捷键")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DeskPalette.ink)
+                    Text("\(model.shortcutPreferences.localExceptions.count)/\(SystemShortcutPreferences.maximumExceptions)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+                Text("开启「发送系统快捷键到被控端」时，以下组合键仍保留在控制端本机执行，不会发送到被控端。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+            }
+
+            DeskSurfaceCard(padding: 0, cornerRadius: 10) {
+                VStack(spacing: 0) {
+                    if recordingTarget == .newException {
+                        HStack(spacing: 10) {
+                            Image(systemName: "record.circle")
+                                .foregroundStyle(DeskPalette.accent)
+                            Text("请直接按下要保留在本机的快捷键组合（按 Esc 取消）…")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(DeskPalette.accent)
+                            Spacer()
+                            Button("取消") {
+                                recordingTarget = nil
+                                validationHint = nil
+                            }
+                            .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(DeskPalette.selection.opacity(0.45))
+                        if !model.shortcutPreferences.localExceptions.isEmpty {
+                            Divider()
+                        }
+                    }
+
+                    if model.shortcutPreferences.localExceptions.isEmpty && recordingTarget != .newException {
+                        HStack {
+                            Text("尚未添加例外按键。可点击右上角「添加控制端快捷键」录入，或直接点选下方常用项。")
+                                .font(.system(size: 12))
+                                .foregroundStyle(DeskPalette.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                    } else {
+                        ForEach(Array(model.shortcutPreferences.localExceptions.enumerated()), id: \.element) { index, combo in
+                            if index > 0 { Divider() }
+                            HStack(spacing: 10) {
+                                Text(exceptionDisplayName(for: combo))
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(DeskPalette.ink)
+                                Spacer()
+                                ShortcutKeycapRow(combo: combo)
+                                Button("移除") {
+                                    model.removeLocalShortcutException(combo)
+                                }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                        }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            let remainingSuggestions = SystemShortcutPreferences.suggestedExceptions.filter {
+                !model.shortcutPreferences.localExceptions.contains($0.combo)
+            }
+            if !remainingSuggestions.isEmpty {
+                HStack(spacing: 6) {
+                    Text("快速添加：")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(DeskPalette.secondary)
+                    ForEach(remainingSuggestions, id: \.combo) { item in
+                        Button {
+                            validationHint = nil
+                            _ = model.addLocalShortcutException(item.combo)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(item.title)
+                                Text(item.combo.displayString)
+                                    .foregroundStyle(DeskPalette.accent)
+                            }
+                            .font(.system(size: 11.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(model.shortcutPreferences.localExceptions.count >= SystemShortcutPreferences.maximumExceptions)
+                    }
+                }
+            }
+        }
+    }
+
+    private var functionShortcutsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("功能快捷键")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Text("按下以下快捷键时，仅在本地触发对应功能，不会发送到被控端。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+            }
+
+            DeskSurfaceCard(padding: 0, cornerRadius: 10) {
+                VStack(spacing: 0) {
+                    ForEach(Array(LocalControlShortcut.allCases.enumerated()), id: \.element) { index, action in
+                        if index > 0 { Divider() }
+                        let isRecording = recordingTarget == .function(action)
+                        let combo = model.shortcutPreferences.combo(for: action)
+                        HStack(spacing: 10) {
+                            Text(action.title)
+                                .font(.system(size: 13))
+                                .foregroundStyle(DeskPalette.ink)
+                            Spacer(minLength: 8)
+                            if isRecording {
+                                Text("按下快捷键…")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(DeskPalette.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                if combo != nil {
+                                    Button("清除") {
+                                        model.setLocalFunctionShortcut(nil, for: action)
+                                        recordingTarget = nil
+                                        validationHint = nil
+                                    }
+                                    .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                                }
+                                Button("取消") {
+                                    recordingTarget = nil
+                                    validationHint = nil
+                                }
+                                .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                            } else {
+                                if let combo {
+                                    ShortcutKeycapRow(combo: combo)
+                                }
+                                Button("编辑") {
+                                    validationHint = nil
+                                    recordingTarget = .function(action)
+                                }
+                                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private func exceptionDisplayName(for combo: KeyboardShortcutCombo) -> String {
+        if let suggestion = SystemShortcutPreferences.suggestedExceptions.first(where: { $0.combo == combo }) {
+            return suggestion.title
+        }
+        return "控制端例外快捷键"
+    }
+
+    private func handleCapturedKey(keyCode: UInt16, flags: UInt64) {
+        guard let target = recordingTarget else { return }
+        guard let combo = KeyboardShortcutCombo(keyCode: keyCode, flags: flags) else {
+            validationHint = "请至少按住一个修饰键（⌘ / ⌃ / ⌥ / ⇧）并配一个按键，或使用功能键 F1–F20。"
+            return
+        }
+        validationHint = nil
+        switch target {
+        case .newException:
+            if !model.addLocalShortcutException(combo) {
+                validationHint = "最多可配置 \(SystemShortcutPreferences.maximumExceptions) 项例外快捷键。"
+            }
+        case .function(let action):
+            model.setLocalFunctionShortcut(combo, for: action)
+        }
+        recordingTarget = nil
+    }
+}
+
+private struct ShortcutKeyCaptureBridge: NSViewRepresentable {
+    let active: Bool
+    let onCancel: () -> Void
+    let onCapture: (UInt16, UInt64) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSView { NSView(frame: .zero) }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.update(active: active, onCancel: onCancel, onCapture: onCapture)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.stop()
+    }
+
+    @MainActor
+    final class Coordinator {
+        private var monitor: Any?
+        private var onCancel: (() -> Void)?
+        private var onCapture: ((UInt16, UInt64) -> Void)?
+
+        func update(active: Bool, onCancel: @escaping () -> Void, onCapture: @escaping (UInt16, UInt64) -> Void) {
+            self.onCancel = onCancel
+            self.onCapture = onCapture
+            if active {
+                startIfNeeded()
+            } else {
+                stop()
+            }
+        }
+
+        private func startIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self else { return event }
+                let rawFlags = UInt64(event.modifierFlags.rawValue)
+                let relevant = rawFlags & KeyboardShortcutCombo.relevantModifierMask
+                if event.keyCode == 53, relevant == 0 {
+                    self.onCancel?()
+                    return nil
+                }
+                self.onCapture?(event.keyCode, rawFlags)
+                return nil
+            }
+        }
+
+        func stop() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
         }
     }
 }

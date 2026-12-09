@@ -99,4 +99,77 @@ func runSystemShortcutChecks() {
         }
         try check(nativeUp.type == .keyUp && nativeUp.keyCode == 49, "Release changed type or key")
     }
+
+    run("Unified system-shortcut switch, local exceptions, and editable function shortcuts route and persist cleanly") {
+        let cmd = KeyboardShortcutCombo.commandMask
+        let ctrl = KeyboardShortcutCombo.controlMask
+        let opt = KeyboardShortcutCombo.optionMask
+        let shift = KeyboardShortcutCombo.shiftMask
+
+        // Master switch off disables capture in both fullscreen and windowed modes.
+        var disabled = active
+        disabled.capturesInWindow = true
+        disabled.capturesSystemShortcuts = false
+        var routing = SystemShortcutRouting()
+        try check(!disabled.isActive && routing.route(kind: .keyDown, keyCode: 48, flags: cmd, scope: disabled,
+                                                      preferences: SystemShortcutPreferences()) == .passThrough,
+                  "Master switch off still captured Command-Tab")
+
+        // Combo validation rejects bare letters, bare Escape, modifier-only keys, and out-of-range keyCodes.
+        try check(KeyboardShortcutCombo(keyCode: 0, flags: 0) == nil
+                  && KeyboardShortcutCombo(keyCode: 53, flags: 0) == nil
+                  && KeyboardShortcutCombo(keyCode: 55, flags: cmd) == nil
+                  && KeyboardShortcutCombo(keyCode: 128, flags: cmd) == nil,
+                  "Invalid shortcut combinations were accepted")
+        guard let cmdSpace = KeyboardShortcutCombo(keyCode: 49, flags: cmd),
+              let cmdTab = KeyboardShortcutCombo(keyCode: 48, flags: cmd),
+              let optCmdB = KeyboardShortcutCombo(keyCode: 11, flags: opt | cmd),
+              let f12 = KeyboardShortcutCombo(keyCode: 111, flags: 0) else {
+            throw CheckFailure("Valid shortcut combinations failed to construct")
+        }
+        try check(cmdSpace.keycapTokens == ["⌘", "Space"] && cmdTab.displayString == "⌘⇥"
+                  && optCmdB.keycapTokens == ["⌥", "⌘", "B"] && f12.displayString == "F12",
+                  "Shortcut keycap formatting was unexpected")
+
+        // Exceptions pass through while non-exception shortcuts still capture; modifiers pass through when exceptions exist.
+        var prefs = SystemShortcutPreferences()
+        try check(prefs.addLocalException(cmdSpace), "Could not add Command-Space exception")
+        var windowedActive = active
+        windowedActive.fullScreen = false
+        windowedActive.capturesInWindow = true
+        try check(routing.route(kind: .flags, keyCode: 55, flags: cmd, scope: windowedActive, preferences: prefs) == .passThrough,
+                  "Command flags did not pass through when local exceptions were configured")
+        try check(routing.route(kind: .keyDown, keyCode: 49, flags: cmd, scope: windowedActive, preferences: prefs) == .passThrough
+                  && routing.route(kind: .keyUp, keyCode: 49, flags: cmd, scope: windowedActive, preferences: prefs) == .passThrough,
+                  "Configured exception Command-Space was swallowed instead of passing through")
+        try check(routing.route(kind: .keyDown, keyCode: 48, flags: cmd, scope: windowedActive, preferences: prefs) == .capture
+                  && routing.route(kind: .keyUp, keyCode: 48, flags: cmd, scope: windowedActive, preferences: prefs) == .capture,
+                  "Non-exception Command-Tab was not captured")
+
+        // Editable function shortcuts resolve conflicts cleanly and round-trip via Codable including cleared bindings.
+        prefs.setFunctionShortcut(optCmdB, for: .previousDisplay)
+        prefs.setFunctionShortcut(nil, for: .captureRemoteFrame)
+        try check(prefs.localAction(keyCode: 11, flags: opt | cmd) == .previousDisplay
+                  && prefs.localAction(keyCode: 1, flags: ctrl | cmd) == nil,
+                  "Custom or cleared function shortcut did not take effect")
+        // Reassigning cmdSpace to a function shortcut removes it from localExceptions to prevent conflicts.
+        prefs.setFunctionShortcut(cmdSpace, for: .nextDisplay)
+        try check(!prefs.isLocalException(keyCode: 49, flags: cmd)
+                  && prefs.localAction(keyCode: 49, flags: cmd) == .nextDisplay,
+                  "Function shortcut assignment did not clear conflicting exception")
+        // Adding a conflicting exception removes the function shortcut.
+        try check(prefs.addLocalException(optCmdB) && prefs.combo(for: .previousDisplay) == nil,
+                  "Adding exception did not clear conflicting function shortcut")
+
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(SystemShortcutPreferences.self, from: encoded)
+        try check(decoded == prefs && decoded.combo(for: .captureRemoteFrame) == nil,
+                  "SystemShortcutPreferences did not round-trip cleanly via JSON")
+        try check(KeyboardShortcutCombo(keyCode: 21, flags: cmd | shift)?.displayString == "⇧⌘4",
+                  "Shift-Command-4 formatting changed")
+        prefs.resetToDefault()
+        try check(prefs.isDefault && prefs.localExceptions.isEmpty
+                  && prefs.localAction(keyCode: 53, flags: ctrl | opt) == .releaseControl,
+                  "resetToDefault did not restore default shortcuts")
+    }
 }

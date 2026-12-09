@@ -751,6 +751,7 @@ final class RemoteCanvas: NSView {
     var onToggleFullScreen: (() -> Void)?
     var onDecodedFormat: ((SessionDecodedColor, VideoCodec) -> Void)?
     var onCaptureFrame: (() -> Void)?
+    var onLocalShortcutAction: ((LocalControlShortcut) -> Void)?
     var onMediaFrameEnqueued: ((MediaStreamID) -> Void)?
     var canAcceptFileDrop: (([URL]) -> Bool)?
     var onDropFiles: (([URL]) -> Bool)?
@@ -872,6 +873,10 @@ final class RemoteCanvas: NSView {
         }
         capsLockMonitor.onAction = { [weak self] kind in self?.onInput?(RemoteInput(kind: kind)) }
         systemShortcutMonitor.scope = { [weak self] in self?.shortcutScope ?? SystemShortcutScope() }
+        systemShortcutMonitor.preferences = { [weak self] in self?.shortcutPreferences ?? SystemShortcutPreferences() }
+        systemShortcutMonitor.onLocalException = { [weak self] in
+            self?.clearRemoteModifiersForLocalException()
+        }
         systemShortcutMonitor.onEvent = { [weak self] event in
             guard let self else { return }
             switch event.type {
@@ -1591,6 +1596,18 @@ final class RemoteCanvas: NSView {
     }
 
     /// System shortcuts are captured in a window as well, not only in full screen; the viewer's choice.
+    var capturesSystemShortcuts = true {
+        didSet {
+            guard oldValue != capturesSystemShortcuts else { return }
+            reconcileSystemShortcutCapture(retry: true)
+        }
+    }
+    var shortcutPreferences = SystemShortcutPreferences() {
+        didSet {
+            guard oldValue != shortcutPreferences else { return }
+            reconcileSystemShortcutCapture(retry: false)
+        }
+    }
     var capturesSystemShortcutsInWindow = false {
         didSet {
             guard oldValue != capturesSystemShortcutsInWindow else { return }
@@ -1603,16 +1620,33 @@ final class RemoteCanvas: NSView {
             fullScreen: window?.styleMask.contains(.fullScreen) == true,
             keyWindow: NSApp?.isActive == true && window?.isKeyWindow == true,
             canvasFocused: window?.firstResponder === self,
-            capturesInWindow: capturesSystemShortcutsInWindow)
+            capturesInWindow: capturesSystemShortcutsInWindow,
+            capturesSystemShortcuts: capturesSystemShortcuts)
     }
 
     private var shortcutIdleStatus: String {
-        capturesSystemShortcutsInWindow ? "控制画面获得焦点后自动转发系统快捷键" : "全屏控制画面获得焦点后自动转发系统快捷键"
+        guard capturesSystemShortcuts else { return "已关闭：系统快捷键保留在本机执行" }
+        let exceptionNote = shortcutPreferences.localExceptions.isEmpty ? "" : "（已配置 \(shortcutPreferences.localExceptions.count) 项例外）"
+        return capturesSystemShortcutsInWindow
+            ? "控制画面获得焦点后转发系统快捷键\(exceptionNote)"
+            : "全屏控制画面获得焦点后转发系统快捷键\(exceptionNote)"
     }
 
     private var shortcutRunningStatus: String {
-        window?.styleMask.contains(.fullScreen) == true ? "全屏系统快捷键正在转发；⌃⌥Esc 释放，⌃⌘F 退出全屏"
-            : "系统快捷键正在转发；⌃⌥Esc 释放控制后恢复本机快捷键"
+        let releaseText = shortcutPreferences.combo(for: .releaseControl)?.displayString ?? "⌃⌥⎋"
+        let exceptionNote = shortcutPreferences.localExceptions.isEmpty ? "" : "（已排除 \(shortcutPreferences.localExceptions.count) 项例外）"
+        if window?.styleMask.contains(.fullScreen) == true {
+            let fullScreenText = shortcutPreferences.combo(for: .toggleFullScreen)?.displayString ?? "⌃⌘F"
+            return "系统快捷键正在转发\(exceptionNote)；\(releaseText) 释放，\(fullScreenText) 退出全屏"
+        }
+        return "系统快捷键正在转发\(exceptionNote)；\(releaseText) 释放控制后恢复本机快捷键"
+    }
+
+    private func clearRemoteModifiersForLocalException() {
+        guard canControl, window?.firstResponder === self else { return }
+        var clear = RemoteInput(kind: .flags)
+        clear.flags = 0
+        onInput?(clear)
     }
 
     private func reconcileSystemShortcutCapture(retry: Bool = false) {
@@ -1979,22 +2013,29 @@ final class RemoteCanvas: NSView {
     override func keyDown(with event: NSEvent) {
         onUserActivity?()
         if !event.isARepeat { interactionRevision &+= 1 }
+        let rawFlags = UInt64(event.modifierFlags.rawValue)
+        if shortcutPreferences.isLocalException(keyCode: event.keyCode, flags: rawFlags) {
+            clearRemoteModifiersForLocalException()
+            super.keyDown(with: event)
+            return
+        }
+        if let action = shortcutPreferences.localAction(keyCode: event.keyCode, flags: rawFlags) {
+            if action == .releaseControl {
+                onExplicitRelease?()
+                releaseControl()
+            } else {
+                localShortcutKeys.insert(event.keyCode)
+                if !event.isARepeat {
+                    switch action {
+                    case .toggleFullScreen: onToggleFullScreen?()
+                    case .captureRemoteFrame: onCaptureFrame?()
+                    default: onLocalShortcutAction?(action)
+                    }
+                }
+            }
+            return
+        }
         let modifiers = event.modifierFlags.intersection([.control, .command, .option, .shift])
-        if SystemShortcutRouting.localAction(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)) == .toggleFullScreen {
-            localShortcutKeys.insert(event.keyCode)
-            if !event.isARepeat { onToggleFullScreen?() }
-            return
-        }
-        if SystemShortcutRouting.localAction(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)) == .releaseControl {
-            onExplicitRelease?()
-            releaseControl()
-            return
-        }
-        if SystemShortcutRouting.localAction(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)) == .captureRemoteFrame {
-            localShortcutKeys.insert(event.keyCode)
-            if !event.isARepeat { onCaptureFrame?() }
-            return
-        }
         if synchronizesClipboard, isRemotePasteShortcut(keyCode: event.keyCode, modifiers: modifiers),
            window?.firstResponder === self,
            localShortcutKeys.contains(9) || (!event.isARepeat && holdsPaste?() != false) {
@@ -2026,6 +2067,10 @@ final class RemoteCanvas: NSView {
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard canControl, window?.firstResponder === self, event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if shortcutPreferences.isLocalException(keyCode: event.keyCode, flags: UInt64(event.modifierFlags.rawValue)) {
+            clearRemoteModifiersForLocalException()
             return super.performKeyEquivalent(with: event)
         }
         keyDown(with: event)

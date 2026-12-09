@@ -240,16 +240,118 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
     private let sessionWindowFit = SessionWindowFit()
-    /// System shortcuts such as ⌘Tab and ⌘Space go to the remote Mac from a window as well as from full
-    /// screen, while the picture has the keyboard. Off keeps them on this Mac outside full screen.
-    @Published var systemShortcutsInWindow = UserDefaults.standard.bool(forKey: "systemShortcutsInWindow") {
+    private static let sendSystemShortcutsKey = "sendSystemShortcutsToRemote"
+    private static let shortcutPreferencesKey = "systemShortcutPreferencesV1"
+    private static let shortcutPreferencesChanged = Notification.Name("QuietDesk.systemShortcutPreferencesChanged")
+    private var shortcutPreferencesObservation: AnyCancellable?
+    /// 开启时，系统快捷键（如 Command+Tab）将传给被控端；可通过「配置快捷键」设置例外按键。
+    @Published var sendSystemShortcutsToRemote: Bool = {
+        if let saved = UserDefaults.standard.object(forKey: DeskModel.sendSystemShortcutsKey) as? Bool {
+            return saved
+        }
+        if let legacy = UserDefaults.standard.object(forKey: "systemShortcutsInWindow") as? Bool {
+            return legacy
+        }
+        return true
+    }() {
         didSet {
-            guard oldValue != systemShortcutsInWindow else { return }
-            UserDefaults.standard.set(systemShortcutsInWindow, forKey: "systemShortcutsInWindow")
+            guard oldValue != sendSystemShortcutsToRemote else { return }
+            UserDefaults.standard.set(sendSystemShortcutsToRemote, forKey: Self.sendSystemShortcutsKey)
+            UserDefaults.standard.set(sendSystemShortcutsToRemote, forKey: "systemShortcutsInWindow")
             applyKeyboardShortcutOverride()
-            for other in services.otherModels(excluding: self) where other.systemShortcutsInWindow != systemShortcutsInWindow {
-                other.systemShortcutsInWindow = systemShortcutsInWindow
+            for other in services.otherModels(excluding: self) where other.sendSystemShortcutsToRemote != sendSystemShortcutsToRemote {
+                other.sendSystemShortcutsToRemote = sendSystemShortcutsToRemote
             }
+        }
+    }
+    /// 保留旧属性名兼容引用，与统一总开关同步。
+    var systemShortcutsInWindow: Bool {
+        get { sendSystemShortcutsToRemote }
+        set { sendSystemShortcutsToRemote = newValue }
+    }
+    @Published var shortcutPreferences: SystemShortcutPreferences = {
+        guard let data = UserDefaults.standard.data(forKey: DeskModel.shortcutPreferencesKey),
+              let decoded = try? JSONDecoder().decode(SystemShortcutPreferences.self, from: data) else {
+            return SystemShortcutPreferences()
+        }
+        return decoded
+    }() {
+        didSet {
+            guard oldValue != shortcutPreferences else { return }
+            if let data = try? JSONEncoder().encode(shortcutPreferences) {
+                UserDefaults.standard.set(data, forKey: Self.shortcutPreferencesKey)
+            }
+            canvas.shortcutPreferences = shortcutPreferences
+            NotificationCenter.default.post(name: Self.shortcutPreferencesChanged, object: self)
+        }
+    }
+    var onOpenFileTransferShortcut: (() -> Void)?
+
+    @discardableResult
+    func addLocalShortcutException(_ combo: KeyboardShortcutCombo) -> Bool {
+        var next = shortcutPreferences
+        guard next.addLocalException(combo) else { return false }
+        shortcutPreferences = next
+        return true
+    }
+
+    func removeLocalShortcutException(_ combo: KeyboardShortcutCombo) {
+        var next = shortcutPreferences
+        next.removeLocalException(combo)
+        shortcutPreferences = next
+    }
+
+    func setLocalFunctionShortcut(_ combo: KeyboardShortcutCombo?, for action: LocalControlShortcut) {
+        var next = shortcutPreferences
+        next.setFunctionShortcut(combo, for: action)
+        shortcutPreferences = next
+    }
+
+    func resetShortcutPreferences() {
+        var next = shortcutPreferences
+        next.resetToDefault()
+        shortcutPreferences = next
+    }
+
+    func cycleRemoteDisplay(step: Int) {
+        guard connected, supportsDisplaySwitching, !displaySwitchWorking,
+              displayWindowTarget == nil, remoteDisplays.count > 1,
+              let currentIndex = remoteDisplays.firstIndex(where: { $0.id == remoteSelectedDisplayID }) else { return }
+        let count = remoteDisplays.count
+        for offset in 1..<count {
+            let index = ((currentIndex + step * offset) % count + count) % count
+            let candidate = remoteDisplays[index]
+            if displayAvailableInWindow?(candidate.id) != false {
+                selectRemoteDisplay(candidate.id)
+                return
+            }
+        }
+    }
+
+    private func performLocalShortcutAction(_ action: LocalControlShortcut) {
+        switch action {
+        case .releaseControl:
+            releaseControlByChoice()
+        case .toggleFullScreen:
+            toggleFullScreen()
+        case .captureRemoteFrame:
+            saveRemoteScreenshot()
+        case .previousDisplay:
+            cycleRemoteDisplay(step: -1)
+        case .nextDisplay:
+            cycleRemoteDisplay(step: 1)
+        case .toggleRemoteAudio:
+            guard connected, supportsRemoteAudio else { return }
+            setRemoteAudioEnabled(!remoteAudioEnabled)
+        case .hideApplication:
+            releaseControlForLocalUI()
+            NSApp.hide(nil)
+        case .openFileTransfer:
+            releaseControlForLocalUI()
+            onOpenFileTransferShortcut?()
+        case .togglePrivacyCurtain:
+            guard connected, supportsSessionEffects else { return }
+            setRemotePrivacy(!sessionEffects.privacy)
         }
     }
     @Published private(set) var keyboardShortcutOverride: Bool?
@@ -292,7 +394,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func applyKeyboardShortcutOverride() {
-        canvas.capturesSystemShortcutsInWindow = keyboardShortcutOverride ?? systemShortcutsInWindow
+        let forward = keyboardShortcutOverride ?? sendSystemShortcutsToRemote
+        canvas.capturesSystemShortcuts = forward
+        canvas.capturesSystemShortcutsInWindow = forward
     }
 
     @Published var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly") {
@@ -691,8 +795,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     var viewerBitRates: [Int] { supportsHighRefreshVideoSettings ? StreamSettings.bitRates : supportsExtendedVideoSettings ? StreamSettings.extendedBitRates : StreamSettings.legacyBitRates }
     @Published var inputStatus = ""
-    @Published private(set) var systemShortcutStatus = UserDefaults.standard.bool(forKey: "systemShortcutsInWindow")
-        ? "控制画面获得焦点后自动转发系统快捷键" : "全屏控制画面获得焦点后自动转发系统快捷键"
+    @Published private(set) var systemShortcutStatus = "控制画面获得焦点后转发系统快捷键"
     @Published private(set) var systemShortcutsRunning = false
     @Published private(set) var connections = ConnectionStore.load() {
         didSet { cachedPortMappingMachines = nil }
@@ -1545,7 +1648,14 @@ final class DeskModel: ObservableObject, Identifiable {
             if self.observedVideoCodec != codec { self.observedVideoCodec = codec }
         }
         canvas.onVideoViewportChange = { [weak self] in self?.scheduleViewerVideoViewport() }
-        canvas.capturesSystemShortcutsInWindow = systemShortcutsInWindow
+        canvas.shortcutPreferences = shortcutPreferences
+        applyKeyboardShortcutOverride()
+        shortcutPreferencesObservation = NotificationCenter.default.publisher(for: Self.shortcutPreferencesChanged)
+            .sink { [weak self] note in
+                guard let self, let other = note.object as? DeskModel, other !== self,
+                      self.shortcutPreferences != other.shortcutPreferences else { return }
+                self.shortcutPreferences = other.shortcutPreferences
+            }
         canvas.onUserActivity = { [weak self] in self?.recordSessionActivity() }
         canvas.onInput = { [weak self] value in
             guard let self else { return }
@@ -1658,6 +1768,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         canvas.onToggleFullScreen = { [weak self] in self?.toggleFullScreen() }
         canvas.onCaptureFrame = { [weak self] in self?.saveRemoteScreenshot() }
+        canvas.onLocalShortcutAction = { [weak self] action in self?.performLocalShortcutAction(action) }
         canvas.canAcceptFileDrop = { [weak self] urls in self?.canSendDroppedFiles(urls) == true }
         canvas.onDropFiles = { [weak self] urls in self?.sendDroppedFiles(urls) == true }
         canvas.onFullScreen = { [weak self] enabled in

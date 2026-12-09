@@ -1027,6 +1027,47 @@ private struct RemoteCanvasChecks {
                         "Unheld Ctrl+V did not forward as ordinary keys on Windows/Linux host")
         }
 
+        run("Local exception shortcuts stay local while custom function shortcuts trigger locally without leaking to remote") {
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = canvas
+            canvas.canControl = true
+            try require(window.makeFirstResponder(canvas), "Canvas did not take fixture focus")
+            var prefs = SystemShortcutPreferences()
+            let cmdSpace = KeyboardShortcutCombo(keyCode: 49, flags: KeyboardShortcutCombo.commandMask)!
+            let optCmdB = KeyboardShortcutCombo(keyCode: 11, flags: KeyboardShortcutCombo.optionMask | KeyboardShortcutCombo.commandMask)!
+            prefs.addLocalException(cmdSpace)
+            prefs.setFunctionShortcut(optCmdB, for: .previousDisplay)
+            canvas.shortcutPreferences = prefs
+
+            var inputs: [RemoteInput] = []
+            var actions: [LocalControlShortcut] = []
+            canvas.onInput = { inputs.append($0) }
+            canvas.onLocalShortcutAction = { actions.append($0) }
+            @MainActor func key(_ type: NSEvent.EventType, code: UInt16, chars: String,
+                                flags: NSEvent.ModifierFlags, repeating: Bool = false) throws -> NSEvent {
+                guard let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: chars, charactersIgnoringModifiers: chars,
+                    isARepeat: repeating, keyCode: code) else { throw CanvasCheckFailure("Could not create keyboard event") }
+                return event
+            }
+
+            // Configured exception Command+Space clears remote modifiers and never sends keyDown to remote.
+            _ = canvas.performKeyEquivalent(with: try key(.keyDown, code: 49, chars: " ", flags: [.command]))
+            try require(inputs.count == 1 && inputs[0].kind == .flags && inputs[0].flags == 0 && actions.isEmpty,
+                        "Local exception Command+Space leaked keyDown to remote: \(inputs)")
+
+            // Custom function shortcut Option+Command+B triggers locally once and swallows repeat + keyUp.
+            inputs.removeAll()
+            canvas.keyDown(with: try key(.keyDown, code: 11, chars: "b", flags: [.option, .command]))
+            canvas.keyDown(with: try key(.keyDown, code: 11, chars: "b", flags: [.option, .command], repeating: true))
+            canvas.keyUp(with: try key(.keyUp, code: 11, chars: "b", flags: [.option, .command]))
+            try require(actions == [.previousDisplay] && inputs.isEmpty,
+                        "Custom function shortcut did not trigger locally or leaked to remote: actions=\(actions), inputs=\(inputs)")
+        }
+
         run("Preparing media keeps temporary legacy video live until the new stream commits") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             let legacyDecoder = CanvasDecoderProbe(), mediaDecoder = CanvasDecoderProbe()

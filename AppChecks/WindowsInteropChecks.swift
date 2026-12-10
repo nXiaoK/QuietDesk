@@ -2153,11 +2153,18 @@ private func windowsIDReceive(_ count: Int, over connection: NWConnection) async
 }
 
 private func windowsIDRoute(_ kernel: WindowsIDKernel, nid: Int) async throws -> (AccountRoutePlan, AccountRoutePlan.Route) {
-    let plan = try await AccountIDConnection.routes(for: AccountAddress(nid: nid), through: kernel)
-    guard plan.target.nid == nid, let route = plan.routes.first(where: { $0.kind == .relay }) else {
-        throw Failure("The real service did not offer the fixture ticket relay")
+    let deadline = ContinuousClock.now + .seconds(5)
+    while true {
+        do {
+            let plan = try await AccountIDConnection.routes(for: AccountAddress(nid: nid), through: kernel)
+            guard plan.target.nid == nid, let route = plan.routes.first(where: { $0.kind == .relay }) else {
+                throw Failure("The real service did not offer the fixture ticket relay")
+            }
+            return (plan, route)
+        } catch let error as AccountKernelError where error.code == "no_route" && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
     }
-    return (plan, route)
 }
 
 private func windowsIDCode(_ host: WindowsIDKernel) async throws -> String {

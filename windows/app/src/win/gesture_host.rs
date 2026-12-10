@@ -503,6 +503,65 @@ mod tests {
         assert_eq!(recorder.frames.len(), 1);
         assert!(host.check_at().is_none());
     }
+
+    #[derive(Default)]
+    struct FineRecorder {
+        frames: Vec<Vec<(u32, POINT, POINTER_FLAGS)>>,
+    }
+
+    unsafe extern "system" fn record_fine(handle: HSYNTHETICPOINTERDEVICE, info: *const POINTER_TYPE_INFO, count: u32) -> BOOL {
+        let target = unsafe { &mut *handle.0.cast::<FineRecorder>() };
+        let frame = (0..count as usize)
+            .map(|i| {
+                let p = unsafe { (*info.add(i)).Anonymous.touchInfo.pointerInfo };
+                (p.pointerId, p.ptPixelLocation, p.pointerFlags)
+            })
+            .collect();
+        target.frames.push(frame);
+        true.into()
+    }
+
+    unsafe extern "system" fn destroy_fine(_: HSYNTHETICPOINTERDEVICE) {}
+
+    fn mock_fine_device(recorder: &mut FineRecorder) -> TouchDevice {
+        TouchDevice { handle: std::ptr::from_mut(recorder) as isize, inject: record_fine, destroy: destroy_fine }
+    }
+
+    #[test]
+    fn fine_input_touch_accepts_contacts_anywhere_on_shared_display_and_releases_on_end() {
+        use quietdesk_core::collaboration::{Point, Surface};
+        let mut recorder = FineRecorder::default();
+        let mut input = FineInput::default();
+        let first = [Point { id: 1, x: 5000, y: 5000, pressure: None, tilt_x: None, tilt_y: None }];
+        let moved = [Point { id: 1, x: 6000, y: 5500, pressure: None, tilt_x: None, tilt_y: None }];
+        input.apply_with_opener(Surface::Touch, &first, Some(SCREEN), |_, _| Some(mock_fine_device(&mut recorder)));
+        assert!(input.touch.is_some());
+        input.apply_with_opener(Surface::Touch, &moved, Some(SCREEN), |_, _| None);
+        assert!(input.touch.is_some());
+        input.apply_with_opener(Surface::Touch, &[], Some(SCREEN), |_, _| None);
+        assert!(input.touch.is_none());
+        assert_eq!(recorder.frames.len(), 3);
+        assert!(recorder.frames[0][0].2.contains(POINTER_FLAG_DOWN));
+        assert!(recorder.frames[1][0].2.contains(POINTER_FLAG_UPDATE));
+        assert!(recorder.frames[2][0].2.contains(POINTER_FLAG_UP));
+    }
+
+    #[test]
+    fn fine_input_loss_of_display_cancels_touch_and_blocks_until_cleared() {
+        use quietdesk_core::collaboration::{Point, Surface};
+        let mut recorder = FineRecorder::default();
+        let mut input = FineInput::default();
+        let first = [Point { id: 2, x: 2500, y: 2500, pressure: None, tilt_x: None, tilt_y: None }];
+        input.apply_with_opener(Surface::Touch, &first, Some(SCREEN), |_, _| Some(mock_fine_device(&mut recorder)));
+        assert!(input.touch.is_some());
+        input.check(None);
+        assert!(input.touch.is_none());
+        assert!(input.blocked[1]);
+        input.apply_with_opener(Surface::Touch, &first, Some(SCREEN), |_, _| Some(mock_fine_device(&mut recorder)));
+        assert!(input.touch.is_none());
+        input.apply_with_opener(Surface::Touch, &[], Some(SCREEN), |_, _| None);
+        assert!(!input.blocked[1]);
+    }
 }
 
 #[derive(Default)]
@@ -516,7 +575,6 @@ pub(super) struct FineInput {
 struct Stroke {
     device: TouchDevice,
     bounds: RECT,
-    foreground: isize,
     origin: POINT,
     kind: POINTER_INPUT_TYPE,
     points: Vec<quietdesk_core::collaboration::Point>,
@@ -524,7 +582,7 @@ struct Stroke {
 
 impl Stroke {
     fn on_target(&self, display: Option<RECT>) -> bool {
-        display == Some(self.bounds) && self.origin == origin() && unsafe { GetForegroundWindow().0 as isize == self.foreground }
+        display == Some(self.bounds) && self.origin == origin()
     }
 
     fn position(&self, point: &quietdesk_core::collaboration::Point) -> POINT {
@@ -545,9 +603,9 @@ impl Stroke {
                 penInfo: POINTER_PEN_INFO {
                     pointerInfo: pointer,
                     penMask: PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y,
-                    pressure: (u32::from(point.pressure.unwrap()) * 1024 + 5000) / 10_000,
-                    tiltX: i32::from(point.tilt_x.unwrap()) / 100,
-                    tiltY: i32::from(point.tilt_y.unwrap()) / 100,
+                    pressure: (u32::from(point.pressure.unwrap_or(5000)) * 1024 + 5000) / 10_000,
+                    tiltX: i32::from(point.tilt_x.unwrap_or(0)) / 100,
+                    tiltY: i32::from(point.tilt_y.unwrap_or(0)) / 100,
                     ..Default::default()
                 },
             }
@@ -570,6 +628,7 @@ impl Stroke {
             }))
             .collect();
         if !frame.is_empty() && !self.device.send(&frame) {
+            log::warn!("Synthetic pointer input ({:?}) was not accepted, for example because a protected or elevated window is targeted", self.kind);
             return false;
         }
         self.points = points.to_vec();
@@ -585,6 +644,16 @@ impl Drop for Stroke {
 
 impl FineInput {
     pub fn apply(&mut self, surface: quietdesk_core::collaboration::Surface, points: &[quietdesk_core::collaboration::Point], display: Option<RECT>) {
+        self.apply_with_opener(surface, points, display, TouchDevice::open_type);
+    }
+
+    fn apply_with_opener(
+        &mut self,
+        surface: quietdesk_core::collaboration::Surface,
+        points: &[quietdesk_core::collaboration::Point],
+        display: Option<RECT>,
+        open: impl FnOnce(POINTER_INPUT_TYPE, u32) -> Option<TouchDevice>,
+    ) {
         use quietdesk_core::collaboration::Surface;
         let (slot, kind, count, blocked) = match surface {
             Surface::Pen => (&mut self.pen, PT_PEN, 1, &mut self.blocked[0]),
@@ -603,23 +672,14 @@ impl FineInput {
         }
         let starting = slot.is_none();
         if starting {
-            let Some(device) = TouchDevice::open_type(kind, count) else {
+            let Some(device) = open(kind, count) else {
                 *blocked = true;
                 return;
             };
-            let foreground = unsafe { GetForegroundWindow() };
-            if foreground.is_invalid() {
-                *blocked = true;
-                return;
-            }
-            *slot = Some(Stroke { device, bounds: display.unwrap(), foreground: foreground.0 as isize, origin: origin(), kind, points: Vec::new() });
+            *slot = Some(Stroke { device, bounds: display.unwrap(), origin: origin(), kind, points: Vec::new() });
         }
         let stroke = slot.as_mut().unwrap();
-        // A new contact must land on the foreground window. Existing contacts retain Windows pointer capture.
-        let valid = points
-            .iter()
-            .filter(|new| !stroke.points.iter().any(|old| new.id == old.id))
-            .all(|point| unsafe { GetAncestor(WindowFromPoint(stroke.position(point)), GA_ROOT).0 as isize == stroke.foreground });
+        let valid = points.iter().filter(|new| !stroke.points.iter().any(|old| new.id == old.id)).all(|point| contains(stroke.bounds, stroke.position(point)));
         if !valid || !stroke.frame(points) {
             slot.take();
             *blocked = true;

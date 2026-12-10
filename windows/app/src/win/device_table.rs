@@ -1,10 +1,16 @@
 //! The native, single-selection table for saved connections.
 
 use super::util::wide;
-use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_FAIL, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows::core::{Error, PWSTR, Result};
+
+pub(super) fn apply_colors(table: HWND, background: COLORREF, text: COLORREF) {
+    send(table, LVM_SETBKCOLOR, 0, background.0 as isize);
+    send(table, LVM_SETTEXTBKCOLOR, 0, background.0 as isize);
+    send(table, LVM_SETTEXTCOLOR, 0, text.0 as isize);
+}
 
 pub(super) fn initialize(table: HWND) -> Result<()> {
     let styles = (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP) as usize;

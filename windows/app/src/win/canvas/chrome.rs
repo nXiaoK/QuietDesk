@@ -281,6 +281,7 @@ impl Chrome {
                 more,
                 settings,
             };
+            chrome.theme.apply_window_frame(window);
             chrome.apply_fonts();
             chrome.update_status_text();
             Ok(chrome)
@@ -626,8 +627,9 @@ impl Chrome {
         let _ = unsafe { SetWindowTextW(self.metrics, PCWSTR(text.as_ptr())) };
     }
 
-    pub(super) unsafe fn refresh_palette(&mut self) {
+    pub(super) unsafe fn refresh_palette(&mut self, window: HWND) {
         self.theme.refresh_palette();
+        self.theme.apply_window_frame(window);
         unsafe {
             for control in self.buttons.into_iter().chain([self.heading, self.status, self.metrics]) {
                 let _ = InvalidateRect(Some(control), None, true);

@@ -2485,7 +2485,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.max(canvas.chrome.theme.scale(320));
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
-                canvas.chrome.refresh_palette();
+                canvas.chrome.refresh_palette(window);
                 canvas.draw();
                 return DefWindowProcW(window, message, wparam, lparam);
             }

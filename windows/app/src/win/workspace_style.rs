@@ -1,13 +1,15 @@
 //! Palette and owner drawing for the native workspace controls.
 
-use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FLAGS, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 #[derive(Clone, Copy)]
 pub(super) enum Surface {
@@ -83,9 +85,11 @@ pub(super) enum ButtonKind {
 
 struct Palette {
     high_contrast: bool,
+    dark: bool,
     surfaces: [COLORREF; 7],
     text: [COLORREF; 6],
     selection_text: COLORREF,
+    selection_outline: COLORREF,
     hot: COLORREF,
     primary: COLORREF,
     primary_pressed: COLORREF,
@@ -93,11 +97,83 @@ struct Palette {
     danger: COLORREF,
     danger_fill: COLORREF,
     danger_hot: COLORREF,
+    emerald_fill: COLORREF,
+    amber_fill: COLORREF,
+    preview_dot: COLORREF,
+    preview_stroke: COLORREF,
+    preview_glass: COLORREF,
     disabled: COLORREF,
     disabled_fill: COLORREF,
 }
 
+fn system_prefers_dark() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(std::ptr::from_mut(&mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && value == 0
+}
+
 impl Palette {
+    fn light() -> Self {
+        Self {
+            high_contrast: false,
+            dark: false,
+            surfaces: [rgb(0xF5F7FB), rgb(0xF1F5FB), rgb(0xFFFFFF), rgb(0xF2F4FA), rgb(0xE2E9F2), rgb(0xEEF0F8), rgb(0xE6EFFF)],
+            text: [rgb(0x17253A), rgb(0x52647E), rgb(0x5E6983), rgb(0x11684F), rgb(0x805311), rgb(0x1D5ACA)],
+            selection_text: rgb(0x17253A),
+            selection_outline: rgb(0xB9CDF5),
+            hot: rgb(0xE6EFFF),
+            primary: rgb(0x1D5ACA),
+            primary_pressed: rgb(0x153F93),
+            primary_text: rgb(0xFFFFFF),
+            danger: rgb(0xA8273C),
+            danger_fill: rgb(0xFBE9EC),
+            danger_hot: rgb(0xF6D5DB),
+            emerald_fill: rgb(0xE2F3EA),
+            amber_fill: rgb(0xFBF0DC),
+            preview_dot: rgb(0xCBDCF7),
+            preview_stroke: rgb(0x91B4EC),
+            preview_glass: rgb(0xFFFFFF),
+            disabled: rgb(0x5E6983),
+            disabled_fill: rgb(0xEEF0F8),
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            high_contrast: false,
+            dark: true,
+            surfaces: [rgb(0x1B1E30), rgb(0x202337), rgb(0x23263A), rgb(0x1E2134), rgb(0x373C56), rgb(0x2F344E), rgb(0x263E63)],
+            text: [rgb(0xEFF1FA), rgb(0xB2B9D1), rgb(0xA5AEC8), rgb(0x82E1BD), rgb(0xFFCE89), rgb(0xA6C7FF)],
+            selection_text: rgb(0xEFF1FA),
+            selection_outline: rgb(0x365884),
+            hot: rgb(0x2B3350),
+            primary: rgb(0x215AAA),
+            primary_pressed: rgb(0x17498F),
+            primary_text: rgb(0xFFFFFF),
+            danger: rgb(0xFF9DAB),
+            danger_fill: rgb(0x3F222C),
+            danger_hot: rgb(0x522B38),
+            emerald_fill: rgb(0x1C3A33),
+            amber_fill: rgb(0x3E311E),
+            preview_dot: rgb(0x3B4366),
+            preview_stroke: rgb(0x6E89BF),
+            preview_glass: rgb(0x23263A),
+            disabled: rgb(0x7A839E),
+            disabled_fill: rgb(0x1E2134),
+        }
+    }
+
     fn system() -> Self {
         let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
         let high_contrast = unsafe {
@@ -113,9 +189,11 @@ impl Palette {
             let highlight_text = system(COLOR_HIGHLIGHTTEXT);
             return Self {
                 high_contrast,
+                dark: false,
                 surfaces: [background, background, background, background, foreground, background, highlight],
                 text: [foreground; 6],
                 selection_text: highlight_text,
+                selection_outline: highlight,
                 hot: highlight,
                 primary: highlight,
                 primary_pressed: foreground,
@@ -123,26 +201,17 @@ impl Palette {
                 danger: foreground,
                 danger_fill: background,
                 danger_hot: highlight,
+                emerald_fill: background,
+                amber_fill: background,
+                preview_dot: foreground,
+                preview_stroke: foreground,
+                preview_glass: background,
                 disabled: system(COLOR_GRAYTEXT),
                 disabled_fill: background,
             };
         }
 
-        Self {
-            high_contrast,
-            surfaces: [rgb(0xFBFCFE), rgb(0xF3F6FA), rgb(0xFFFFFF), rgb(0xF3F6FA), rgb(0xDDE5EF), rgb(0xF6F8FD), rgb(0xEAF1FF)],
-            text: [rgb(0x1C2839), rgb(0x55647A), rgb(0x63738A), rgb(0x286047), rgb(0x805015), rgb(0x2454B5)],
-            selection_text: rgb(0x182F61),
-            hot: rgb(0xE8EFFB),
-            primary: rgb(0x285DD6),
-            primary_pressed: rgb(0x1E4CBA),
-            primary_text: rgb(0xFFFFFF),
-            danger: rgb(0xA23C34),
-            danger_fill: rgb(0xF8E7E2),
-            danger_hot: rgb(0xF4D8D2),
-            disabled: rgb(0x63738A),
-            disabled_fill: rgb(0xF1F3F7),
-        }
+        if system_prefers_dark() { Self::dark() } else { Self::light() }
     }
 }
 
@@ -206,6 +275,11 @@ impl Theme {
         self.palette = palette;
     }
 
+    pub(super) fn apply_window_frame(&self, window: HWND) {
+        let dark = BOOL::from(self.palette.dark && !self.palette.high_contrast);
+        let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, std::ptr::from_ref(&dark).cast(), size_of::<BOOL>() as u32) };
+    }
+
     pub(super) fn scale(&self, value: i32) -> i32 {
         scale(self.dpi, value)
     }
@@ -253,7 +327,7 @@ impl Theme {
     }
 
     pub(super) fn sharing_indicator(&self, dc: HDC, x: i32, y: i32, active: bool) {
-        let color = if active && !self.palette.high_contrast { rgb(0x328354) } else { self.color(TextTone::Muted) };
+        let color = if active && !self.palette.high_contrast { self.color(TextTone::Emerald) } else { self.color(TextTone::Muted) };
         self.dot(dc, x, y, self.scale(7), color);
     }
 
@@ -267,7 +341,7 @@ impl Theme {
         if !self.palette.high_contrast {
             for y in (rect.top + margin..rect.bottom - margin).step_by(step) {
                 for x in (rect.left + margin..rect.right - margin).step_by(step) {
-                    let _ = unsafe { SetPixelV(dc, x, y, rgb(0xCBDCF7)) };
+                    let _ = unsafe { SetPixelV(dc, x, y, self.palette.preview_dot) };
                 }
             }
         }
@@ -280,8 +354,8 @@ impl Theme {
         let mid_y = (rect.top + rect.bottom) / 2 - self.scale(25);
         let x = |n| mid_x + self.scale(n);
         let y = |n| mid_y + self.scale(n);
-        let stroke = if self.palette.high_contrast { self.color(TextTone::Ink) } else { rgb(0x91B4EC) };
-        let glass = if self.palette.high_contrast { preview } else { rgb(0xFBFCFF) };
+        let stroke = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.preview_stroke };
+        let glass = if self.palette.high_contrast { preview } else { self.palette.preview_glass };
         for window in [bounds(x(-78), y(-43), x(18), y(19)), bounds(x(-13), y(-13), x(79), y(47))] {
             round_box(dc, &window, self.scale(18), glass, stroke);
             for offset in [12, 20, 28] {
@@ -369,7 +443,7 @@ impl Theme {
             bottom: bounds.bottom - self.scale(2),
         };
         if selected {
-            let outline = if palette.high_contrast { self.surface_color(Surface::Selection) } else { rgb(0xB9CDF5) };
+            let outline = if palette.high_contrast { self.surface_color(Surface::Selection) } else { palette.selection_outline };
             round_box(dc, &inner, self.scale(12), self.surface_color(Surface::Selection), outline);
         } else {
             let line = RECT { left: bounds.left + self.scale(48), top: bounds.bottom - 1, right: bounds.right - self.scale(8), bottom: bounds.bottom };
@@ -404,8 +478,8 @@ impl Theme {
                 let mut rect = RECT { left: (*right - width).max(tile.right), top: middle - self.scale(10), right: *right, bottom: middle + self.scale(10) };
                 let (fill, ink) = match tone {
                     _ if palette.high_contrast => (if selected { self.surface_color(Surface::Selection) } else { card }, plain(TextTone::Ink)),
-                    Some(TextTone::Emerald) => (rgb(0xE2F3EA), self.color(TextTone::Emerald)),
-                    Some(TextTone::Amber) => (rgb(0xFBF0DC), self.color(TextTone::Amber)),
+                    Some(TextTone::Emerald) => (palette.emerald_fill, self.color(TextTone::Emerald)),
+                    Some(TextTone::Amber) => (palette.amber_fill, self.color(TextTone::Amber)),
                     Some(TextTone::Accent) => (card, self.color(TextTone::Accent)),
                     _ => (self.surface_color(Surface::Inset), self.color(TextTone::Secondary)),
                 };
@@ -776,5 +850,34 @@ fn round_box(dc: HDC, rect: &RECT, diameter: i32, fill: COLORREF, outline: COLOR
         SetDCBrushColor(dc, fill);
         let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, diameter, diameter);
         let _ = RestoreDC(dc, saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palettes_match_macos_desk_palette_tokens() {
+        let light = Palette::light();
+        assert!(!light.dark);
+        assert_eq!(light.surfaces[Surface::Canvas as usize], rgb(0xF5F7FB));
+        assert_eq!(light.surfaces[Surface::Sidebar as usize], rgb(0xF1F5FB));
+        assert_eq!(light.surfaces[Surface::Card as usize], rgb(0xFFFFFF));
+        assert_eq!(light.surfaces[Surface::Hairline as usize], rgb(0xE2E9F2));
+        assert_eq!(light.text[TextTone::Ink as usize], rgb(0x17253A));
+        assert_eq!(light.primary, rgb(0x1D5ACA));
+        assert_eq!(light.danger, rgb(0xA8273C));
+
+        let dark = Palette::dark();
+        assert!(dark.dark);
+        assert_eq!(dark.surfaces[Surface::Canvas as usize], rgb(0x1B1E30));
+        assert_eq!(dark.surfaces[Surface::Sidebar as usize], rgb(0x202337));
+        assert_eq!(dark.surfaces[Surface::Card as usize], rgb(0x23263A));
+        assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x373C56));
+        assert_eq!(dark.text[TextTone::Ink as usize], rgb(0xEFF1FA));
+        assert_eq!(dark.primary, rgb(0x215AAA));
+        assert_eq!(dark.danger, rgb(0xFF9DAB));
+        assert_ne!(dark.surfaces[Surface::Card as usize], dark.text[TextTone::Ink as usize]);
     }
 }

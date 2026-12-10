@@ -990,6 +990,7 @@ impl Workspace {
             controls,
         };
         workspace.update_fonts();
+        workspace.apply_theme_colors();
         workspace.set_label(BREADCRUMB, Connection.crumb());
         for (id, hint) in [
             (SEARCH_DEVICES, "搜索设备名、地址或设备 ID"),
@@ -1405,8 +1406,17 @@ impl Workspace {
 
     pub(super) fn refresh_palette(&self) {
         self.theme.borrow_mut().refresh_palette();
+        self.apply_theme_colors();
         unsafe {
             let _ = RedrawWindow(Some(self.window), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        }
+    }
+
+    fn apply_theme_colors(&self) {
+        let theme = self.theme.borrow();
+        theme.apply_window_frame(self.window);
+        if let Some(table) = self.controls.iter().find(|control| control.id == DEVICE_TABLE) {
+            device_table::apply_colors(table.window, theme.surface_color(Surface::Card), theme.color(TextTone::Ink));
         }
     }
 

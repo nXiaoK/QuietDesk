@@ -105,7 +105,7 @@ public final class PortMappingViewer: @unchecked Sendable {
         return peer
     }
 
-    private func listen() throws {
+    private func listen(attempt: Int = 0) throws {
         let localParameters = NWParameters.tcp
         localParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: requestedPort)!)
         let listener = try NWListener(using: localParameters)
@@ -116,12 +116,23 @@ public final class PortMappingViewer: @unchecked Sendable {
             self.openNextClient()
         }
         listener.stateUpdateHandler = { [weak self, weak listener] state in
-            guard let self, !self.stopped, let listener else { return }
+            guard let self, !self.stopped, let listener, self.listener === listener else { return }
             switch state {
             case .ready:
                 self.boundPort = listener.port?.rawValue
                 self.publishListening()
             case .waiting(let error), .failed(let error):
+                if error == .posix(.EADDRINUSE), self.requestedPort != 0, attempt < 10 {
+                    listener.stateUpdateHandler = nil
+                    listener.cancel()
+                    self.listener = nil
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                        guard let self, !self.stopped else { return }
+                        do { try self.listen(attempt: attempt + 1) }
+                        catch { self.finish(.failed(error.localizedDescription)) }
+                    }
+                    return
+                }
                 let reason = error == .posix(.EADDRINUSE) ? "本地端口已被占用，请更换本地端口" : "本地监听失败：\(error.localizedDescription)"
                 self.finish(.failed(reason))
             default: break

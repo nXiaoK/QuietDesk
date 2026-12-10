@@ -1,6 +1,7 @@
 //! Keyboard and mouse input for the shared display, through `SendInput`.
 
 use super::gesture_host::GestureHost;
+use super::util::wide;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::InputActionOutcome;
 use quietdesk_core::input::{InjectOp, MouseButton};
@@ -10,32 +11,93 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_KEYBOARD, IOCTL_KEYBOARD_QUERY_INDICATORS, KEYBOARD_CAPS_LOCK_ON, KEYBOARD_INDICATOR_PARAMETERS,
 };
-use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, LUID, POINT, RECT, SetLastError};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, HWND, LUID, POINT, RECT, SetLastError,
+};
 use windows::Win32::Security::{
-    AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    TOKEN_QUERY,
+    AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Shutdown::{
     EWX_POWEROFF, EWX_REBOOT, EXIT_WINDOWS_FLAGS, ExitWindowsEx, LockWorkStation, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHTDN_REASON_MINOR_OTHER,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetClipCursor, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL, WindowFromPoint,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 const READ_TIMEOUT: Duration = Duration::from_millis(300);
 static INDICATOR_READER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static PROCESS_ELEVATED: OnceLock<bool> = OnceLock::new();
+static UIPI_BLOCKED_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+fn token_is_elevated(process: HANDLE) -> Option<bool> {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.is_err() {
+        return None;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(token, TokenElevation, Some(std::ptr::from_mut(&mut elevation).cast()), size_of::<TOKEN_ELEVATION>() as u32, &mut returned)
+    };
+    let _ = unsafe { CloseHandle(token) };
+    ok.ok().map(|()| elevation.TokenIsElevated != 0)
+}
+
+pub(super) fn is_process_elevated() -> bool {
+    *PROCESS_ELEVATED.get_or_init(|| token_is_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false))
+}
+
+pub(super) fn uipi_blocked_count() -> u64 {
+    UIPI_BLOCKED_EVENTS.load(Ordering::Relaxed)
+}
+
+fn target_window_elevated(point: Option<POINT>) -> bool {
+    if is_process_elevated() {
+        return false;
+    }
+    let window = match point {
+        Some(p) => unsafe { WindowFromPoint(p) },
+        None => unsafe { GetForegroundWindow() },
+    };
+    if window.is_invalid() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(process) => {
+            let elevated = token_is_elevated(process).unwrap_or(true);
+            let _ = unsafe { CloseHandle(process) };
+            elevated
+        }
+        Err(_) => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
+    }
+}
+
+pub(super) fn restart_as_administrator(window: HWND) -> std::result::Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序路径：{error}"))?;
+    let exe_wide = wide(&exe.to_string_lossy());
+    let result = unsafe { ShellExecuteW(Some(window), w!("runas"), PCWSTR(exe_wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    if result.0 as isize > 32 { Ok(()) } else { Err("未能获取管理员权限（可能已取消 UAC 提示）".into()) }
+}
 
 fn local_console() -> bool {
     let mut session = 0;
@@ -629,7 +691,18 @@ fn send(inputs: &mut Vec<INPUT>) -> bool {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
     let complete = sent == inputs.len();
     if !complete {
-        log::warn!("{} of {} input events were not accepted, for example because a protected window has the focus", inputs.len() - sent, inputs.len());
+        let mut cursor = POINT::default();
+        let point = unsafe { GetCursorPos(&mut cursor) }.ok().map(|()| cursor);
+        if !is_process_elevated() && (target_window_elevated(point) || target_window_elevated(None)) {
+            UIPI_BLOCKED_EVENTS.fetch_add(1, Ordering::Relaxed);
+            log::warn!(
+                "{} of {} input events were blocked by Windows UIPI (an elevated window is targeted while QuietDesk runs without administrator privileges)",
+                inputs.len() - sent,
+                inputs.len()
+            );
+        } else {
+            log::warn!("{} of {} input events were not accepted, for example because a protected window has the focus", inputs.len() - sent, inputs.len());
+        }
     }
     inputs.clear();
     complete

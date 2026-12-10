@@ -147,7 +147,11 @@ messages! {
     pairing_code: "配对码", "Pairing code";
     local_code: "本机配对码", "Local pairing code";
     sharing: "本机共享", "Sharing";
-    sharing_hint: "管理这台电脑的共享端口、配对码和访问能力。", "Manage this computer’s sharing port, pairing code, and permissions.";
+    restart_as_admin: "以管理员身份重启", "Restart as admin";
+    running_as_admin: "已是管理员权限", "Running as admin";
+    privilege_admin_hint: "管理员权限 · 可远程操作常规窗口与管理员窗口。", "Administrator privileges · Can control standard and elevated windows.";
+    privilege_standard_hint: "普通权限 · 管理员窗口和 UAC 无法远程点击，可点击右上角以管理员身份重启。", "Standard privileges · Elevated windows and UAC ignore remote clicks; restart as admin.";
+    privilege_uipi_blocked_hint: "检测到远程点击被高权限窗口拦截（UIPI），请点击右上角「以管理员身份重启」。", "Remote clicks were blocked by an elevated window (UIPI). Click Restart as admin.";
     start_share: "开始共享", "Start sharing";
     stop_share: "停止共享", "Stop sharing";
     not_sharing: "未共享", "Sharing is off";

@@ -27,7 +27,7 @@ use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
 use super::workspace_style::{DeviceRow, TextTone};
-use super::{device_table, displays, qr_dialog, relay_dialog};
+use super::{device_table, displays, inject, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::host::{HostCommand, HostEvent, HostOptions, ParticipantAction};
 use quietdesk_core::invitation::ConnectionInvitation;
@@ -3440,6 +3440,16 @@ impl Main {
                     self.new_host_key();
                 }
             }
+            (RESTART_AS_ADMIN, BN_CLICKED) => {
+                if !inject::is_process_elevated() {
+                    match inject::restart_as_administrator(self.window) {
+                        Ok(()) => {
+                            let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        }
+                        Err(error) => self.set_text(HOST_PRIVILEGE, &error),
+                    }
+                }
+            }
             (ALLOW_CONTROL, BN_CLICKED) => {
                 self.settings.allow_control = checked(self, id);
                 if let Some(sharing) = &self.sharing {
@@ -3572,6 +3582,7 @@ impl Main {
                 }
                 self.refresh_tailnet_controls();
                 self.refresh_account();
+                self.refresh_privilege_status();
                 self.poll_synced_relay_probe();
             }
             WM_DISPLAYCHANGE => {
@@ -3796,6 +3807,21 @@ impl Main {
             self.tailnet.restore(TailnetSource::Custom);
         }
         self.refresh_tailnet_controls();
+        self.refresh_privilege_status();
+    }
+
+    fn refresh_privilege_status(&self) {
+        let elevated = inject::is_process_elevated();
+        let text = if elevated {
+            L::privilege_admin_hint.text()
+        } else if inject::uipi_blocked_count() > 0 {
+            L::privilege_uipi_blocked_hint.text()
+        } else {
+            L::privilege_standard_hint.text()
+        };
+        self.set_text(HOST_PRIVILEGE, text);
+        self.set_text(RESTART_AS_ADMIN, if elevated { L::running_as_admin.text() } else { L::restart_as_admin.text() });
+        let _ = unsafe { EnableWindow(self.item(RESTART_AS_ADMIN), !elevated) };
     }
 }
 

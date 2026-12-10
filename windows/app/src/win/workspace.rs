@@ -54,6 +54,8 @@ pub(super) const SHARING_SUMMARY: usize = 1112;
 pub(super) const AUTHORIZED_DEVICES: usize = 1113;
 pub(super) const HOST_SESSION_TOOLS: usize = 1114;
 pub(super) const HOST_LOCK_NEXT: usize = 1115;
+pub(super) const HOST_PRIVILEGE: usize = 1116;
+pub(super) const RESTART_AS_ADMIN: usize = 1117;
 pub(super) const UPDATE_STATUS: usize = 1201;
 pub(super) const UPDATE_ACTION: usize = 1202;
 pub(super) const UPDATE_NOTES: usize = 1203;
@@ -677,11 +679,13 @@ impl Workspace {
                 (Button, TAB_ID_SHARING, L::device_id_code.text(), 410, 40, 146, 33),
             ],
         )?;
+        let privilege_tone = if super::inject::is_process_elevated() { TextTone::Emerald } else { TextTone::Amber };
         add(
             Area::Page(Sharing),
             &[
-                (title, 0, L::sharing.text(), 0, 88, 0, 36),
-                (subtitle, 0, L::sharing_hint.text(), 0, 129, 0, 23),
+                (title, 0, L::sharing.text(), 0, 88, -168, 36),
+                (Button, RESTART_AS_ADMIN, L::restart_as_admin.text(), -160, 91, 160, 31),
+                (Label(FontRole::Small, Surface::Canvas, privilege_tone), HOST_PRIVILEGE, L::privilege_standard_hint.text(), 0, 129, 0, 23),
                 (value, HOST_STATUS, L::not_sharing.text(), 32, 165, -152, 22),
                 (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 189, -152, 26),
                 (Button, SHARE, L::start_share.text(), -134, 173, 120, 31),
@@ -1718,10 +1722,12 @@ impl Workspace {
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
             | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES
-            | SYSTEM_CLIENT | HOST_SESSION_TOOLS | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN
-            | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET
-            | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
-            | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
+            | SYSTEM_CLIENT | HOST_SESSION_TOOLS | RESTART_AS_ADMIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN
+            | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER
+            | ACCOUNT_RESET | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE
+            | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
+                ButtonKind::Secondary
+            }
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
             OUTBOUND_PROXY | APP_LANGUAGE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,

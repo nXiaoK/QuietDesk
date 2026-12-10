@@ -222,6 +222,7 @@ jobs:
         with:
           workspaces: windows -> ../work/windows-build/target
           cache-bin: false
+          save-if: ${{ runner.environment == 'github-hosted' }}
           env-vars: ImageOS ImageVersion DEVELOPER_DIR
           key: ${{ hashFiles('scripts/windows-toolchain.sh', 'scripts/windows-cmake.sh', 'scripts/windows-openssl-arm64.sh') }}
       - name: Run Windows Rust and macOS interop checks

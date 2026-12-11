@@ -1396,6 +1396,7 @@ impl Canvas {
         }
         let title = wide(&title);
         let _ = unsafe { SetWindowTextW(self.window, PCWSTR(title.as_ptr())) };
+        self.chrome.set_heading(&self.name);
     }
 
     fn set_status(&mut self, status: &str) {
@@ -1663,6 +1664,9 @@ impl Canvas {
             };
             if self.retry.is_some() {
                 RetryPanel::paint(&target, &chrome_brush, viewport, &self.chrome);
+            }
+            if self.full_screen.is_some() {
+                self.chrome.paint_full_screen_overlay(&target, &chrome_brush, client);
             }
             let fresh = painted && self.fresh_after.zip(self.uploaded_serial).is_some_and(|(old, serial)| serial > old);
             if !self.connected || !self.matches_uploaded_display() || (self.fresh_after.is_some() && !fresh) {
@@ -2257,6 +2261,7 @@ unsafe fn toggle_full_screen(window: HWND, canvas: *mut Canvas) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     unsafe {
         if let Some((style, placement)) = (*canvas).full_screen.take() {
+            (*canvas).chrome.set_full_screen(false);
             SetWindowLongPtrW(window, GWL_STYLE, style.0 as isize);
             let _ = SetWindowPlacement(window, &placement);
             let _ = SetWindowPos(window, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
@@ -2270,6 +2275,7 @@ unsafe fn toggle_full_screen(window: HWND, canvas: *mut Canvas) {
                 return;
             }
             (*canvas).full_screen = Some((style, placement));
+            (*canvas).chrome.set_full_screen(true);
             SetWindowLongPtrW(window, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW).0 as isize);
             let area = info.rcMonitor;
             let _ = SetWindowPos(window, Some(HWND_TOP), area.left, area.top, area.right - area.left, area.bottom - area.top, SWP_FRAMECHANGED);
@@ -2391,6 +2397,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             if id == MENU_FULL_SCREEN {
                 toggle_full_screen(window, canvas);
+                return LRESULT(0);
+            }
+            if id == MENU_PIN_TOOLBAR {
+                (*canvas).chrome.toggle_full_screen_pin();
+                (*canvas).layout_chrome();
+                (*canvas).draw();
                 return LRESULT(0);
             }
             if lparam.0 != 0
@@ -2736,6 +2748,16 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                let (x, y) = point(lparam);
+                if canvas.full_screen.is_some() {
+                    if canvas.chrome.update_full_screen_hover(y) {
+                        canvas.layout_chrome();
+                        canvas.draw();
+                    }
+                    if canvas.chrome.point_in_full_screen_dock(x, y) {
+                        return LRESULT(0);
+                    }
+                }
                 if canvas.independent() {
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
                         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2752,7 +2774,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if !canvas.controlling() || !canvas.owns_input() || canvas.relative_mouse.is_some() {
                     return LRESULT(0);
                 }
-                let (x, y) = point(lparam);
                 if let Some(position) = canvas.fraction(x, y) {
                     if canvas.independent() && !Canvas::inside_picture(position) && GetCapture() != window {
                         return LRESULT(0);
@@ -2773,6 +2794,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             {
                 let down = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
                 let (x, y) = point(lparam);
+                if canvas.chrome.point_in_full_screen_dock(x, y) {
+                    return LRESULT(0);
+                }
                 let Some(position) = canvas.fraction(x, y) else {
                     if !down {
                         canvas.release();

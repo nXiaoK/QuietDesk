@@ -44,6 +44,7 @@ pub(super) const MENU_REQUEST_CONTROL: usize = 140;
 pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
 pub(super) const MENU_SCREENSHOT: usize = 142;
 pub(super) const TOOL_INPUT: usize = 143;
+pub(super) const MENU_PIN_TOOLBAR: usize = 144;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_SCENARIO: usize = 220;
@@ -53,8 +54,13 @@ pub(super) const MENU_DISPLAY_WINDOW: usize = 320;
 pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
 pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
-const TOOLBAR_HEIGHT: i32 = 48;
-const STATUS_HEIGHT: i32 = 38;
+const TOOLBAR_HEIGHT: i32 = 44;
+const STATUS_HEIGHT: i32 = 32;
+const FULLSCREEN_DOCK_HEIGHT: i32 = 40;
+const FULLSCREEN_DOCK_FLOAT_TOP: i32 = 10;
+const FULLSCREEN_DOCK_PAD_X: i32 = 8;
+const FULLSCREEN_REVEAL_STRIP: i32 = 8;
+const FULLSCREEN_HIDE_MARGIN: i32 = 28;
 const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000); // SS_CENTERIMAGE | SS_ENDELLIPSIS
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
 /// Padding between a toolbar group's outline and its buttons.
@@ -182,8 +188,14 @@ pub(super) struct Chrome {
     pub(super) theme: Theme,
     heading: HWND,
     buttons: [HWND; TOOLBAR.len()],
+    pin_button: HWND,
     /// The outlines painted behind the two toolbar groups, set by `layout`.
     groups: Cell<[RECT; 2]>,
+    full_screen: bool,
+    full_screen_pinned: bool,
+    full_screen_revealed: bool,
+    full_screen_dock: Cell<RECT>,
+    full_screen_dividers: Cell<[i32; 2]>,
     status: HWND,
     metrics: HWND,
     mode: Mode,
@@ -260,11 +272,18 @@ impl Chrome {
             for (button, (id, label, _)) in buttons.iter_mut().zip(TOOLBAR) {
                 *button = control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
             }
+            let pin_button = control(w!("BUTTON"), w!("固定"), MENU_PIN_TOOLBAR, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
             let chrome = Self {
                 theme: Theme::new(dpi),
-                heading: control(w!("STATIC"), w!("远程桌面"), 0, STATUS_STYLE)?,
+                heading: control(w!("STATIC"), w!("●  远程桌面"), 0, STATUS_STYLE)?,
                 buttons,
+                pin_button,
                 groups: Cell::default(),
+                full_screen: false,
+                full_screen_pinned: true,
+                full_screen_revealed: true,
+                full_screen_dock: Cell::default(),
+                full_screen_dividers: Cell::default(),
                 status: control(w!("STATIC"), w!(""), 0, STATUS_STYLE)?,
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
@@ -290,9 +309,12 @@ impl Chrome {
 
     unsafe fn apply_fonts(&self) {
         unsafe {
-            for (controls, role) in
-                [(self.buttons.as_slice(), FontRole::Body), (&[self.heading], FontRole::Emphasis), (&[self.status, self.metrics], FontRole::Small)]
-            {
+            for (controls, role) in [
+                (self.buttons.as_slice(), FontRole::Body),
+                (&[self.pin_button], FontRole::Body),
+                (&[self.heading], FontRole::Emphasis),
+                (&[self.status, self.metrics], FontRole::Small),
+            ] {
                 for &control in controls {
                     SendMessageW(control, WM_SETFONT, Some(WPARAM(self.theme.font(role).0 as usize)), Some(LPARAM(1)));
                 }
@@ -316,9 +338,8 @@ impl Chrome {
         client
     }
 
-    /// The width each toolbar button needs to show its whole label.
-    fn button_widths(&self) -> [i32; TOOLBAR.len()] {
-        self.buttons.map(|button| unsafe {
+    fn measure_button(&self, button: HWND, has_icon: bool) -> i32 {
+        unsafe {
             let mut label = [0u16; 32];
             let length = GetWindowTextW(button, &mut label) as usize;
             let dc = GetDC(Some(button));
@@ -328,8 +349,65 @@ impl Chrome {
             SelectObject(dc, font);
             ReleaseDC(Some(button), dc);
             // Theme::draw_button keeps 10 units clear on each side of the icon and label.
-            size.cx + self.theme.scale(22 + ICON_SPACE)
-        })
+            size.cx + self.theme.scale(22 + if has_icon { ICON_SPACE } else { 0 })
+        }
+    }
+
+    /// The width each toolbar button needs to show its whole label.
+    fn button_widths(&self) -> [i32; TOOLBAR.len()] {
+        self.buttons.map(|button| self.measure_button(button, true))
+    }
+
+    pub(super) fn set_heading(&self, name: &str) {
+        let cleaned = name.replace(char::is_control, " ");
+        let label = if cleaned.trim().is_empty() { "远程桌面" } else { cleaned.trim() };
+        let text = wide(&format!("●  {label}"));
+        let _ = unsafe { SetWindowTextW(self.heading, PCWSTR(text.as_ptr())) };
+    }
+
+    pub(super) fn set_full_screen(&mut self, full_screen: bool) {
+        self.full_screen = full_screen;
+        self.full_screen_revealed = true;
+        let button_label = if full_screen { w!("退出全屏") } else { w!("全屏") };
+        let menu_label = if full_screen { w!("退出全屏\tCtrl+Alt+Enter") } else { w!("全屏\tCtrl+Alt+Enter") };
+        unsafe {
+            let _ = SetWindowTextW(self.button(MENU_FULL_SCREEN), button_label);
+            let _ = ModifyMenuW(self.settings.0, MENU_FULL_SCREEN as u32, MF_BYCOMMAND | MF_STRING, MENU_FULL_SCREEN, menu_label);
+        }
+    }
+
+    pub(super) fn toggle_full_screen_pin(&mut self) -> bool {
+        self.full_screen_pinned = !self.full_screen_pinned;
+        self.full_screen_revealed = true;
+        let _ = unsafe { InvalidateRect(Some(self.pin_button), None, true) };
+        self.full_screen_pinned
+    }
+
+    pub(super) fn full_screen_toolbar_visible(&self) -> bool {
+        self.full_screen && (self.full_screen_pinned || self.full_screen_revealed)
+    }
+
+    pub(super) fn update_full_screen_hover(&mut self, y: i32) -> bool {
+        if !self.full_screen || self.full_screen_pinned {
+            return false;
+        }
+        if !self.full_screen_revealed && y <= self.theme.scale(FULLSCREEN_REVEAL_STRIP) {
+            self.full_screen_revealed = true;
+            return true;
+        }
+        if self.full_screen_revealed && y > self.full_screen_dock.get().bottom + self.theme.scale(FULLSCREEN_HIDE_MARGIN) {
+            self.full_screen_revealed = false;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn point_in_full_screen_dock(&self, x: i32, y: i32) -> bool {
+        if !self.full_screen_toolbar_visible() {
+            return false;
+        }
+        let dock = self.full_screen_dock.get();
+        x >= dock.left && x <= dock.right && y >= dock.top && y <= dock.bottom
     }
 
     /// The narrowest client area that still shows every toolbar label whole.
@@ -342,21 +420,84 @@ impl Chrome {
         unsafe {
             let px = |value| self.theme.scale(value);
             let inset = px(14);
+            let hide = SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+            if full_screen {
+                let _ = SetWindowPos(self.heading, None, 0, 0, 0, 0, hide);
+                let _ = SetWindowPos(self.metrics, None, 0, 0, 0, 0, hide);
+                let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { hide };
+                let footer_y = self.viewport(client, true).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
+                let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - 2 * inset).max(0), px(26), status_flags);
+                let show_dock = self.full_screen_pinned || self.full_screen_revealed;
+                if !show_dock {
+                    self.full_screen_dock.set(RECT::default());
+                    self.full_screen_dividers.set([0, 0]);
+                    for button in self.buttons.into_iter().chain([self.pin_button]) {
+                        let _ = SetWindowPos(button, None, 0, 0, 0, 0, hide);
+                    }
+                    return;
+                }
+                // Order matches macOS FullScreenToolbar: display/quality/input/clipboard | audio/more/settings/pin | exit fullscreen / disconnect
+                let order = [
+                    (self.buttons[0], true, px(2)),
+                    (self.buttons[1], true, px(2)),
+                    (self.buttons[2], true, px(2)),
+                    (self.buttons[3], true, px(11)),
+                    (self.buttons[4], true, px(2)),
+                    (self.buttons[6], true, px(2)),
+                    (self.buttons[7], true, px(2)),
+                    (self.pin_button, false, px(11)),
+                    (self.buttons[5], true, px(2)),
+                    (self.buttons[8], true, 0),
+                ];
+                let widths = order.map(|(button, has_icon, _)| self.measure_button(button, has_icon));
+                let gaps: i32 = order.iter().map(|&(_, _, gap)| gap).sum();
+                let ideal: i32 = widths.iter().sum::<i32>().max(1);
+                let pad_x = px(FULLSCREEN_DOCK_PAD_X);
+                let margin = px(16);
+                let max_inner = (client.right - 2 * margin - 2 * pad_x - gaps).max(1);
+                let available = ideal.min(max_inner);
+                let dock_width = available + gaps + 2 * pad_x;
+                let dock_left = ((client.right - dock_width) / 2).max(margin);
+                let dock_top = if self.full_screen_pinned { 0 } else { px(FULLSCREEN_DOCK_FLOAT_TOP) };
+                let dock_height = px(FULLSCREEN_DOCK_HEIGHT);
+                let dock = RECT { left: dock_left, top: dock_top, right: dock_left + dock_width, bottom: dock_top + dock_height };
+                self.full_screen_dock.set(dock);
+                let mut x = dock.left + pad_x;
+                let button_y = dock.top + (dock_height - px(28)) / 2;
+                let show = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                let mut dividers = [0, 0];
+                for (index, ((button, _, gap), width)) in order.into_iter().zip(widths).enumerate() {
+                    let w = width * available / ideal;
+                    let _ = SetWindowPos(button, Some(HWND_TOP), x, button_y, w, px(28), show);
+                    if index == 3 {
+                        dividers[0] = x + w + gap / 2;
+                    } else if index == 7 {
+                        dividers[1] = x + w + gap / 2;
+                    }
+                    x += w + gap;
+                }
+                self.full_screen_dividers.set(dividers);
+                return;
+            }
+
+            let _ = SetWindowPos(self.pin_button, None, 0, 0, 0, 0, hide);
+            self.full_screen_dock.set(RECT::default());
+            self.full_screen_dividers.set([0, 0]);
             let edge = inset + px(GROUP_PAD);
             let gaps = TOOLBAR.iter().map(|&(_, _, gap)| px(gap)).sum::<i32>();
             let widths = self.button_widths();
             let ideal = widths.iter().sum::<i32>().max(1);
             let available = (client.right - 2 * edge - gaps).clamp(0, ideal);
             let mut x = (client.right - edge - available - gaps).max(edge);
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE | if full_screen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
             let heading_width = x - px(GROUP_PAD) - inset - px(16);
-            let heading_flags = if heading_width >= px(72) { flags } else { SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW };
-            let _ = SetWindowPos(self.heading, None, inset, px(8), heading_width.max(0), px(32), heading_flags);
-            let band = RECT { top: px(6), bottom: px(42), ..Default::default() };
+            let heading_flags = if heading_width >= px(72) { flags } else { hide };
+            let _ = SetWindowPos(self.heading, None, inset, px(6), heading_width.max(0), px(32), heading_flags);
+            let band = RECT { top: px(5), bottom: px(39), ..Default::default() };
             let mut groups = [band; 2];
             for (index, ((button, width), (_, _, gap))) in self.buttons.into_iter().zip(widths).zip(TOOLBAR).enumerate() {
                 let width = width * available / ideal;
-                let _ = SetWindowPos(button, None, x, px(10), width, px(28), flags);
+                let _ = SetWindowPos(button, None, x, px(8), width, px(28), flags);
                 let group = &mut groups[(index >= GROUP_SPLIT) as usize];
                 if index == 0 || index == GROUP_SPLIT {
                     group.left = x - px(GROUP_PAD);
@@ -365,11 +506,10 @@ impl Chrome {
                 x += width + px(gap);
             }
             self.groups.set(groups);
-            let footer_y = self.viewport(client, full_screen).bottom + px(1) + px(STATUS_HEIGHT - 30) / 2;
+            let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
             let metrics_width = (client.right * 11 / 20).min(px(540));
-            let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
-            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
-            let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(28), flags);
+            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(26), flags);
+            let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(26), flags);
         }
     }
 
@@ -379,7 +519,7 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(surface)));
                 target.FillRectangle(&D2D_RECT_F { left: 0.0, top: top as f32, right: client.right as f32, bottom: bottom as f32 }, brush);
             };
-            fill(0, viewport.top, Surface::Canvas);
+            fill(0, viewport.top, Surface::Sidebar);
             // Each group is a card with a hairline outline; the buttons paint themselves on the card colour.
             let radius = self.theme.scale(9) as f32;
             for group in self.groups.get() {
@@ -395,9 +535,57 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
                 target.DrawRoundedRectangle(&outline, brush, 1.0, None);
             }
-            fill(viewport.bottom, client.bottom, Surface::Card);
+            fill(viewport.bottom, client.bottom, Surface::Sidebar);
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
             fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
+        }
+    }
+
+    pub(super) unsafe fn paint_full_screen_overlay(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, client: RECT) {
+        unsafe {
+            let px = |value| self.theme.scale(value) as f32;
+            if self.full_screen_pinned || self.full_screen_revealed {
+                let dock = self.full_screen_dock.get();
+                if dock.right <= dock.left || dock.bottom <= dock.top {
+                    return;
+                }
+                let radius = px(11);
+                let top = if self.full_screen_pinned { -radius } else { dock.top as f32 + 0.5 };
+                let rect = D2D_RECT_F { left: dock.left as f32 + 0.5, top, right: dock.right as f32 - 0.5, bottom: dock.bottom as f32 - 0.5 };
+                let shadow_rect = D2D_RECT_F { left: rect.left - 1.0, top: rect.top + 3.0, right: rect.right + 1.0, bottom: rect.bottom + 4.0 };
+                brush.SetColor(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.24 });
+                target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: shadow_rect, radiusX: radius + 1.0, radiusY: radius + 1.0 }, brush);
+
+                let outline = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Card)));
+                target.FillRoundedRectangle(&outline, brush);
+                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
+                target.DrawRoundedRectangle(&outline, brush, 1.0, None);
+
+                let div_top = dock.top as f32 + px(9);
+                let div_bottom = dock.bottom as f32 - px(9);
+                for x in self.full_screen_dividers.get() {
+                    if x > dock.left && x < dock.right {
+                        target.FillRectangle(&D2D_RECT_F { left: x as f32, top: div_top, right: x as f32 + 1.0, bottom: div_bottom }, brush);
+                    }
+                }
+            } else {
+                // Subtle macOS-style top edge grab handle when the fullscreen dock is auto-hidden.
+                let width = px(64);
+                let height = px(5);
+                let left = (client.right as f32 - width) * 0.5;
+                let top = px(4);
+                let rect = D2D_RECT_F { left, top, right: left + width, bottom: top + height };
+                let pill = D2D1_ROUNDED_RECT { rect, radiusX: height * 0.5, radiusY: height * 0.5 };
+                let mut card = color_for_target(self.theme.surface_color(Surface::Card));
+                card.a = 0.78;
+                brush.SetColor(&card);
+                target.FillRoundedRectangle(&pill, brush);
+                let mut hairline = color_for_target(self.theme.surface_color(Surface::Hairline));
+                hairline.a = 0.9;
+                brush.SetColor(&hairline);
+                target.DrawRoundedRectangle(&pill, brush, 1.0, None);
+            }
         }
     }
 
@@ -501,6 +689,10 @@ impl Chrome {
     }
 
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.hwndItem == self.pin_button {
+            self.theme.draw_button(item, ButtonKind::Tool { selected: self.full_screen_pinned, icon: None });
+            return true;
+        }
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
             return false;
         };
@@ -511,7 +703,7 @@ impl Chrome {
 
     pub(super) fn status_colors(&self, control: HWND, hdc: HDC) -> Option<HBRUSH> {
         if control == self.heading {
-            return Some(self.theme.control_colors(hdc, Surface::Canvas, TextTone::Ink));
+            return Some(self.theme.control_colors(hdc, Surface::Sidebar, TextTone::Ink));
         }
         let tone = if control == self.status {
             self.mode.tone()
@@ -520,7 +712,7 @@ impl Chrome {
         } else {
             return None;
         };
-        Some(self.theme.control_colors(hdc, Surface::Card, tone))
+        Some(self.theme.control_colors(hdc, Surface::Sidebar, tone))
     }
 
     pub(super) fn set_recording_indicator(&mut self, recording: Option<&'static str>) {
@@ -631,7 +823,7 @@ impl Chrome {
         self.theme.refresh_palette();
         self.theme.apply_window_frame(window);
         unsafe {
-            for control in self.buttons.into_iter().chain([self.heading, self.status, self.metrics]) {
+            for control in self.buttons.into_iter().chain([self.pin_button, self.heading, self.status, self.metrics]) {
                 let _ = InvalidateRect(Some(control), None, true);
             }
         }
@@ -716,5 +908,41 @@ mod tests {
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }
+    }
+
+    #[test]
+    fn full_screen_dock_exposes_controls_and_supports_auto_hide() {
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        let parent =
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 1280, 720, None, None, None, None) }.unwrap();
+        let mut chrome = unsafe { Chrome::new(parent, instance, 96, true) }.unwrap();
+        let client = RECT { right: 1280, bottom: 720, ..Default::default() };
+
+        chrome.set_full_screen(true);
+        unsafe { chrome.layout(client, true) };
+        let dock = chrome.full_screen_dock.get();
+        assert!(chrome.full_screen_toolbar_visible());
+        assert_eq!(dock.top, 0, "pinned fullscreen dock should anchor to top edge");
+        assert!(dock.right > dock.left && dock.bottom > dock.top);
+        assert!(chrome.point_in_full_screen_dock((dock.left + dock.right) / 2, dock.bottom / 2));
+
+        let disconnect = placed(parent, chrome.button(MENU_DISCONNECT));
+        assert!(disconnect.left >= dock.left && disconnect.right <= dock.right);
+        assert!(disconnect.top >= dock.top && disconnect.bottom <= dock.bottom);
+
+        assert!(!chrome.toggle_full_screen_pin());
+        unsafe { chrome.layout(client, true) };
+        let floating = chrome.full_screen_dock.get();
+        assert!(floating.top > 0, "unpinned fullscreen dock should float below top edge");
+
+        assert!(chrome.update_full_screen_hover(floating.bottom + 80));
+        assert!(!chrome.full_screen_toolbar_visible());
+        unsafe { chrome.layout(client, true) };
+        assert_eq!(chrome.full_screen_dock.get(), RECT::default());
+
+        assert!(chrome.update_full_screen_hover(2));
+        assert!(chrome.full_screen_toolbar_visible());
+
+        unsafe { DestroyWindow(parent) }.unwrap();
     }
 }

@@ -3964,7 +3964,7 @@ impl Main {
                 "summary": self.text(HOST_STATUS),
                 "status": self.text(HOST_STATUS),
                 "port": self.settings.port,
-                "code": self.settings.host_code.clone().unwrap_or_default(),
+                "code": self.settings.host_code.as_deref().and_then(unprotect).unwrap_or_default(),
                 "codeVisible": self.host_code_visible,
                 "allowControl": self.settings.allow_control,
                 "allowClipboard": self.settings.clipboard,

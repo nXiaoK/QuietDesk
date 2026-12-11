@@ -47,8 +47,8 @@ pub struct WebViewHost {
 
 impl WebViewHost {
     pub fn try_create(hwnd: HWND) -> Option<Self> {
-        let dll_path = find_embedded_webview_dll()?;
-        log::info!("loading WebView2 runtime from {}", dll_path.display());
+        let (dll_path, is_webview2_runtime) = find_embedded_webview_dll()?;
+        log::info!("loading WebView2 runtime from {} (evergreen={is_webview2_runtime})", dll_path.display());
 
         let wide_dll = wide(&dll_path.to_string_lossy());
         let module = unsafe { LoadLibraryW(PCWSTR(wide_dll.as_ptr())) }.ok()?;
@@ -100,7 +100,8 @@ impl WebViewHost {
                 Ok(())
             }));
 
-        let hr = unsafe { create_env(true, 0, PCWSTR(wide_data.as_ptr()), std::ptr::null_mut(), env_handler.as_raw()) };
+        let (check_running, runtime_type) = if is_webview2_runtime { (true, 0) } else { (false, 1) };
+        let hr = unsafe { create_env(check_running, runtime_type, PCWSTR(wide_data.as_ptr()), std::ptr::null_mut(), env_handler.as_raw()) };
         if hr.is_err() {
             log::warn!("CreateWebViewEnvironmentWithOptionsInternal failed: {:?}", hr);
             return None;
@@ -232,11 +233,11 @@ fn ebwebview_arch_dir() -> &'static str {
     }
 }
 
-fn find_embedded_webview_dll() -> Option<PathBuf> {
+fn find_embedded_webview_dll() -> Option<(PathBuf, bool)> {
     let arch = ebwebview_arch_dir();
 
     // 1. Check Edge WebView2 Runtime registry keys first, then Edge Stable.
-    for (guid, product) in [(WEBVIEW2_CLIENT_GUID, "EdgeWebView"), (EDGE_STABLE_CLIENT_GUID, "Edge")] {
+    for (guid, product, is_webview2) in [(WEBVIEW2_CLIENT_GUID, "EdgeWebView", true), (EDGE_STABLE_CLIENT_GUID, "Edge", false)] {
         for (root, subkey) in [
             (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{guid}")),
             (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\{guid}")),
@@ -247,22 +248,24 @@ fn find_embedded_webview_dll() -> Option<PathBuf> {
                 && version != "0.0.0.0"
                 && let Some(path) = candidate_dll_for_version(product, &version, arch)
             {
-                return Some(path);
+                return Some((path, is_webview2));
             }
         }
     }
 
-    // 2. Fallback: scan EdgeWebView Application directories for highest version.
-    for base in install_roots("EdgeWebView") {
-        let Ok(entries) = std::fs::read_dir(&base) else {
-            continue;
-        };
-        let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        versions.sort();
-        for dir in versions.into_iter().rev() {
-            let dll = dir.join("EBWebView").join(arch).join("EmbeddedBrowserWebView.dll");
-            if dll.is_file() {
-                return Some(dll);
+    // 2. Fallback: scan EdgeWebView and Edge Application directories for highest version.
+    for (product, is_webview2) in [("EdgeWebView", true), ("Edge", false)] {
+        for base in install_roots(product) {
+            let Ok(entries) = std::fs::read_dir(&base) else {
+                continue;
+            };
+            let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            versions.sort();
+            for dir in versions.into_iter().rev() {
+                let dll = dir.join("EBWebView").join(arch).join("EmbeddedBrowserWebView.dll");
+                if dll.is_file() {
+                    return Some((dll, is_webview2));
+                }
             }
         }
     }

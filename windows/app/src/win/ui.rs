@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{HDC, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
@@ -3828,8 +3828,13 @@ impl Main {
     fn hide_legacy_controls(&self) {
         unsafe extern "system" fn hide_child(child: HWND, parent_raw: LPARAM) -> windows::core::BOOL {
             let parent = HWND(parent_raw.0 as *mut core::ffi::c_void);
-            if unsafe { GetParent(child) }.ok() == Some(parent) && unsafe { GetDlgCtrlID(child) } != 0 {
-                let _ = unsafe { ShowWindow(child, SW_HIDE) };
+            if unsafe { GetParent(child) }.ok() == Some(parent) {
+                let mut class_buf = [0u16; 64];
+                let len = unsafe { GetClassNameW(child, &mut class_buf) };
+                let class_name = from_wide(&class_buf[..len.max(0) as usize]);
+                if !class_name.starts_with("Chrome_") {
+                    let _ = unsafe { ShowWindow(child, SW_HIDE) };
+                }
             }
             windows::core::BOOL(1)
         }
@@ -4365,6 +4370,7 @@ impl WindowState {
         let Some(webview) = self.webview.as_ref().filter(|wv| wv.is_ready()) else {
             return;
         };
+        main.hide_legacy_controls();
         let snapshot = main.webview_snapshot();
         if let Ok(encoded) = serde_json::to_string(&snapshot) {
             let mut last = self.last_webview_json.borrow_mut();
@@ -4390,7 +4396,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         match message {
             WM_PAINT => {
-                workspace.paint();
+                if webview_ready {
+                    let _ = ValidateRect(Some(window), None);
+                } else {
+                    workspace.paint();
+                }
                 return LRESULT(0);
             }
             WM_ERASEBKGND => return LRESULT(1),

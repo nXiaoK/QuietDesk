@@ -85,7 +85,7 @@ for arch in "${arches[@]}"; do
 
     # The executable may depend only on libraries that are part of Windows 10 and later.
     imports="$("$objdump_bin" -p "$built/QuietDesk.exe" | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u)"
-    unexpected="$(grep -Ev '^(advapi32|bcrypt|bcryptprimitives|cfgmgr32|combase|comctl32|comdlg32|crypt32|d2d1|d3d11|dnsapi|dwmapi|dxgi|gdi32|iphlpapi|kernel32|mf|mfplat|ntdll|ole32|oleaut32|shell32|user32|userenv|winhttp|ws2_32|wtsapi32|api-ms-win-[a-z0-9-]+)\.dll$' <<< "$imports" || true)"
+    unexpected="$(grep -Ev '^(advapi32|bcrypt|bcryptprimitives|cfgmgr32|combase|comctl32|comdlg32|crypt32|d2d1|d3d11|dnsapi|dwmapi|dxgi|gdi32|iphlpapi|kernel32|mf|mfplat|ntdll|ole32|oleaut32|propsys|rpcrt4|shell32|user32|userenv|winhttp|ws2_32|wtsapi32|api-ms-win-[a-z0-9-]+)\.dll$' <<< "$imports" || true)"
     if [[ -n "$unexpected" ]]; then
         echo "QuietDesk.exe ($arch) depends on libraries Windows does not ship: $unexpected" >&2
         exit 1

@@ -106,7 +106,7 @@ struct Palette {
     disabled_fill: COLORREF,
 }
 
-fn system_prefers_dark() -> bool {
+pub(super) fn system_prefers_dark() -> bool {
     let mut value = 1u32;
     let mut size = size_of::<u32>() as u32;
     let status = unsafe {

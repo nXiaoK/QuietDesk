@@ -1,0 +1,1324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuietDesk</title>
+<style>
+:root {
+  --accent: #1D5ACA;
+  --action-fill: #1D5ACA;
+  --action-hover: #174BB0;
+  --ink: #17253A;
+  --secondary: #52647E;
+  --muted: #5E6983;
+  --canvas: #F5F7FB;
+  --card: #FFFFFF;
+  --sidebar: #F1F5FB;
+  --inset: #F2F4FA;
+  --subtle-fill: #EEF0F8;
+  --selection: #E6EFFF;
+  --hairline: #E2E9F2;
+  --emerald: #11684F;
+  --emerald-bg: rgba(17, 104, 79, 0.11);
+  --amber: #805311;
+  --amber-bg: rgba(128, 83, 17, 0.12);
+  --coral: #A8273C;
+  --coral-bg: rgba(168, 39, 60, 0.11);
+  --shadow-card: 0 1px 2px rgba(23, 37, 58, 0.04), 0 4px 12px rgba(23, 37, 58, 0.03);
+  --shadow-btn: 0 1px 2px rgba(29, 90, 202, 0.22);
+  --radius-card: 12px;
+  --radius-input: 8px;
+  --radius-btn: 8px;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+}
+
+html[data-theme="dark"] {
+  --accent: #A6C7FF;
+  --action-fill: #215AAA;
+  --action-hover: #2A6BC7;
+  --ink: #EFF1FA;
+  --secondary: #B2B9D1;
+  --muted: #A5AEC8;
+  --canvas: #1B1E30;
+  --card: #23263A;
+  --sidebar: #202337;
+  --inset: #1E2134;
+  --subtle-fill: #2F344E;
+  --selection: #263E63;
+  --hairline: #373C56;
+  --emerald: #82E1BD;
+  --emerald-bg: rgba(130, 225, 189, 0.14);
+  --amber: #FFCE89;
+  --amber-bg: rgba(255, 206, 137, 0.14);
+  --coral: #FF9DAB;
+  --coral-bg: rgba(255, 157, 171, 0.15);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.22);
+  --shadow-btn: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background: var(--canvas);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.shell {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+}
+
+/* Sidebar — macOS DeskWorkspaceSidebar */
+.sidebar {
+  width: 232px;
+  min-width: 232px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  padding: 14px 12px 10px;
+  gap: 10px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 4px 4px;
+}
+
+.brand-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #2563EB, #1D5ACA);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(29, 90, 202, 0.28);
+}
+
+.brand-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.brand-ver {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--subtle-fill);
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.btn-new-conn {
+  width: 100%;
+  height: 34px;
+  border: none;
+  border-radius: var(--radius-btn);
+  background: var(--action-fill);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  box-shadow: var(--shadow-btn);
+  transition: background 120ms ease, transform 80ms ease;
+}
+.btn-new-conn:hover { background: var(--action-hover); }
+.btn-new-conn:active { transform: scale(0.985); }
+
+.search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.search-box svg {
+  position: absolute;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.search-box input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 30px;
+  border-radius: var(--radius-input);
+  border: 1px solid var(--hairline);
+  background: var(--card);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+.search-box input::placeholder { color: var(--muted); }
+.search-box input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(29, 90, 202, 0.16);
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--secondary);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 100ms ease, color 100ms ease;
+}
+.nav-item svg { width: 16px; height: 16px; flex-shrink: 0; opacity: 0.85; }
+.nav-item:hover { background: var(--subtle-fill); color: var(--ink); }
+.nav-item.active {
+  background: var(--selection);
+  color: var(--accent);
+  font-weight: 600;
+}
+.nav-item.active svg { opacity: 1; }
+
+.nav-badge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--subtle-fill);
+  color: var(--secondary);
+}
+.nav-badge.live {
+  background: var(--emerald-bg);
+  color: var(--emerald);
+}
+
+.sidebar-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 6px 8px 2px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.sidebar-devices {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-right: 2px;
+}
+
+.mini-device {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 100ms ease;
+}
+.mini-device:hover { background: var(--subtle-fill); }
+.mini-device .name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex-shrink: 0;
+}
+.dot.online { background: var(--emerald); }
+.dot.warn { background: var(--amber); }
+.dot.danger { background: var(--coral); }
+
+.sidebar-footer {
+  border-top: 1px solid var(--hairline);
+  padding-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--subtle-fill);
+  color: var(--secondary);
+}
+.pill.emerald { background: var(--emerald-bg); color: var(--emerald); }
+.pill.amber { background: var(--amber-bg); color: var(--amber); }
+.pill.coral { background: var(--coral-bg); color: var(--coral); }
+
+/* Main Content */
+.main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 24px 30px 36px;
+}
+
+.page {
+  max-width: 860px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+.page-title {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.page-sub {
+  font-size: 12.5px;
+  color: var(--secondary);
+  margin-top: 2px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Card — macOS deskSurface */
+.card {
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-card);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.card-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+.card-desc {
+  font-size: 12.5px;
+  color: var(--secondary);
+}
+
+/* Underline Tabs — macOS DeskUnderlineTabs */
+.tabs {
+  display: flex;
+  gap: 18px;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 2px;
+}
+.tab {
+  background: none;
+  border: none;
+  padding: 6px 2px 9px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--secondary);
+  cursor: pointer;
+  position: relative;
+  transition: color 120ms ease;
+}
+.tab:hover { color: var(--ink); }
+.tab.active {
+  color: var(--accent);
+  font-weight: 650;
+}
+.tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+
+/* Form controls — macOS DeskInputBox */
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 110px 1fr;
+  gap: 10px;
+}
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.field label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--secondary);
+}
+.input, .select {
+  height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-input);
+  border: 1px solid var(--hairline);
+  background: var(--inset);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background 120ms ease;
+}
+.input:focus, .select:focus {
+  border-color: var(--accent);
+  background: var(--card);
+  box-shadow: 0 0 0 3px rgba(29, 90, 202, 0.16);
+}
+.input.mono { font-family: var(--font-mono); letter-spacing: 0.04em; }
+
+/* Buttons */
+.btn {
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--hairline);
+  background: var(--card);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background 100ms ease, border-color 100ms ease, transform 80ms ease;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--subtle-fill); }
+.btn:active:not(:disabled) { transform: scale(0.98); }
+.btn:disabled { opacity: 0.48; cursor: default; }
+
+.btn-primary {
+  background: var(--action-fill);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: var(--shadow-btn);
+}
+.btn-primary:hover:not(:disabled) { background: var(--action-hover); }
+
+.btn-danger {
+  background: var(--coral-bg);
+  border-color: transparent;
+  color: var(--coral);
+}
+.btn-danger:hover:not(:disabled) { filter: brightness(0.96); }
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--secondary);
+}
+.btn-ghost:hover:not(:disabled) { background: var(--subtle-fill); color: var(--ink); }
+
+/* Grouped Settings Rows */
+.row-list {
+  display: flex;
+  flex-direction: column;
+}
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+.row:first-child { padding-top: 2px; }
+.row:last-child { border-bottom: none; padding-bottom: 2px; }
+
+.row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.row-title { font-size: 13.5px; font-weight: 550; }
+.row-sub { font-size: 12px; color: var(--secondary); }
+
+/* macOS Toggle Switch */
+.switch {
+  position: relative;
+  width: 38px;
+  height: 22px;
+  flex-shrink: 0;
+}
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--hairline);
+  cursor: pointer;
+  transition: background 160ms ease;
+}
+.slider::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  transition: transform 160ms ease;
+}
+.switch input:checked + .slider { background: var(--action-fill); }
+.switch input:checked + .slider::before { transform: translateX(16px); }
+
+/* Device Rows */
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 1px solid transparent;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.device-row:hover {
+  border-color: var(--hairline);
+  background: var(--subtle-fill);
+}
+.device-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.device-meta {
+  flex: 1;
+  min-width: 0;
+}
+.device-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.device-ep {
+  font-size: 12px;
+  color: var(--secondary);
+  font-family: var(--font-mono);
+  margin-top: 1px;
+}
+
+/* Code box */
+.code-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--inset);
+  border: 1px solid var(--hairline);
+}
+.code-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink);
+  user-select: text;
+}
+
+/* Banner */
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  background: var(--inset);
+}
+.banner.emerald { background: var(--emerald-bg); border-color: transparent; }
+.banner.amber { background: var(--amber-bg); border-color: transparent; }
+.banner.coral { background: var(--coral-bg); border-color: transparent; }
+.banner-text { font-size: 12.5px; line-height: 1.5; }
+.banner.emerald .banner-text { color: var(--emerald); }
+.banner.amber .banner-text { color: var(--amber); }
+.banner.coral .banner-text { color: var(--coral); }
+
+.empty {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--secondary);
+  font-size: 13px;
+}
+
+/* Subtle custom scrollbars */
+::-webkit-scrollbar { width: 7px; height: 7px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: var(--hairline); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>
+      </div>
+      <span class="brand-title">QuietDesk</span>
+      <span class="brand-ver" id="sb-version"></span>
+    </div>
+
+    <button class="btn-new-conn" id="btn-quick-new">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      新建连接
+    </button>
+
+    <div class="search-box">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="search-input" type="text" placeholder="搜索设备、地址或 ID">
+    </div>
+
+    <nav class="nav-group" id="nav-list">
+      <button class="nav-item active" data-page="devices">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+        <span>全部设备</span>
+        <span class="nav-badge" id="badge-devices">0</span>
+      </button>
+      <button class="nav-item" data-page="sharing">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+        <span>本机共享</span>
+        <span class="nav-badge" id="badge-sharing">未开启</span>
+      </button>
+      <button class="nav-item" data-page="network">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span>网络与线路</span>
+      </button>
+      <button class="nav-item" data-page="account">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span>账号</span>
+        <span class="nav-badge" id="badge-account">未登录</span>
+      </button>
+      <button class="nav-item" data-page="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-section-label">快捷设备</div>
+    <div class="sidebar-devices" id="sidebar-devices"></div>
+
+    <div class="sidebar-footer">
+      <span class="dot" id="footer-dot"></span>
+      <span id="footer-status">未开启共享</span>
+      <span class="pill" id="footer-priv" style="margin-left:auto;"></span>
+    </div>
+  </aside>
+
+  <main class="main" id="main-view"></main>
+</div>
+
+<script>
+(() => {
+  const ui = {
+    page: 'devices',
+    connectTab: 'direct',
+    search: '',
+    form: { address: '', port: '5908', code: '', idTarget: '', idSecret: '', serverUrl: '', headscaleUrl: '' },
+    state: null,
+  };
+
+  function send(payload) {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(JSON.stringify(payload));
+    }
+  }
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
+  }
+
+  function updateSidebar() {
+    const s = ui.state;
+    if (!s) return;
+    document.getElementById('sb-version').textContent = 'v' + (s.version || '');
+    const totalDevices = (s.devices?.length || 0) + (s.account?.devices?.filter(d => !d.local).length || 0);
+    document.getElementById('badge-devices').textContent = String(totalDevices);
+
+    const sbShare = document.getElementById('badge-sharing');
+    sbShare.textContent = s.sharing?.active ? '共享中' : '未开启';
+    sbShare.className = 'nav-badge' + (s.sharing?.active ? ' live' : '');
+
+    const sbAcc = document.getElementById('badge-account');
+    sbAcc.textContent = s.account?.signedIn ? (s.account.displayName || s.account.username || '已登录') : '未登录';
+    sbAcc.className = 'nav-badge' + (s.account?.signedIn ? ' live' : '');
+
+    const fDot = document.getElementById('footer-dot');
+    const fStatus = document.getElementById('footer-status');
+    fDot.className = 'dot' + (s.sharing?.active ? ' online' : '');
+    fStatus.textContent = s.sharing?.active
+      ? (s.sharing.participantsCount > 0 ? `已连接 ${s.sharing.participantsCount} 台` : '等待连接')
+      : '未开启共享';
+
+    const fPriv = document.getElementById('footer-priv');
+    if (s.privilege?.elevated) {
+      fPriv.textContent = '管理员';
+      fPriv.className = 'pill emerald';
+    } else if (s.privilege?.uipiBlockedCount > 0) {
+      fPriv.textContent = '权限受限';
+      fPriv.className = 'pill coral';
+    } else {
+      fPriv.textContent = '标准权限';
+      fPriv.className = 'pill';
+    }
+
+    document.querySelectorAll('#nav-list .nav-item').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.page === ui.page);
+    });
+
+    const q = ui.search.trim().toLowerCase();
+    const list = [];
+    (s.account?.devices || []).forEach(d => {
+      if (d.local) return;
+      if (q && !d.name.toLowerCase().includes(q) && !String(d.nid).includes(q)) return;
+      list.push(`<button class="mini-device" data-act="account_connect_device" data-index="${d.index}" title="${esc(d.status)}">
+        <span class="dot ${d.online ? 'online' : ''}"></span>
+        <span class="name">${esc(d.name)}</span>
+      </button>`);
+    });
+    (s.devices || []).forEach(d => {
+      if (q && !d.name.toLowerCase().includes(q) && !d.address.toLowerCase().includes(q)) return;
+      list.push(`<button class="mini-device" data-act="connect_saved" data-index="${d.index}" title="${esc(d.address)}:${d.port}">
+        <span class="dot"></span>
+        <span class="name">${esc(d.name)}</span>
+      </button>`);
+    });
+    document.getElementById('sidebar-devices').innerHTML = list.length
+      ? list.join('')
+      : `<div style="padding:8px;font-size:12px;color:var(--muted);">暂无快捷设备</div>`;
+  }
+
+  function renderDevicesPage(s) {
+    const q = ui.search.trim().toLowerCase();
+    const accDevices = (s.account?.devices || []).filter(d => !d.local && (!q || d.name.toLowerCase().includes(q) || String(d.nid).includes(q)));
+    const saved = (s.devices || []).filter(d => !q || d.name.toLowerCase().includes(q) || d.address.toLowerCase().includes(q));
+
+    const connectForm = ui.connectTab === 'id'
+      ? `<div class="form-grid-2">
+           <div class="field">
+             <label>目标设备 ID</label>
+             <input class="input mono" id="f-id-target" placeholder="例如 123 456 789" value="${esc(ui.form.idTarget)}">
+           </div>
+           <div class="field">
+             <label>访问密码 / 配对码（可选）</label>
+             <input class="input mono" id="f-id-secret" type="password" placeholder="按对端策略填写" value="${esc(ui.form.idSecret)}">
+           </div>
+         </div>
+         <div style="display:flex;justify-content:flex-end;">
+           <button class="btn btn-primary" data-act="submit_id">通过 ID 连接</button>
+         </div>`
+      : `<div class="form-grid">
+           <div class="field">
+             <label>${ui.connectTab === 'tailnet' ? 'Tailnet 主机名或 IP' : '主机地址 / IP'}</label>
+             <input class="input" id="f-address" placeholder="${ui.connectTab === 'tailnet' ? '例如 my-mac.ts.net 或 100.x.x.x' : '例如 192.168.1.20'}" value="${esc(ui.form.address)}">
+           </div>
+           <div class="field">
+             <label>端口</label>
+             <input class="input mono" id="f-port" value="${esc(ui.form.port)}">
+           </div>
+           <div class="field">
+             <label>配对码</label>
+             <input class="input mono" id="f-code" placeholder="输入对端配对码" value="${esc(ui.form.code)}">
+           </div>
+         </div>
+         <div style="display:flex;justify-content:flex-end;gap:8px;">
+           <button class="btn" data-act="open_lan_discover">局域网发现</button>
+           <button class="btn" data-act="open_manual_relay">手动中继</button>
+           <button class="btn btn-primary" data-act="submit_connect">立即连接</button>
+         </div>`;
+
+    const accSection = s.account?.signedIn ? `
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">同账号设备</div>
+            <div class="card-desc">已绑定到当前账号的远程设备，点击即可通过原生 D3D11 画布连接</div>
+          </div>
+          <span class="pill emerald">${accDevices.filter(d => d.online).length} 台在线</span>
+        </div>
+        ${accDevices.length ? accDevices.map(d => `
+          <div class="device-row">
+            <div class="device-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </div>
+            <div class="device-meta">
+              <div class="device-name">
+                <span>${esc(d.name)}</span>
+                <span class="pill ${d.online ? 'emerald' : ''}">${esc(d.status)}</span>
+              </div>
+              <div class="device-ep">ID ${d.nid || '—'}</div>
+            </div>
+            <button class="btn btn-primary" data-act="account_connect_device" data-index="${d.index}">连接</button>
+          </div>`).join('') : `<div class="empty">当前账号下没有其他设备</div>`}
+      </section>` : '';
+
+    return `<div class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">全部设备</div>
+          <div class="page-sub">发起新的远程连接，或从已保存与同账号设备中快速打开会话</div>
+        </div>
+        <div class="header-actions">
+          <button class="btn" data-act="open_system_client">外部协议</button>
+        </div>
+      </div>
+
+      <section class="card" id="connect-card">
+        <div class="tabs">
+          <button class="tab ${ui.connectTab === 'direct' ? 'active' : ''}" data-ctab="direct">地址直连</button>
+          <button class="tab ${ui.connectTab === 'tailnet' ? 'active' : ''}" data-ctab="tailnet">Tailnet</button>
+          <button class="tab ${ui.connectTab === 'id' ? 'active' : ''}" data-ctab="id">设备 ID 连接</button>
+        </div>
+        ${connectForm}
+      </section>
+
+      ${accSection}
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">已保存的设备</div>
+            <div class="card-desc">最近连接与收藏的主机记录</div>
+          </div>
+          <span class="pill">${saved.length} 台</span>
+        </div>
+        ${saved.length ? saved.map(d => `
+          <div class="device-row">
+            <div class="device-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </div>
+            <div class="device-meta">
+              <div class="device-name">
+                <span>${esc(d.name)}</span>
+                <span class="pill">${esc(d.route)}</span>
+              </div>
+              <div class="device-ep">${esc(d.address)}:${d.port}</div>
+            </div>
+            <button class="btn btn-primary" data-act="connect_saved" data-index="${d.index}">连接</button>
+            <button class="btn btn-ghost" data-act="forget_saved" data-index="${d.index}">移除</button>
+          </div>`).join('') : `<div class="empty">还没有保存的设备记录，可在上方输入地址、Tailnet 或设备 ID 发起连接。</div>`}
+      </section>
+    </div>`;
+  }
+
+  function renderSharingPage(s) {
+    const sh = s.sharing || {};
+    const pr = s.privilege || {};
+    const bannerClass = pr.elevated ? 'emerald' : (pr.uipiBlockedCount > 0 ? 'coral' : 'amber');
+    const codeText = sh.code ? (sh.codeVisible ? sh.code : '••••••') : '未生成';
+    const displays = (sh.displays || ['主显示器']).map((label, idx) =>
+      `<option value="${idx}" ${idx === sh.sharedDisplayIndex ? 'selected' : ''}>${esc(label)}</option>`
+    ).join('');
+    const limits = (sh.qualityLimits || []).map((label, idx) =>
+      `<option value="${idx}" ${idx === sh.qualityLimit ? 'selected' : ''}>${esc(label)}</option>`
+    ).join('');
+
+    return `<div class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">本机共享</div>
+          <div class="page-sub">将此 Windows 桌面安全共享给其他设备远程观看与控制</div>
+        </div>
+        <div class="header-actions">
+          <button class="btn" data-act="open_authorized">已授权设备</button>
+          <button class="btn" data-act="open_session_tools">会话工具</button>
+          <button class="btn ${sh.active ? 'btn-danger' : 'btn-primary'}" data-act="toggle_sharing">
+            ${sh.active ? '停止共享' : '开启共享'}
+          </button>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <div style="display:flex;align-items:center;gap:10px;">
+            <span class="dot ${sh.active ? 'online' : ''}" style="width:10px;height:10px;"></span>
+            <div>
+              <div class="card-title">${sh.active ? '正在共享此电脑' : '本机共享未开启'}</div>
+              <div class="card-desc">${esc(sh.status || (sh.active ? '等待远程设备连接' : '开启后将监听端口并允许配对连接'))}</div>
+            </div>
+          </div>
+          <span class="pill ${sh.active ? 'emerald' : ''}">端口 ${sh.port || 5908}</span>
+        </div>
+
+        <div class="code-strip">
+          <div style="flex:1;">
+            <div style="font-size:11.5px;color:var(--secondary);margin-bottom:2px;">当前配对码</div>
+            <div class="code-value">${esc(codeText)}</div>
+          </div>
+          <button class="btn" data-act="toggle_code_visibility">${sh.codeVisible ? '隐藏' : '显示'}</button>
+          <button class="btn" data-act="copy_code">复制</button>
+          <button class="btn" data-act="new_code">更换</button>
+          <button class="btn" data-act="show_host_qr">二维码</button>
+        </div>
+      </section>
+
+      <div class="banner ${bannerClass}">
+        <div class="banner-text">
+          <strong>${pr.elevated ? '管理员权限运行中' : (pr.uipiBlockedCount > 0 ? '检测到系统权限拦截（UIPI）' : '当前以标准权限运行')}</strong><br>
+          ${esc(pr.hint || '')}
+        </div>
+        <button class="btn ${pr.elevated ? '' : 'btn-primary'}" data-act="restart_as_admin" ${pr.elevated ? 'disabled' : ''}>
+          ${esc(pr.buttonLabel || '以管理员身份重启')}
+        </button>
+      </div>
+
+      <section class="card">
+        <div class="card-title">共享与控制选项</div>
+        <div class="row-list">
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">允许远程控制</div>
+              <div class="row-sub">允许已授权控制端发送鼠标、键盘与触控输入</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-toggle="set_allow_control" ${sh.allowControl ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">同步剪贴板</div>
+              <div class="row-sub">在控制端与本机之间双向同步文本与图片剪贴板</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-toggle="set_allow_clipboard" ${sh.allowClipboard ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">共享显示器</div>
+              <div class="row-sub">选择被远程查看和控制的本机屏幕</div>
+            </div>
+            <select class="select" data-select="set_shared_display">${displays}</select>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">编码画质上限</div>
+              <div class="row-sub">限制本机推送给控制端的最大画质档位</div>
+            </div>
+            <select class="select" data-select="set_quality_limit">${limits}</select>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">Mac 控制端修饰键映射</div>
+              <div class="row-sub">控制 macOS 客户端 ⌘ / ⌃ 键如何映射到 Windows</div>
+            </div>
+            <select class="select" data-select="set_mac_modifiers">
+              <option value="0" ${sh.macModifiers === 0 ? 'selected' : ''}>⌘ 与 ⌃ 都作为 Ctrl，右 ⌘ 作为 Win 键</option>
+              <option value="1" ${sh.macModifiers === 1 ? 'selected' : ''}>标准：⌃=Ctrl ⌥=Alt ⌘=Win 键</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  function renderNetworkPage(s) {
+    const net = s.network || {};
+    const lines = s.account?.lines || [];
+    if (!ui.form.headscaleUrl && net.headscaleUrl) ui.form.headscaleUrl = net.headscaleUrl;
+
+    return `<div class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">网络与线路</div>
+          <div class="page-sub">管理 Tailscale、Headscale 与账号同步中继线路</div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Tailscale 官方网络</div>
+            <div class="card-desc">${esc(net.tailscaleStatus || '未启用')}</div>
+          </div>
+          <span class="pill ${net.tailscaleEnabled ? 'emerald' : ''}">${net.tailscaleAddress ? esc(net.tailscaleAddress) : (net.tailscaleEnabled ? '已启用' : '未启用')}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" data-act="tailscale_login">登录 Tailscale</button>
+          <button class="btn" data-act="tailscale_copy">复制地址</button>
+          <button class="btn" data-act="tailscale_disable">停用</button>
+          <button class="btn btn-danger" data-act="tailscale_logout">退出登录</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Headscale 自建控制面</div>
+            <div class="card-desc">${esc(net.headscaleStatus || '未配置')}</div>
+          </div>
+          <span class="pill ${net.headscaleEnabled ? 'emerald' : ''}">${net.headscaleAddress ? esc(net.headscaleAddress) : (net.headscaleEnabled ? '已启用' : '未启用')}</span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <input class="input" id="f-headscale-url" style="flex:1;" placeholder="https://headscale.example.com" value="${esc(ui.form.headscaleUrl)}">
+          <button class="btn" data-act="headscale_save">保存地址</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-primary" data-act="headscale_login">登录 Headscale</button>
+          <button class="btn" data-act="headscale_disable">停用</button>
+          <button class="btn btn-danger" data-act="headscale_logout">退出登录</button>
+        </div>
+      </section>
+
+      ${lines.length ? `<section class="card">
+        <div class="card-title">账号同步线路</div>
+        <div class="row-list">
+          ${lines.map(l => `<div class="row">
+            <div class="row-info">
+              <div class="row-title">${esc(l.name)} <span class="pill" style="margin-left:6px;">${esc(l.kind)}</span></div>
+              <div class="row-sub">${esc(l.message || l.ip || l.state)}</div>
+            </div>
+            <span class="pill ${l.enabled ? 'emerald' : ''}">${l.latencyMs ? l.latencyMs + ' ms' : esc(l.state)}</span>
+          </div>`).join('')}
+        </div>
+      </section>` : ''}
+    </div>`;
+  }
+
+  function renderAccountPage(s) {
+    const acc = s.account || {};
+    if (!ui.form.serverUrl && acc.serverUrl) ui.form.serverUrl = acc.serverUrl;
+
+    if (!acc.signedIn) {
+      return `<div class="page">
+        <div class="page-header">
+          <div>
+            <div class="page-title">账号</div>
+            <div class="page-sub">登录 QuietDesk 账号以同步同账号设备列表、ID 连接与中继线路</div>
+          </div>
+        </div>
+        <section class="card">
+          <div class="card-title">连接账号服务器</div>
+          <div class="card-desc">${esc(acc.status || '输入账号服务器地址并登录')}</div>
+          <div style="display:flex;gap:8px;">
+            <input class="input" id="f-server-url" style="flex:1;" placeholder="https://..." value="${esc(ui.form.serverUrl)}">
+            <button class="btn" data-act="account_probe">探测</button>
+            <button class="btn btn-primary" data-act="account_login">登录账号</button>
+          </div>
+        </section>
+      </div>`;
+    }
+
+    const idc = acc.idConnect;
+    return `<div class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">账号</div>
+          <div class="page-sub">${esc(acc.serverName || acc.serverUrl)}</div>
+        </div>
+        <div class="header-actions">
+          <button class="btn" data-act="account_web">网页控制台</button>
+          <button class="btn btn-danger" data-act="account_logout">退出登录</button>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">${esc(acc.displayName || acc.username)}</div>
+            <div class="card-desc">@${esc(acc.username)} · 本机名称：${esc(acc.deviceName || 'Windows')}</div>
+          </div>
+          <span class="pill emerald">本机 ID ${acc.nid || '—'}</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn" data-act="id_copy_nid">复制本机 ID</button>
+          ${idc && idc.code ? `<button class="btn" data-act="id_copy_code">复制 ID 访问码</button><button class="btn" data-act="id_refresh">刷新访问码</button>` : ''}
+        </div>
+        ${idc ? `<div class="row-sub">ID 远程访问：${idc.available ? '可用' : esc(idc.reason || '不可用')} · 权限策略：${esc(idc.permission)} · 验证方式：${esc(idc.verify)}</div>` : ''}
+      </section>
+    </div>`;
+  }
+
+  function renderSettingsPage(s) {
+    const st = s.settings || {};
+    const qualities = (st.viewerQualities || []).map((label, idx) =>
+      `<option value="${idx}" ${idx === st.viewerQuality ? 'selected' : ''}>${esc(label)}</option>`
+    ).join('');
+
+    return `<div class="page">
+      <div class="page-header">
+        <div>
+          <div class="page-title">设置</div>
+          <div class="page-sub">默认观看画质、键盘映射、自动更新与诊断工具</div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-title">观看与输入</div>
+        <div class="row-list">
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">默认观看画质</div>
+              <div class="row-sub">新打开远程画布窗口时默认请求的清晰度</div>
+            </div>
+            <select class="select" data-select="set_viewer_quality">${qualities}</select>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">PC 修饰键映射</div>
+              <div class="row-sub">控制本机 Windows 键盘如何映射到远程 macOS</div>
+            </div>
+            <select class="select" data-select="set_pc_modifiers">
+              <option value="0" ${st.pcModifiers === 0 ? 'selected' : ''}>标准：Ctrl=⌃ Alt=⌥ Win=⌘</option>
+              <option value="1" ${st.pcModifiers === 1 ? 'selected' : ''}>左 Ctrl 作为 ⌘，右 Ctrl 仍为 ⌃</option>
+            </select>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">断线自动重连</div>
+              <div class="row-sub">网络抖动导致远程会话中断时自动尝试重连</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-toggle="set_auto_reconnect" ${st.autoReconnect ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">软件更新</div>
+            <div class="card-desc">${esc(st.updateStatus || ('当前版本 v' + (s.version || '')))}</div>
+          </div>
+          <button class="btn btn-primary" data-act="update_action" ${st.updateActionEnabled ? '' : 'disabled'}>${esc(st.updateActionLabel || '检查更新')}</button>
+        </div>
+        ${st.managedInstall ? '' : `<div class="row-list">
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">自动检查更新</div>
+              <div class="row-sub">后台定期检查新版本</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-toggle="set_auto_check_updates" ${st.autoCheckUpdates ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+          <div class="row">
+            <div class="row-info">
+              <div class="row-title">空闲时自动安装更新</div>
+              <div class="row-sub">无活动远程会话时自动应用已下载的更新</div>
+            </div>
+            <label class="switch"><input type="checkbox" data-toggle="set_auto_install_updates" ${st.autoInstallUpdates ? 'checked' : ''}><span class="slider"></span></label>
+          </div>
+        </div>`}
+      </section>
+
+      <section class="card">
+        <div class="card-title">诊断与关于</div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" data-act="open_diagnostic_export">导出诊断日志</button>
+          <button class="btn" data-act="open_about">关于 QuietDesk</button>
+        </div>
+      </section>
+    </div>`;
+  }
+
+  function captureInputs() {
+    const map = [
+      ['f-address', 'address'],
+      ['f-port', 'port'],
+      ['f-code', 'code'],
+      ['f-id-target', 'idTarget'],
+      ['f-id-secret', 'idSecret'],
+      ['f-server-url', 'serverUrl'],
+      ['f-headscale-url', 'headscaleUrl'],
+    ];
+    for (const [id, key] of map) {
+      const el = document.getElementById(id);
+      if (el) ui.form[key] = el.value;
+    }
+  }
+
+  function render() {
+    const s = ui.state;
+    if (!s) return;
+    const activeId = document.activeElement?.id || '';
+    const selStart = document.activeElement?.selectionStart;
+    captureInputs();
+    applyTheme(s.theme);
+    updateSidebar();
+
+    const main = document.getElementById('main-view');
+    if (ui.page === 'devices') main.innerHTML = renderDevicesPage(s);
+    else if (ui.page === 'sharing') main.innerHTML = renderSharingPage(s);
+    else if (ui.page === 'network') main.innerHTML = renderNetworkPage(s);
+    else if (ui.page === 'account') main.innerHTML = renderAccountPage(s);
+    else if (ui.page === 'settings') main.innerHTML = renderSettingsPage(s);
+
+    if (activeId) {
+      const el = document.getElementById(activeId);
+      if (el && el.focus) {
+        el.focus();
+        if (typeof selStart === 'number' && el.setSelectionRange) {
+          try { el.setSelectionRange(selStart, selStart); } catch (_) {}
+        }
+      }
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    const nav = e.target.closest('[data-page]');
+    if (nav) {
+      ui.page = nav.dataset.page;
+      if (ui.page === 'account') send({ action: 'account_init' });
+      render();
+      return;
+    }
+    const ctab = e.target.closest('[data-ctab]');
+    if (ctab) {
+      captureInputs();
+      ui.connectTab = ctab.dataset.ctab;
+      render();
+      return;
+    }
+    if (e.target.closest('#btn-quick-new')) {
+      ui.page = 'devices';
+      render();
+      document.getElementById('f-address')?.focus();
+      return;
+    }
+    const actEl = e.target.closest('[data-act]');
+    if (!actEl) return;
+    captureInputs();
+    const act = actEl.dataset.act;
+    if (act === 'submit_connect') {
+      send({ action: 'connect', mode: ui.connectTab, address: ui.form.address, port: ui.form.port, code: ui.form.code });
+    } else if (act === 'submit_id') {
+      send({ action: 'connect_id', target: ui.form.idTarget, secret: ui.form.idSecret });
+    } else if (act === 'connect_saved' || act === 'forget_saved' || act === 'account_connect_device') {
+      send({ action: act, index: Number(actEl.dataset.index) });
+    } else if (act === 'headscale_save') {
+      send({ action: 'headscale_save', url: ui.form.headscaleUrl });
+    } else if (act === 'account_probe' || act === 'account_login') {
+      send({ action: act, serverUrl: ui.form.serverUrl });
+    } else {
+      send({ action: act });
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    const toggle = e.target.closest('[data-toggle]');
+    if (toggle) {
+      send({ action: toggle.dataset.toggle, value: toggle.checked });
+      return;
+    }
+    const sel = e.target.closest('[data-select]');
+    if (sel) {
+      send({ action: sel.dataset.select, index: Number(sel.value) });
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    const id = e.target?.id;
+    if (id === 'f-address' || id === 'f-port' || id === 'f-code') {
+      captureInputs();
+      send({ action: 'connect', mode: ui.connectTab, address: ui.form.address, port: ui.form.port, code: ui.form.code });
+    } else if (id === 'f-id-target' || id === 'f-id-secret') {
+      captureInputs();
+      send({ action: 'connect_id', target: ui.form.idTarget, secret: ui.form.idSecret });
+    }
+  });
+
+  document.getElementById('search-input').addEventListener('input', (e) => {
+    ui.search = e.target.value;
+    render();
+  });
+
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener('message', (event) => {
+      ui.state = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      render();
+    });
+  }
+  send({ action: 'ready' });
+})();
+</script>
+</body>
+</html>

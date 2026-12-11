@@ -25,6 +25,7 @@ use super::settings::{
 };
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
+use super::webview_host::{WM_WEBVIEW_MESSAGE, WM_WEBVIEW_READY, WebViewHost};
 use super::workspace::*;
 use super::workspace_style::{DeviceRow, TextTone};
 use super::{device_table, displays, inject, qr_dialog, relay_dialog};
@@ -52,7 +53,7 @@ use windows::Win32::UI::Controls::{
     TDN_BUTTON_CLICKED, TDN_CREATED, TDN_DESTROYED, TDN_TIMER, TaskDialogIndirect,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, IsWindowEnabled, SetFocus, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, PCWSTR, w};
 
@@ -3823,6 +3824,356 @@ impl Main {
         self.set_text(RESTART_AS_ADMIN, if elevated { L::running_as_admin.text() } else { L::restart_as_admin.text() });
         let _ = unsafe { EnableWindow(self.item(RESTART_AS_ADMIN), !elevated) };
     }
+
+    fn hide_legacy_controls(&self) {
+        unsafe extern "system" fn hide_child(child: HWND, parent_raw: LPARAM) -> windows::core::BOOL {
+            let parent = HWND(parent_raw.0 as *mut core::ffi::c_void);
+            if unsafe { GetParent(child) }.ok() == Some(parent) && unsafe { GetDlgCtrlID(child) } != 0 {
+                let _ = unsafe { ShowWindow(child, SW_HIDE) };
+            }
+            windows::core::BOOL(1)
+        }
+        let _ = unsafe { EnumChildWindows(Some(self.window), Some(hide_child), LPARAM(self.window.0 as isize)) };
+    }
+
+    fn webview_snapshot(&self) -> Value {
+        let elevated = inject::is_process_elevated();
+        let uipi_count = inject::uipi_blocked_count();
+        let privilege_hint = if elevated {
+            L::privilege_admin_hint.text()
+        } else if uipi_count > 0 {
+            L::privilege_uipi_blocked_hint.text()
+        } else {
+            L::privilege_standard_hint.text()
+        };
+
+        let saved_devices: Vec<Value> = self
+            .settings
+            .connections
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let route = if record.synced_relay.is_some() {
+                    "同步中继"
+                } else if record.tailnet_source.is_some() {
+                    "Tailnet"
+                } else {
+                    "直连"
+                };
+                let label = if record.name.is_empty() { record.address.clone() } else { record.name.clone() };
+                json!({
+                    "index": index,
+                    "name": label,
+                    "address": record.address,
+                    "port": record.port,
+                    "route": route,
+                    "hasCode": !record.code.is_empty(),
+                })
+            })
+            .collect();
+
+        let display_labels: Vec<String> =
+            if self.displays.is_empty() { vec!["主显示器".to_owned()] } else { self.displays.iter().map(display_label).collect() };
+
+        let account_snapshot = self.account.get().and_then(|account| account.snapshot());
+        let account_devices: Vec<Value> = account_snapshot
+            .as_ref()
+            .map(|snap| {
+                snap.devices
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| {
+                        json!({
+                            "index": index,
+                            "name": item.device.name,
+                            "nid": item.device.nid,
+                            "online": matches!(item.status, DeviceStatus::Connectable),
+                            "local": item.local,
+                            "status": item.status.label(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let account_lines_json: Vec<Value> = account_snapshot
+            .as_ref()
+            .map(|snap| {
+                snap.lines
+                    .iter()
+                    .map(|line| {
+                        json!({
+                            "name": line.name,
+                            "kind": line.kind,
+                            "state": line.state,
+                            "message": line.message,
+                            "ip": line.ip,
+                            "latencyMs": line.latency_ms,
+                            "enabled": line.enabled,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let id_connect_json = account_snapshot.as_ref().and_then(|snap| snap.id_connect.as_ref()).map(|id| {
+            json!({
+                "available": id.available,
+                "reason": id.reason,
+                "code": id.code,
+                "permission": id.permission,
+                "verify": id.verify,
+                "hasPassword": id.has_password,
+                "lockAfterSession": id.lock_after_session,
+            })
+        });
+
+        let account_json = json!({
+            "configured": self.settings.account_configured,
+            "signedIn": account_snapshot.as_ref().is_some_and(|s| s.account.is_some()),
+            "serverUrl": account_snapshot.as_ref().map(|s| s.server.url.as_str()).unwrap_or(""),
+            "serverName": account_snapshot.as_ref().map(|s| s.server.name.as_str()).unwrap_or(""),
+            "username": account_snapshot.as_ref().and_then(|s| s.account.as_ref()).map(|a| a.username.as_str()).unwrap_or(""),
+            "displayName": account_snapshot.as_ref().and_then(|s| s.account.as_ref()).map(|a| a.name.as_str()).unwrap_or(""),
+            "deviceName": account_snapshot.as_ref().map(|s| s.device.name.as_str()).unwrap_or(""),
+            "nid": account_snapshot.as_ref().map(|s| s.device.nid).unwrap_or(0),
+            "status": self.text(ACCOUNT_STATUS),
+            "idConnect": id_connect_json,
+            "devices": account_devices,
+            "lines": account_lines_json,
+        });
+
+        json!({
+            "theme": if super::workspace_style::system_prefers_dark() { "dark" } else { "light" },
+            "version": env!("QUIETDESK_VERSION"),
+            "activeViewers": self.viewers.len(),
+            "privilege": {
+                "elevated": elevated,
+                "uipiBlockedCount": uipi_count,
+                "hint": privilege_hint,
+                "buttonLabel": if elevated { L::running_as_admin.text() } else { L::restart_as_admin.text() },
+            },
+            "devices": saved_devices,
+            "sharing": {
+                "active": self.sharing.is_some(),
+                "summary": self.text(HOST_STATUS),
+                "status": self.text(HOST_STATUS),
+                "port": self.settings.port,
+                "code": self.settings.host_code.clone().unwrap_or_default(),
+                "codeVisible": self.host_code_visible,
+                "allowControl": self.settings.allow_control,
+                "allowClipboard": self.settings.clipboard,
+                "sharedDisplayIndex": self.message(SHARED_DISPLAY, CB_GETCURSEL, 0, 0).max(0),
+                "displays": display_labels,
+                "qualityLimit": self.settings.quality_limit,
+                "qualityLimits": QUALITY_LIMITS.map(|(label, _)| label),
+                "macModifiers": usize::from(self.settings.mac_modifiers != MacModifierMapping::CommandAsControl),
+                "participantsCount": self.participants.len(),
+                "sessionStatus": self.session_status,
+            },
+            "network": {
+                "tailscaleStatus": self.text(TAILSCALE_STATUS),
+                "tailscaleAddress": self.text(TAILSCALE_ADDRESS),
+                "tailscaleEnabled": self.settings.tailscale_enabled,
+                "headscaleUrl": self.settings.headscale_control_url,
+                "headscaleStatus": self.text(HEADSCALE_STATUS),
+                "headscaleAddress": self.text(HEADSCALE_ADDRESS),
+                "headscaleEnabled": self.settings.headscale_enabled,
+                "syncedRelayEnabled": self.settings.synced_relay_enabled,
+            },
+            "account": account_json,
+            "settings": {
+                "viewerQuality": self.settings.viewer_quality,
+                "viewerQualities": VIEWER_QUALITIES.map(|(label, _)| label),
+                "pcModifiers": usize::from(self.settings.pc_modifiers != PcModifierMapping::Standard),
+                "autoReconnect": self.settings.auto_reconnect,
+                "capsForwarding": self.settings.caps_forwarding,
+                "autoCheckUpdates": self.settings.auto_check_updates,
+                "autoInstallUpdates": self.settings.auto_install_updates,
+                "managedInstall": self.managed_install,
+                "updateStatus": self.text(UPDATE_STATUS),
+                "updateActionLabel": self.text(UPDATE_ACTION),
+                "updateActionEnabled": unsafe { IsWindowEnabled(self.item(UPDATE_ACTION)).as_bool() },
+                "language": self.settings.language,
+            },
+        })
+    }
+
+    fn handle_webview_action(&mut self, raw: &str) {
+        let Ok(payload) = serde_json::from_str::<Value>(raw) else {
+            return;
+        };
+        let Some(action) = payload.get("action").and_then(Value::as_str) else {
+            return;
+        };
+        match action {
+            "ready" => {}
+            "connect" => {
+                let address = payload.get("address").and_then(Value::as_str).unwrap_or("").trim();
+                let port = payload.get("port").and_then(Value::as_str).unwrap_or("5908").trim();
+                let code = payload.get("code").and_then(Value::as_str).unwrap_or("").trim();
+                let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("direct");
+                if mode == "tailnet" {
+                    self.workspace.set_tailscale_mode(true);
+                } else {
+                    self.workspace.set_tailscale_mode(false);
+                }
+                self.set_text(ADDRESS, address);
+                self.set_text(PORT, port);
+                self.set_text(CODE, code);
+                self.connect();
+            }
+            "connect_id" => {
+                let target = payload.get("target").and_then(Value::as_str).unwrap_or("").trim();
+                let secret = payload.get("secret").and_then(Value::as_str).unwrap_or("").trim();
+                self.set_text(ID_TARGET, target);
+                self.set_text(ID_SECRET, secret);
+                self.connect_by_id();
+            }
+            "connect_saved" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize)
+                    && index < self.settings.connections.len()
+                {
+                    self.selected_record.set(Some(index));
+                    self.connect_selected();
+                }
+            }
+            "forget_saved" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize)
+                    && index < self.settings.connections.len()
+                {
+                    self.settings.connections.remove(index);
+                    self.selected_record.set(None);
+                    self.save();
+                    self.refresh_recent(None);
+                }
+            }
+            "open_manual_relay" => self.command(MANUAL_RELAY, BN_CLICKED),
+            "open_system_client" => self.command(SYSTEM_CLIENT, BN_CLICKED),
+            "open_lan_discover" => self.command(LAN_DISCOVER, BN_CLICKED),
+            "toggle_sharing" => self.toggle_sharing(),
+            "copy_code" => self.command(COPY_CODE, BN_CLICKED),
+            "new_code" => self.command(NEW_CODE, BN_CLICKED),
+            "toggle_code_visibility" => self.command(HOST_SHOW_CODE, BN_CLICKED),
+            "show_host_qr" => self.command(HOST_QR_CODE, BN_CLICKED),
+            "restart_as_admin" => self.command(RESTART_AS_ADMIN, BN_CLICKED),
+            "open_authorized" => self.command(AUTHORIZED_DEVICES, BN_CLICKED),
+            "open_session_tools" => self.command(HOST_SESSION_TOOLS, BN_CLICKED),
+            "set_host_port" => {
+                if let Some(port) = payload.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())
+                    && port > 0
+                {
+                    self.settings.port = port;
+                    self.set_text(HOST_PORT, &port.to_string());
+                    self.save();
+                }
+            }
+            "set_allow_control" => {
+                let enabled = payload.get("value").and_then(Value::as_bool).unwrap_or(true);
+                self.message(ALLOW_CONTROL, BM_SETCHECK, usize::from(enabled), 0);
+                self.command(ALLOW_CONTROL, BN_CLICKED);
+            }
+            "set_allow_clipboard" => {
+                let enabled = payload.get("value").and_then(Value::as_bool).unwrap_or(true);
+                self.message(ALLOW_CLIPBOARD, BM_SETCHECK, usize::from(enabled), 0);
+                self.command(ALLOW_CLIPBOARD, BN_CLICKED);
+            }
+            "set_shared_display" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(SHARED_DISPLAY, CB_SETCURSEL, index, 0);
+                    self.command(SHARED_DISPLAY, CBN_SELCHANGE);
+                }
+            }
+            "set_quality_limit" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(QUALITY_LIMIT, CB_SETCURSEL, index, 0);
+                    self.command(QUALITY_LIMIT, CBN_SELCHANGE);
+                }
+            }
+            "set_mac_modifiers" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(MAC_MODIFIERS, CB_SETCURSEL, index, 0);
+                    self.command(MAC_MODIFIERS, CBN_SELCHANGE);
+                }
+            }
+            "set_viewer_quality" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(VIEWER_QUALITY, CB_SETCURSEL, index, 0);
+                    self.command(VIEWER_QUALITY, CBN_SELCHANGE);
+                }
+            }
+            "set_pc_modifiers" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(PC_MODIFIERS, CB_SETCURSEL, index, 0);
+                    self.command(PC_MODIFIERS, CBN_SELCHANGE);
+                }
+            }
+            "set_auto_reconnect" => {
+                let enabled = payload.get("value").and_then(Value::as_bool).unwrap_or(true);
+                self.message(AUTO_RECONNECT, BM_SETCHECK, usize::from(enabled), 0);
+                self.command(AUTO_RECONNECT, BN_CLICKED);
+            }
+            "set_auto_check_updates" => {
+                let enabled = payload.get("value").and_then(Value::as_bool).unwrap_or(true);
+                self.message(AUTO_CHECK_UPDATES, BM_SETCHECK, usize::from(enabled), 0);
+                self.command(AUTO_CHECK_UPDATES, BN_CLICKED);
+            }
+            "set_auto_install_updates" => {
+                let enabled = payload.get("value").and_then(Value::as_bool).unwrap_or(false);
+                self.message(AUTO_INSTALL_UPDATES, BM_SETCHECK, usize::from(enabled), 0);
+                self.command(AUTO_INSTALL_UPDATES, BN_CLICKED);
+            }
+            "update_action" => self.command(UPDATE_ACTION, BN_CLICKED),
+            "open_diagnostic_export" => self.command(DIAGNOSTIC_EXPORT, BN_CLICKED),
+            "open_about" => self.command(ABOUT, BN_CLICKED),
+            "tailscale_login" => self.command(TAILSCALE_LOGIN, BN_CLICKED),
+            "tailscale_disable" => self.command(TAILSCALE_DISABLE, BN_CLICKED),
+            "tailscale_logout" => self.command(TAILSCALE_LOGOUT, BN_CLICKED),
+            "tailscale_copy" => self.command(TAILSCALE_COPY, BN_CLICKED),
+            "headscale_save" => {
+                if let Some(url) = payload.get("url").and_then(Value::as_str) {
+                    self.set_text(HEADSCALE_URL, url.trim());
+                    self.command(HEADSCALE_SAVE, BN_CLICKED);
+                }
+            }
+            "headscale_login" => self.command(HEADSCALE_LOGIN, BN_CLICKED),
+            "headscale_disable" => self.command(HEADSCALE_DISABLE, BN_CLICKED),
+            "headscale_logout" => self.command(HEADSCALE_LOGOUT, BN_CLICKED),
+            "account_init" => {
+                self.ensure_account();
+                self.refresh_account();
+            }
+            "account_probe" => {
+                if let Some(url) = payload.get("serverUrl").and_then(Value::as_str) {
+                    self.set_text(ACCOUNT_SERVER, url.trim());
+                }
+                self.ensure_account();
+                self.command(ACCOUNT_PROBE, BN_CLICKED);
+            }
+            "account_login" => {
+                if let Some(url) = payload.get("serverUrl").and_then(Value::as_str)
+                    && !url.trim().is_empty()
+                {
+                    self.set_text(ACCOUNT_SERVER, url.trim());
+                }
+                self.ensure_account();
+                self.command(ACCOUNT_LOGIN, BN_CLICKED);
+            }
+            "account_logout" => self.command(ACCOUNT_LOGOUT, BN_CLICKED),
+            "account_web" => self.command(ACCOUNT_WEB, BN_CLICKED),
+            "account_connect_device" => {
+                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
+                    self.message(ACCOUNT_MINE, LB_SETCURSEL, index, 0);
+                    self.refresh_account_connect();
+                    self.command(ACCOUNT_CONNECT, BN_CLICKED);
+                }
+            }
+            "id_copy_nid" => self.command(ID_COPY_NID, BN_CLICKED),
+            "id_copy_code" => self.command(ID_COPY_CODE, BN_CLICKED),
+            "id_refresh" => self.command(ID_REFRESH, BN_CLICKED),
+            _ => {}
+        }
+    }
 }
 
 /// Checks signed-in and signed-out line controls without starting a production app.
@@ -4003,8 +4354,26 @@ pub(super) unsafe extern "system" fn local_hardware_approval_event(
 
 struct WindowState {
     workspace: Rc<Workspace>,
+    webview: Option<WebViewHost>,
+    last_webview_json: RefCell<String>,
     main: RefCell<Main>,
     pending: RefCell<VecDeque<(u32, WPARAM, LPARAM)>>,
+}
+
+impl WindowState {
+    fn sync_webview(&self, main: &Main, force: bool) {
+        let Some(webview) = self.webview.as_ref().filter(|wv| wv.is_ready()) else {
+            return;
+        };
+        let snapshot = main.webview_snapshot();
+        if let Ok(encoded) = serde_json::to_string(&snapshot) {
+            let mut last = self.last_webview_json.borrow_mut();
+            if force || *last != encoded {
+                *last = encoded;
+                webview.post_json(&snapshot);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -4014,6 +4383,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         };
         let workspace = &state.workspace;
+        let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_ready);
         let release_talk = (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE;
         if release_talk && let Ok(mut main) = state.main.try_borrow_mut() {
             main.talk_key(false, false);
@@ -4034,20 +4404,26 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return workspace.control_colors(HDC(wparam.0 as _), HWND(lparam.0 as _));
             }
             WM_LBUTTONDOWN => {
-                let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-                if workspace.frame_click(point, wparam) {
-                    return LRESULT(0);
+                if !webview_ready {
+                    let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                    if workspace.frame_click(point, wparam) {
+                        return LRESULT(0);
+                    }
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_SETCURSOR if wparam.0 == window.0 as usize && lparam.0 as u16 as u32 == HTCLIENT => {
-                if workspace.frame_cursor() {
+                if !webview_ready && workspace.frame_cursor() {
                     return LRESULT(1);
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
-                workspace.layout();
+                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_ready()) {
+                    webview.resize(window);
+                } else {
+                    workspace.layout();
+                }
                 return LRESULT(0);
             }
             WM_GETMINMAXINFO => {
@@ -4057,11 +4433,39 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_DPICHANGED => {
                 workspace.dpi_changed((wparam.0 & 0xffff) as u32, &*(lparam.0 as *const RECT));
+                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_ready()) {
+                    webview.resize(window);
+                }
                 return LRESULT(0);
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 workspace.refresh_palette();
+                if let Ok(main) = state.main.try_borrow() {
+                    state.sync_webview(&main, true);
+                }
                 return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_WEBVIEW_READY => {
+                if let Ok(main) = state.main.try_borrow() {
+                    main.hide_legacy_controls();
+                    if let Some(webview) = &state.webview {
+                        webview.resize(window);
+                    }
+                    state.sync_webview(&main, true);
+                }
+                return LRESULT(0);
+            }
+            WM_WEBVIEW_MESSAGE => {
+                if let Some(webview) = &state.webview {
+                    let messages = webview.drain_messages();
+                    if let Ok(mut main) = state.main.try_borrow_mut() {
+                        for msg in messages {
+                            main.handle_webview_action(&msg);
+                        }
+                        state.sync_webview(&main, true);
+                    }
+                }
+                return LRESULT(0);
             }
             WM_NOTIFY if lparam.0 != 0 => {
                 let header = &*(lparam.0 as *const NMHDR);
@@ -4089,6 +4493,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_DESTROY => {
+                if let Some(webview) = &state.webview {
+                    webview.close();
+                }
                 let _ = KillTimer(Some(window), TIMER_UPDATE_TICK);
                 let _ = KillTimer(Some(window), TIMER_TAILNET_TICK);
                 PostQuitMessage(0);
@@ -4118,6 +4525,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             main.dispatch_event(message, wparam, lparam);
             next = state.pending.borrow_mut().pop_front();
         }
+        state.sync_webview(&main, false);
 
         LRESULT(0)
     }
@@ -4235,13 +4643,15 @@ unsafe fn run_window() -> windows::core::Result<()> {
         if post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing) {
             main.toggle_sharing();
         }
-        let state = Box::new(WindowState { workspace, main: RefCell::new(main), pending: RefCell::default() });
+        let webview = WebViewHost::try_create(window);
+        let state =
+            Box::new(WindowState { workspace, webview, last_webview_json: RefCell::new(String::new()), main: RefCell::new(main), pending: RefCell::default() });
         SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(state.as_ref()) as isize);
         let _ = SetTimer(Some(window), TIMER_UPDATE_TICK, 5_000, None);
         let _ = SetTimer(Some(window), TIMER_TAILNET_TICK, 750, None);
         let minimize = post_update_options.is_some_and(|options| options.minimize_on_launch);
         let _ = ShowWindow(window, if minimize { SW_SHOWMINNOACTIVE } else { SW_SHOW });
-        if !minimize && GetActiveWindow() == window {
+        if !minimize && GetActiveWindow() == window && state.webview.is_none() {
             let main = state.main.borrow();
             let initial_focus = if main.settings.connections.is_empty() { ADDRESS } else { DEVICE_TABLE };
             let _ = SetFocus(Some(main.item(initial_focus)));
@@ -4255,7 +4665,11 @@ unsafe fn run_window() -> windows::core::Result<()> {
             {
                 continue;
             }
-            if workspace_enter(window, &message) || IsDialogMessageW(window, &message).as_bool() || canvas::dialog_message(&message) {
+            let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_ready);
+            if !webview_ready && (workspace_enter(window, &message) || IsDialogMessageW(window, &message).as_bool()) {
+                continue;
+            }
+            if canvas::dialog_message(&message) {
                 continue;
             }
             let _ = TranslateMessage(&message);

@@ -592,7 +592,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var localInputMonitoring = false
     @Published private(set) var localScreenRecording = false
     @Published private(set) var capsLockRunning = false
-    @Published var isFullScreen = false
+    @Published var isFullScreen = false {
+        didSet { if oldValue != isFullScreen { reconcileInputOnly() } }
+    }
     @Published private(set) var capsLockEnabled = UserDefaults.standard.bool(forKey: "capsLockActions")
     private var supportsInputActions = false
     @Published private(set) var supportsLiveSettings = false
@@ -688,7 +690,7 @@ final class DeskModel: ObservableObject, Identifiable {
     /// Offered on the local network in full screen only: the user watches the host's own display instead of a picture.
     var inputOnlyAvailable: Bool {
         mode == .viewer && connected && supportsInputOnly && supportsRelativeMouse && supportsSessionPause
-            && isFullScreen && localNetworkQuality && effectiveViewerCanControl && !viewerViewOnlyLock
+            && isFullScreen && localNetworkQuality && effectiveViewerCanControl && viewerMayViewVideo
             && !managedIdleLocked && !idlePolicy.isPaused
     }
     var inputOnlyUnavailableReason: String? {
@@ -1639,7 +1641,7 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.scalingMode = canvasScalingMode
         canvas.onDisplayWindowReadyChanged = { [weak self] in
             guard let self else { return }
-            self.canvas.canControl = self.effectiveViewerCanControl
+            self.refreshViewerControl()
             self.publishSessionPause()
         }
         canvas.onDecodedFormat = { [weak self] color, codec in
@@ -1774,7 +1776,6 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.onFullScreen = { [weak self] enabled in
             guard let self, self.isFullScreen != enabled else { return }
             self.isFullScreen = enabled
-            self.reconcileInputOnly()
         }
         canvas.onSystemShortcutStatus = { [weak self] message, running in
             guard let self else { return }
@@ -2157,7 +2158,7 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.releaseControl()
         }
         displayOverviewActive = active
-        canvas.canControl = effectiveViewerCanControl
+        refreshViewerControl()
         publishSessionPause()
     }
 
@@ -2190,7 +2191,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 setRelativeMouseEnabled(false)
             }
         }
-        canvas.canControl = effectiveViewerCanControl
+        refreshViewerControl()
         canvas.updateSystemShortcutCapture(
             sessionActive: connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
             accessibility: localAccessibility,
@@ -6200,10 +6201,21 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func refreshViewerControl() {
+        canvas.canControl = effectiveViewerCanControl
+        reconcileInputOnly()
+    }
+
     /// Leaves input-only control as soon as one of its conditions is gone, so the picture comes back.
     private func reconcileInputOnly() {
         guard mode == .viewer, pauseTransmission.inputOnly else { return }
-        if !inputOnlyAvailable || !sessionWindowFocused { setInputOnlyEnabled(false) }
+        let available = inputOnlyAvailable && sessionWindowFocused
+        guard pauseTransmission.leaveUnavailableInputOnly(available: available) else { return }
+        controlResumption.cancel()
+        viewerSession.restoreCanvasFocusAfterIdle = false
+        sessionPauseStatus = viewerMayViewVideo ? "正在恢复画面…" : "正在等待共享端恢复观看权限"
+        publishSessionPause()
+        sendNextSessionPause()
     }
 
     /// Two quick presses of the right Command key leave input-only control without leaving full screen.
@@ -6724,7 +6736,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.canvas.releaseControl()
                         self.cancelRemoteTypedText()
                     }
-                    self.canvas.canControl = self.effectiveViewerCanControl
+                    self.refreshViewerControl()
                     self.publishSessionPause()
                     self.objectWillChange.send()
                 }) { [weak candidate] in candidate?.send($0) }
@@ -6740,7 +6752,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             viewer.controlHandoff.register(in: viewer.extensions, viewer: true, changed: { [weak self] in
                 guard let self else { return }
-                self.canvas.canControl = self.effectiveViewerCanControl
+                self.refreshViewerControl()
                 self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
                     && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
                 self.objectWillChange.send()
@@ -6768,7 +6780,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
-                self.canvas.canControl = self.effectiveViewerCanControl
+                self.refreshViewerControl()
+                if self.viewerMayViewVideo { self.sendNextSessionPause() }
                 self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
                     && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
                 self.objectWillChange.send()
@@ -8007,6 +8020,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             dataChannel?.expectFreshFrame(pauseTransmission.freshFrameToken, requireEnqueue: managedIdleAwaitingFrame)
             viewerSession.media?.setPaused(locked || pauseTransmission.appliedPaused)
+            reconcileInputOnly()
             publishSessionPause()
             updateClipboardSync()
             if !locked { sendNextSessionPause() }
@@ -8015,7 +8029,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if !permission.canControl { canvas.releaseControl() }
             canControl = permission.canControl
             viewerTerminal.accessChanged()
-            canvas.canControl = effectiveViewerCanControl
+            refreshViewerControl()
             canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
             if managedIdleLocked { return }
             status = !permission.canControl
@@ -8734,7 +8748,7 @@ final class DeskModel: ObservableObject, Identifiable {
         displaySwitchWorking = true
         pendingRemoteDisplayID = id
         if supportsDisplayWindows { canvas.requiresDisplayWindowBinding = true }
-        canvas.canControl = false
+        refreshViewerControl()
         publishSessionPause()
         let targetName = remoteDisplays.first(where: { $0.id == id })?.name ?? "显示器"
         displaySwitchStatus = "正在切换到「\(targetName)」…"
@@ -9855,7 +9869,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func sendNextSessionPause() {
         guard mode == .viewer, connected, supportsSessionPause, !managedIdleLocked, let peer,
-              let request = pauseTransmission.nextRequest() else { return }
+              let request = pauseTransmission.nextViewerRequest(mayView: viewerMayViewVideo) else { return }
         publishSessionPause()
         if request.keepInput != true { canvas.releaseControl() }
         do { peer.send(try Wire.json(.sessionPauseRequest, request)) }

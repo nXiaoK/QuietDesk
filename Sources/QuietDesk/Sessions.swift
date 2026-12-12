@@ -314,6 +314,19 @@ final class HostSession {
     }
 }
 
+extension SessionPauseTransmission {
+    mutating func leaveUnavailableInputOnly(available: Bool) -> Bool {
+        guard inputOnly, !available else { return false }
+        choose(paused: false)
+        return true
+    }
+
+    mutating func nextViewerRequest(mayView: Bool) -> SessionPauseRequest? {
+        guard desiredPaused || mayView else { return nil }
+        return nextRequest()
+    }
+}
+
 @MainActor
 final class ViewerSession {
     let tools = ViewerSessionTools()

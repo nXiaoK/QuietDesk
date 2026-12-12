@@ -27,6 +27,35 @@ final class DeskServices {
     private var relayRouteConfigs: [AccountRelayConfig] = []
     private var registeredModels: [WeakModel] = []
     private var nativeIDsByAccountPeer: [UUID: UUID] = [:]
+    private(set) var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly")
+    private(set) var autoReconnect = UserDefaults.standard.object(forKey: "autoReconnect") as? Bool ?? true
+    private(set) var relayNodeChoice = UserDefaults.standard.string(forKey: "relayNodeChoice") ?? ""
+
+    func setRelayNodeChoice(_ choice: String, manual: Bool) {
+        guard relayNodeChoice != choice else { return }
+        relayNodeChoice = choice
+        UserDefaults.standard.set(manual ? choice : "", forKey: "relayNodeChoice")
+        for model in allModels { model.objectWillChange.send() }
+    }
+
+    func setMediaTCPOnly(_ enabled: Bool) {
+        guard mediaTCPOnly != enabled else { return }
+        mediaTCPOnly = enabled
+        UserDefaults.standard.set(enabled, forKey: "mediaTCPOnly")
+        for model in allModels { model.objectWillChange.send() }
+    }
+
+    func setAutoReconnect(_ enabled: Bool) {
+        guard autoReconnect != enabled else { return }
+        autoReconnect = enabled
+        UserDefaults.standard.set(enabled, forKey: "autoReconnect")
+        for model in allModels {
+            model.objectWillChange.send()
+            if !enabled, model.reconnecting, !model.isAwaitingHostUpdateRestart {
+                model.stop(reason: "已关闭自动重连")
+            }
+        }
+    }
 
     func invalidateRelayRoutes() {
         relayRouteRevision = UUID()

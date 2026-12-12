@@ -18,15 +18,21 @@ private struct MacViewerLifecycleChecks {
         }
         try checkInputOnlyWithdrawal()
         _ = NSApplication.shared
+        UserDefaults.standard.set(false, forKey: "mediaTCPOnly")
+        UserDefaults.standard.set(true, forKey: "autoReconnect")
+        UserDefaults.standard.set(true, forKey: "relayEnabled")
+        let node = AccountRelayConfig(id: "rc_" + String(repeating: "A", count: 22), name: "Synthetic relay",
+            address: "tls://relay.invalid:49001", accessKey: try PairingKey.generate().code.replacingOccurrences(of: "-", with: ""))
         let peer = AccountPeerState(uuid: UUID(), nid: 210_000_001, name: "Synthetic A", platform: "macos",
                                     online: true, status: .connectable)
         let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://viewer.invalid"),
             account: .init(id: UUID(), username: "fixture", displayName: "Synthetic Account"),
-            device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [peer])
+            device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [peer], relayConfigs: [node])
         let services = DeskServices(account: AccountModel(bridge: OfflineBridge(), remembersConfiguration: false,
                                                           snapshot: snapshot))
         let models = DeskModels(services: services)
         try checkDisplayRetry(models, peer: peer)
+        try checkTransportPreferences(models, peer: peer, endpoint: node.endpoint())
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {
@@ -96,5 +102,46 @@ private struct MacViewerLifecycleChecks {
             viewer.connected = false
         }
         print("PASS primary and secondary display retry, host binding, unplugged and occupied displays")
+    }
+
+    private static func checkTransportPreferences(_ models: DeskModels, peer: AccountPeerState, endpoint: RelayEndpoint) throws {
+        let hub = models.viewer
+        let first = DeskModel(mode: .viewer, services: models.services)
+        let second = DeskModel(mode: .viewer, services: models.services)
+        guard let initial = hub.prepareAccountLaunch(peer) else { throw DeskError.invalid("Missing account launch") }
+        first.startLaunchedSession(initial)
+        second.mediaTCPOnly = true
+        first.setAutoReconnect(false)
+        guard let fresh = hub.prepareAccountLaunch(peer) else { throw DeskError.invalid("Missing fresh launch") }
+        try require(!initial.mediaTCPOnly && fresh.mediaTCPOnly && first.mediaTCPOnly && !first.effectiveMediaTCPOnly
+                    && !hub.autoReconnect && !second.autoReconnect, "Cross-window settings changed a running session")
+        second.startLaunchedSession(initial)
+        try require(!second.effectiveMediaTCPOnly && second.mediaTCPOnly && UserDefaults.standard.bool(forKey: "mediaTCPOnly"),
+                    "A stale launch overwrote current transport preferences")
+        second.stop(reason: "Synthetic interruption")
+        second.retryLastSessionLaunch()
+        try require(second.effectiveMediaTCPOnly && first.displayWindowLaunch?.mediaTCPOnly == true,
+                    "Manual retry or new display ignored the latest preference")
+        second.setAutoReconnect(true)
+        second.reconnecting = true
+        try require(first.autoReconnect && hub.autoReconnect, "Auto-reconnect opt-in was not published")
+        hub.setAutoReconnect(false)
+        try require(!second.active && !second.reconnecting && first.active, "Opt-out did not stop only pending retries")
+        first.stop(reason: "Synthetic cleanup")
+        let restarted = DeskServices(account: models.services.account)
+        try require(restarted.mediaTCPOnly && !restarted.autoReconnect, "Restart changed saved preferences")
+        hub.viewerCode = try PairingKey.generate().code
+        let savedAddress = hub.address
+        let oldStrategy = UserDefaults.standard.string(forKey: "relayStrategy")
+        let oldAssist = UserDefaults.standard.string(forKey: "relayPeerAssist")
+        guard let direct = hub.prepareBenchmarkCandidateLaunch(.init(kind: .directUDP, address: "direct.invalid"), record: nil),
+              let relay = hub.prepareBenchmarkCandidateLaunch(.init(kind: .relayPureTCP, relayEndpoint: endpoint,
+                    relayDeviceID: UUID()), record: nil) else { throw DeskError.invalid("Missing synthetic routes") }
+        try require(!direct.mediaTCPOnly && relay.mediaTCPOnly && relay.benchmarkKind?.relayPeerAssist == .off
+                    && relay.target?.relay?.endpoint == endpoint && hub.address == savedAddress && hub.relayNodeChoice.isEmpty
+                    && UserDefaults.standard.string(forKey: "relayStrategy") == oldStrategy
+                    && UserDefaults.standard.string(forKey: "relayPeerAssist") == oldAssist && hub.mediaTCPOnly,
+                    "Selecting a benchmark route rewrote the form or global transport defaults")
+        print("PASS shared transport settings, pending retry cancellation, session snapshots, restart and benchmark overrides")
     }
 }

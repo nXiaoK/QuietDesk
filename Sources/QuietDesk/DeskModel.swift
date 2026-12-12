@@ -52,11 +52,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private var relaySelectionTask: Task<Void, Never>?
     var relayAddress: String { relayNodes.first ?? "" }
     /// The viewer's node choice: empty picks the node with the best measured connection.
-    @Published var relayNodeChoice = UserDefaults.standard.string(forKey: "relayNodeChoice") ?? "" {
-        didSet {
-            let manualChoice = manualRelayNodes.contains(relayNodeChoice) ? relayNodeChoice : ""
-            UserDefaults.standard.set(manualChoice, forKey: "relayNodeChoice")
-        }
+    var relayNodeChoice: String {
+        get { services.relayNodeChoice }
+        set { services.setRelayNodeChoice(newValue, manual: manualRelayNodes.contains(newValue)) }
     }
     @Published private(set) var relayNodeMeasurements: [String: RelayNodeProbe.Measurement] = [:]
     @Published private(set) var relayProbing = false
@@ -399,8 +397,9 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.capturesSystemShortcutsInWindow = forward
     }
 
-    @Published var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly") {
-        didSet { UserDefaults.standard.set(mediaTCPOnly, forKey: "mediaTCPOnly") }
+    var mediaTCPOnly: Bool {
+        get { services.mediaTCPOnly }
+        set { services.setMediaTCPOnly(newValue) }
     }
     // Live UDP leases can use the desktop control exchange. Host registration is refreshed when idle.
     @Published var relayPeerAssist = RelayPeerAssistMode(rawValue: UserDefaults.standard.string(forKey: "relayPeerAssist") ?? "") ?? .automatic {
@@ -411,6 +410,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 other.relayPeerAssist = relayPeerAssist
             }
             if activeRouteBenchmarkOverride == nil {
+                sessionPeerAssistOverride = nil
                 viewerSession.relayBridge?.setPeerAssistMode(relayPeerAssist)
                 viewerSession.mediaRelayBridge?.setPeerAssistMode(relayPeerAssist)
             }
@@ -515,8 +515,9 @@ final class DeskModel: ObservableObject, Identifiable {
     var isRunningRouteBenchmark: Bool { routeBenchmarkRunID != nil }
     private var activeRouteBenchmarkOverride: RouteBenchmarkOverride?
     private var lastRouteBenchmarkReport: ConnectionDiagnosticReport?
-    private var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? mediaTCPOnly }
-    private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? relayPeerAssist }
+    private var sessionPeerAssistOverride: RelayPeerAssistMode?
+    var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? lastSessionLaunch?.mediaTCPOnly ?? mediaTCPOnly }
+    private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? sessionPeerAssistOverride ?? relayPeerAssist }
     private var effectiveAutoReconnect: Bool { !viewerInPresentation && screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
     @Published private(set) var performanceDiagnosticsEnabled = false
     @Published var showFullScreenStatistics = UserDefaults.standard.bool(forKey: "showFullScreenStatistics") {
@@ -637,7 +638,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var supportsDisplayWindows = false
     private(set) var displayWindowTarget: UInt32?
     var displayWindowLaunch: SessionLaunch? {
-        guard let launch = lastSessionLaunch else { return nil }
+        guard let launch = repeatedLaunch else { return nil }
         if case .account(let account) = launch.destination, account.peer == nil, account.teamDevice == nil {
             guard let recordID = account.recordID, let trusted = try? TrustedIDHost.load(record: recordID),
                   trusted.owner == AccountInstallationBinding(snapshot: services.account.snapshot),
@@ -804,7 +805,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     private var cachedPortMappingMachines: [RemoteMachineGroup]?
     private var previousAccountMappingRecords: [ConnectionRecord] = []
-    @Published var autoReconnect = UserDefaults.standard.object(forKey: "autoReconnect") as? Bool ?? true
+    var autoReconnect: Bool { services.autoReconnect }
     @Published var reconnecting = false
     @Published private(set) var reconnectWait: ReconnectWait?
     @Published var lastDisconnect = UserDefaults.standard.string(forKey: "lastDisconnect") ?? ""
@@ -1428,11 +1429,15 @@ final class DeskModel: ObservableObject, Identifiable {
         let targetRelayDeviceID: String
         let selectedConnectionID: UUID?
         let viewerCode: String
-        let mediaTCPOnly: Bool
-        let relayPeerAssist: RelayPeerAssistMode
-        let relayNodeChoice: String
+        var mediaTCPOnly: Bool
+        var benchmarkKind: RouteBenchmarkKind?
     }
     private var lastSessionLaunch: SessionLaunch?
+    private var repeatedLaunch: SessionLaunch? {
+        guard var launch = lastSessionLaunch else { return nil }
+        if launch.benchmarkKind == nil { launch.mediaTCPOnly = mediaTCPOnly }
+        return launch
+    }
     var idCodeRequested: ((Int) -> Void)?
 
     @MainActor
@@ -4711,12 +4716,13 @@ final class DeskModel: ObservableObject, Identifiable {
         if let address = try AccountAddress.parsed(self.address.trimmingCharacters(in: .whitespacesAndNewlines)) {
             return .account(try accountDestination(address, recordID: selectedConnectionID, savesRecord: true, allowsID: true))
         }
-        return .legacy(try formLegacyTarget(savedRelayRoute: savedRelayRoute))
+        return .legacy(try formLegacyTarget(hubConnectionDraft, savedRelayRoute: savedRelayRoute))
     }
 
-    private func formLegacyTarget(savedRelayRoute: RelayConnectionInfo? = nil) throws -> Target {
-        let enteredAddress = self.address.trimmingCharacters(in: .whitespacesAndNewlines)
-        let strategy = savedRelayRoute?.strategy ?? (relayEnabled ? relayStrategy : .direct)
+    private func formLegacyTarget(_ draft: ConnectionEntryDraft, savedRelayRoute: RelayConnectionInfo? = nil,
+                                  useExactNode: Bool = false) throws -> Target {
+        let enteredAddress = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let strategy = savedRelayRoute?.strategy ?? (relayEnabled ? draft.strategy : .direct)
         let tailnet = strategy == .relay ? nil : try TailnetAddress.parsed(enteredAddress)
         let tailnetHost = tailnet?.host
         if tailnetHost != nil, strategy != .direct {
@@ -4725,26 +4731,36 @@ final class DeskModel: ObservableObject, Identifiable {
         let routes: [RelayRoute]
         if let savedRelayRoute {
             guard relayEnabled else { throw DeskError.invalid("此记录需要中继，请先在中继设置中启用服务") }
-            let accountRelayID = connections.first { $0.id == selectedConnectionID }?.accountRelayID
-            routes = try relayRoutes(deviceID: savedRelayRoute.deviceID, strategy: savedRelayRoute.strategy,
-                                     preferred: savedRelayRoute.endpoint, requiring: accountRelayID)
-        } else if relayEnabled, relayStrategy != .direct {
-            guard let id = UUID(uuidString: targetRelayDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            let saved = connections.first { $0.id == draft.recordID }
+            if useExactNode {
+                let selectedNode = savedRelayRoute.endpoint
+                guard relayNodes.contains(selectedNode.address) else { throw DeskError.invalid("此节点已从中继设置中移除") }
+                let required = saved?.relay?.endpoint == selectedNode ? saved?.accountRelayID : nil
+                guard let credentials = try relayCredentials(for: selectedNode, requiring: required) else {
+                    throw DeskError.invalid("此中继节点尚未保存接入码，请打开中继设置")
+                }
+                routes = [RelayRoute(info: savedRelayRoute, credentials: credentials)]
+            } else {
+                routes = try relayRoutes(deviceID: savedRelayRoute.deviceID, strategy: savedRelayRoute.strategy,
+                                         preferred: savedRelayRoute.endpoint, requiring: saved?.accountRelayID)
+            }
+        } else if relayEnabled, draft.strategy != .direct {
+            guard let id = UUID(uuidString: draft.deviceID.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw DeskError.invalid("请填写被控端显示的完整中继设备标识")
             }
-            routes = try relayRoutes(deviceID: id, strategy: relayStrategy, preferred: nil)
+            routes = try relayRoutes(deviceID: id, strategy: draft.strategy, preferred: nil)
         } else { routes = [] }
         let relay = routes.first?.info
         let address = relay?.strategy == .relay ? "" : tailnetHost.map(TailnetAddress.canonicalAddress(for:)) ?? enteredAddress
         guard (!address.isEmpty || relay != nil), !address.contains("://"), !address.contains("/") else {
             throw DeskError.invalid("请输入域名或 IP，端口填在单独的端口栏")
         }
-        let key = try PairingKey(code: viewerCode)
+        let key = try PairingKey(code: draft.code)
         let port: NWEndpoint.Port
-        if address.isEmpty { port = 5908 } else { port = try validPort() }
+        if address.isEmpty { port = 5908 } else { port = try validPort(draft.port) }
         let record = tailnetHost == nil
-            ? ConnectionStore.matching(connections, address: address, port: port.rawValue, preferredID: selectedConnectionID, relay: relay)
-            : connections.first { $0.id == selectedConnectionID && $0.relay == nil && $0.matches(address: address, port: port.rawValue) }
+            ? ConnectionStore.matching(connections, address: address, port: port.rawValue, preferredID: draft.recordID, relay: relay)
+            : connections.first { $0.id == draft.recordID && $0.relay == nil && $0.matches(address: address, port: port.rawValue) }
         let endpoint: TrafficEndpoint
         if address.isEmpty, let relay { endpoint = try TrafficEndpoint(address: relay.endpoint.host, port: relay.endpoint.port) }
         else { endpoint = try TrafficEndpoint(address: tailnetHost ?? address, port: port.rawValue) }
@@ -4757,7 +4773,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             accountRelayID: routes.first?.credentials.accountRelayID)
         target.relayRoutes = routes
         if !routes.isEmpty { target.relayRouteRevision = services.relayRouteRevision }
-        if tailnetHost != nil, record?.id == selectedConnectionID { target.expectedSavedHostID = record?.deviceID }
+        if tailnetHost != nil, record?.id == draft.recordID { target.expectedSavedHostID = record?.deviceID }
         return target
     }
 
@@ -5444,9 +5460,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 targetRelayDeviceID: self.targetRelayDeviceID,
                 selectedConnectionID: self.selectedConnectionID,
                 viewerCode: self.viewerCode,
-                mediaTCPOnly: self.mediaTCPOnly,
-                relayPeerAssist: self.relayPeerAssist,
-                relayNodeChoice: self.relayNodeChoice
+                mediaTCPOnly: self.mediaTCPOnly
             )
         } catch {
             recordDiagnosticFailure(.connectionFailed, error: error)
@@ -5485,8 +5499,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func accountLaunch(_ account: AccountLaunchTarget) -> SessionLaunch {
         SessionLaunch(destination: .account(account), identity: account.identity,
                       address: account.address, port: "5908", relayStrategy: .direct, targetRelayDeviceID: "",
-                      selectedConnectionID: account.recordID, viewerCode: "", mediaTCPOnly: mediaTCPOnly,
-                      relayPeerAssist: relayPeerAssist, relayNodeChoice: relayNodeChoice)
+                      selectedConnectionID: account.recordID, viewerCode: "", mediaTCPOnly: mediaTCPOnly)
     }
 
     func prepareIDLaunch(_ address: AccountAddress, save: Bool) -> SessionLaunch? {
@@ -5517,9 +5530,7 @@ final class DeskModel: ObservableObject, Identifiable {
         targetRelayDeviceID = launch.targetRelayDeviceID
         selectedConnectionID = launch.selectedConnectionID
         viewerCode = launch.viewerCode
-        mediaTCPOnly = launch.mediaTCPOnly
-        relayPeerAssist = launch.relayPeerAssist
-        relayNodeChoice = launch.relayNodeChoice
+        sessionPeerAssistOverride = launch.benchmarkKind?.relayPeerAssist
         remoteName = ""
         connectionError = nil
         let target = launch.target
@@ -5696,7 +5707,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func retryLastSessionLaunch() {
-        guard let launch = lastSessionLaunch, !active, !working, !reconnecting else { return }
+        guard let launch = repeatedLaunch, !active, !working, !reconnecting else { return }
         startLaunchedSession(launch, displayWindow: displayWindowTarget, displayHostID: displayWindowHostID)
     }
 
@@ -7066,7 +7077,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    private var isAwaitingHostUpdateRestart: Bool {
+    var isAwaitingHostUpdateRestart: Bool {
         guard let update = viewerSession.awaitingHostUpdate else { return false }
         return SessionClock.now < update.deadline
     }
@@ -7195,8 +7206,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     port: target.port, relayDeviceID: target.relay?.deviceID),
                 address: saved.address, port: String(saved.port), relayStrategy: saved.relay?.strategy ?? .direct,
                 targetRelayDeviceID: saved.effectiveRelayDeviceID?.uuidString.lowercased() ?? "",
-                selectedConnectionID: saved.id, viewerCode: "", mediaTCPOnly: mediaTCPOnly,
-                relayPeerAssist: relayPeerAssist, relayNodeChoice: relayNodeChoice
+                selectedConnectionID: saved.id, viewerCode: "", mediaTCPOnly: mediaTCPOnly
             )
         } catch {
             connectionError = error.localizedDescription
@@ -10718,9 +10728,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func setAutoReconnect(_ enabled: Bool) {
-        autoReconnect = enabled
-        UserDefaults.standard.set(enabled, forKey: "autoReconnect")
-        if !enabled, reconnecting, !isAwaitingHostUpdateRestart { stop(reason: "已关闭自动重连") }
+        services.setAutoReconnect(enabled)
     }
 
     func setDisableIdleAutoPause(_ disabled: Bool) {
@@ -11760,39 +11768,35 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func prepareBenchmarkCandidateLaunch(_ candidate: RouteBenchmarkCandidate, record: ConnectionRecord?) -> SessionLaunch? {
-        guard !isRunningRouteBenchmark else { return nil }
+        guard mode == .viewer, !isRunningRouteBenchmark else { return nil }
+        stopLANScan()
+        connectionError = nil
         let resolvedRecord = resolveConnectionRecordForBenchmarkCandidate(candidate, preferredRecord: record)
         do {
             let key = try resolveRouteBenchmarkPairingKey(for: resolvedRecord)
-            viewerCode = key.code
+            let relay: RelayConnectionInfo?
+            if candidate.kind.usesRelay {
+                guard let endpoint = candidate.relayEndpoint, let deviceID = candidate.relayDeviceID else {
+                    throw DeskError.invalid("中继候选线路缺少节点或设备标识")
+                }
+                relay = try RelayConnectionInfo(endpoint: endpoint, deviceID: deviceID, strategy: .relay)
+            } else {
+                relay = nil
+            }
+            let draft = ConnectionEntryDraft(address: candidate.address, port: String(candidate.port), code: key.code,
+                strategy: relay?.strategy ?? .direct, deviceID: relay?.deviceID.uuidString.lowercased() ?? "",
+                recordID: resolvedRecord?.id)
+            let target = try formLegacyTarget(draft, savedRelayRoute: relay, useExactNode: true)
+            return SessionLaunch(destination: .legacy(target),
+                identity: RemoteSessionTargetIdentity(recordID: target.recordID, address: target.address,
+                    port: target.port, relayDeviceID: relay?.deviceID),
+                address: draft.address, port: draft.port, relayStrategy: draft.strategy, targetRelayDeviceID: draft.deviceID,
+                selectedConnectionID: draft.recordID, viewerCode: draft.code, mediaTCPOnly: candidate.kind.mediaTCPOnly,
+                benchmarkKind: candidate.kind)
         } catch {
             connectionError = error.localizedDescription
             return nil
         }
-
-        if let resolvedRecord {
-            selectedConnectionID = resolvedRecord.id
-            if !resolvedRecord.address.isEmpty {
-                address = resolvedRecord.address
-                port = String(resolvedRecord.port)
-            }
-        }
-
-        mediaTCPOnly = candidate.kind.mediaTCPOnly
-        if candidate.kind.usesRelay, let endpoint = candidate.relayEndpoint, let deviceID = candidate.relayDeviceID {
-            relayPeerAssist = candidate.kind.relayPeerAssist
-            relayNodeChoice = endpoint.address
-            targetRelayDeviceID = deviceID.uuidString.lowercased()
-            relayStrategy = .relay
-            UserDefaults.standard.set(RelayConnectionStrategy.relay.rawValue, forKey: "relayStrategy")
-            UserDefaults.standard.set(targetRelayDeviceID, forKey: "targetRelayDeviceID")
-        } else {
-            address = candidate.address
-            port = String(candidate.port)
-            relayStrategy = .direct
-            UserDefaults.standard.set(RelayConnectionStrategy.direct.rawValue, forKey: "relayStrategy")
-        }
-        return prepareSessionLaunch(savedRelayRoute: nil)
     }
 
     func connectUsingBenchmarkCandidate(_ candidate: RouteBenchmarkCandidate, record: ConnectionRecord?) {

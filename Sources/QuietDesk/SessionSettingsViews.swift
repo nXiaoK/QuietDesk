@@ -174,7 +174,7 @@ struct ConnectionSettingsView: View {
                 Toggle("仅使用 TCP 视频", isOn: $model.mediaTCPOnly).labelsHidden()
             }
             Divider()
-            DeskSettingsRow(title: "断线自动重连") {
+            DeskSettingsRow(title: "断线自动重连", detail: "对所有窗口立即生效。关闭会停止普通重连，不影响等待被控端更新重启。") {
                 Toggle("断线自动重连", isOn: Binding(get: { model.autoReconnect }, set: { model.setAutoReconnect($0) }))
                     .labelsHidden()
             }
@@ -730,6 +730,7 @@ private struct ConnectionOptionsSections: View {
         VStack(alignment: .leading, spacing: 0) {
             compactToggleRow(
                 "断线自动重连",
+                detail: "对所有窗口立即生效。关闭会停止普通重连，不影响等待被控端更新重启。",
                 isOn: Binding(get: { model.autoReconnect }, set: { model.setAutoReconnect($0) })
             )
             Divider()

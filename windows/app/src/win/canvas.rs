@@ -38,7 +38,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{GetUpdateRect, HDC, InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
@@ -309,6 +309,14 @@ fn request_paint(window: HWND) {
     }
 }
 
+fn paint_check_due(last_check: &mut Instant, now: Instant) -> bool {
+    if now.duration_since(*last_check) < Duration::from_millis(32) {
+        return false;
+    }
+    *last_check = now;
+    true
+}
+
 fn cursor_needs_paint(local_pointer: bool, shown: Option<&CursorPresentationState>, next: &CursorPresentationState) -> bool {
     let Some(shown) = shown.filter(|state| local_pointer && state.enabled && next.enabled) else { return true };
     shown.cursor_id != next.cursor_id
@@ -428,6 +436,7 @@ struct Canvas {
     presented_at: Option<Instant>,
     screenshot_pending: bool,
     draw_stats: DrawStats,
+    last_paint_check: Instant,
     session_metrics: SessionMetrics,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
@@ -674,6 +683,7 @@ fn open_window(
             presented_at: None,
             screenshot_pending: false,
             draw_stats: DrawStats::default(),
+            last_paint_check: Instant::now(),
             session_metrics: SessionMetrics::default(),
             uploaded_codec: None,
             uploaded_display: None,
@@ -1597,6 +1607,20 @@ impl Canvas {
         }
     }
 
+    unsafe fn paint_if_overdue(&mut self) {
+        unsafe {
+            if !self.closing
+                && paint_check_due(&mut self.last_paint_check, Instant::now())
+                && GetUpdateRect(self.window, None, false).as_bool()
+                && IsWindowVisible(self.window).as_bool()
+                && !IsIconic(self.window).as_bool()
+            {
+                let _ = ValidateRect(Some(self.window), None);
+                self.draw();
+            }
+        }
+    }
+
     unsafe fn draw(&mut self) {
         unsafe {
             self.refresh_status_mode();
@@ -1733,6 +1757,7 @@ impl Canvas {
                 self.presented_serial = None;
                 self.presented_at = None;
             }
+            self.last_paint_check = Instant::now();
         }
     }
 
@@ -2478,6 +2503,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return LRESULT(0);
         }
         let canvas = &mut *canvas;
+        if matches!(message, WM_MOUSEMOVE | WM_POINTERUPDATE) {
+            canvas.paint_if_overdue();
+        }
         match message {
             WM_PAINT => {
                 let _ = ValidateRect(Some(window), None);
@@ -2564,6 +2592,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             }
                         }
                     }
+                    canvas.paint_if_overdue();
                 }
             }
             WM_SESSION_ENDED => {
@@ -2724,6 +2753,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     canvas
                         .pace_move(PendingMove::relative(f64::from(dx) * desktop_width / f64::from(width), f64::from(dy) * desktop_height / f64::from(height)));
                 }
+                canvas.paint_if_overdue();
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_POINTERDOWN | WM_POINTERUP | WM_POINTERUPDATE => {
@@ -2862,6 +2892,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     let (vertical, horizontal) = if message == WM_MOUSEWHEEL { (notches, 0.0) } else { (0.0, notches) };
                     canvas.send(ViewerCommand::Input(canvas.translator.wheel(vertical, horizontal, fraction_x, fraction_y)));
                 }
+                canvas.paint_if_overdue();
             }
             // Without the hook, keys still arrive as messages, minus the ones Windows keeps.
             WM_KEYDOWN | WM_KEYUP if canvas.hook.is_none() && wparam.0 == usize::from(VK_F8.0) && canvas.voice_out => {
@@ -3022,6 +3053,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_input_checks_for_a_starved_paint_without_polling_every_message() {
+        let start = Instant::now();
+        let mut checked = start;
+        let checks: Vec<_> = (1..=100).filter(|millis| paint_check_due(&mut checked, start + Duration::from_millis(*millis))).collect();
+        assert_eq!(checks, [32, 64, 96]);
+        checked = start + Duration::from_millis(120);
+        assert!(!paint_check_due(&mut checked, start + Duration::from_millis(128)));
+        assert!(paint_check_due(&mut checked, start + Duration::from_millis(152)));
+    }
 
     #[test]
     fn negotiated_quality_does_not_blame_the_host_for_a_local_cap() {

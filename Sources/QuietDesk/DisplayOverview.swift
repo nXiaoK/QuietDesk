@@ -54,7 +54,7 @@ struct DisplayOverview: View {
                                         close()
                                         source.selectRemoteDisplay(display.id)
                                     }
-                                    .disabled(source.displayWindowTarget != nil || !canOpen(display))
+                                    .disabled(!source.canSelectRemoteDisplay(display.id))
                                     Button("仅观看分窗") {
                                         models.openDisplayWindow(display.id, beside: source, viewOnly: true)
                                     }

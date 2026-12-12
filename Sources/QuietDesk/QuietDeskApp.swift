@@ -1050,9 +1050,7 @@ struct DeskView: View {
                             Text(display.summary)
                         }
                     }
-                    .disabled(display.id == model.remoteSelectedDisplayID || model.displaySwitchWorking
-                              || !model.connected || model.displayWindowTarget != nil
-                              || !models.displayAvailable(display.id, beside: model))
+                    .disabled(!model.canSelectRemoteDisplay(display.id))
                 }
             }
             if model.supportsDisplayWindows, model.displayWindowLaunch != nil, model.remoteDisplays.count > 1 {

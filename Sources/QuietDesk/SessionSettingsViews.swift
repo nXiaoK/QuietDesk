@@ -452,12 +452,13 @@ private struct ConnectionOptionsSections: View {
                         )) {
                             ForEach(model.remoteDisplays) { display in
                                 Text(display.summary).tag(display.id)
+                                    .disabled(!model.canSelectRemoteDisplay(display.id))
                             }
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
                         .frame(width: 152)
-                        .disabled(model.remoteDisplays.count < 2 || model.displaySwitchWorking)
+                        .disabled(!model.remoteDisplays.contains { model.canSelectRemoteDisplay($0.id) })
                     }
                     if !model.displaySwitchStatus.isEmpty {
                         Text(model.displaySwitchStatus)

@@ -321,7 +321,7 @@ final class DeskModel: ObservableObject, Identifiable {
         for offset in 1..<count {
             let index = ((currentIndex + step * offset) % count + count) % count
             let candidate = remoteDisplays[index]
-            if displayAvailableInWindow?(candidate.id) != false {
+            if canSelectRemoteDisplay(candidate.id) {
                 selectRemoteDisplay(candidate.id)
                 return
             }
@@ -5697,7 +5697,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func retryLastSessionLaunch() {
         guard let launch = lastSessionLaunch, !active, !working, !reconnecting else { return }
-        startLaunchedSession(launch)
+        startLaunchedSession(launch, displayWindow: displayWindowTarget, displayHostID: displayWindowHostID)
     }
 
     private func connect(savedRelayRoute: RelayConnectionInfo?) {
@@ -8124,8 +8124,8 @@ final class DeskModel: ObservableObject, Identifiable {
             if viewerSession.usesRelayControl, !viewerSession.relayTargetVerified {
                 throw DeskError.invalid("中继目标标识不匹配或对端版本不支持，请检查设备标识并升级两端")
             }
-            if let displayWindowHostID, hello.deviceID != displayWindowHostID {
-                peer.close("分窗连接的主机身份已变化", retryable: false)
+            if let error = displayWindowError(for: hello) {
+                peer.close(error, retryable: false)
                 return
             }
             if let expected = target?.expectedSavedHostID, let received = hello.deviceID, expected != received {
@@ -8271,22 +8271,10 @@ final class DeskModel: ObservableObject, Identifiable {
             supportsRestartSystem = supportsDesktopActions && hello.restartSystemV1 == true
             supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
             supportsRemoteTextTyping = hello.typeTextV1 == true
-            supportsDisplaySwitching = hello.displaySwitchingV1 == true
-            supportsDisplayWindows = supportsDisplaySwitching && hello.displayWindowsV1 == true
-            if let displayWindowTarget, !supportsDisplayWindows || hello.displays?.contains(where: { $0.id == displayWindowTarget }) != true {
-                peer.close("对端无法共享所选分窗显示器", retryable: false)
-                return
-            }
+            configureRemoteDisplays(from: hello)
             if supportsDisplaySwitching {
-                remoteDisplays = hello.displays ?? []
-                remoteSelectedDisplayID = hello.selectedDisplayID ?? remoteDisplays.first?.id ?? 0
-                displaySwitchStatus = currentRemoteDisplaySummary
                 viewerSession.displayUpdatesSubscribed = true
                 peer.send(try DisplayControl.subscribe(presentationBinding: supportsDisplayWindows ? true : nil).message())
-            } else {
-                remoteDisplays = []
-                remoteSelectedDisplayID = 0
-                displaySwitchStatus = ""
             }
             refreshUnlockStateAsync(peer: peer, screenLocked: hello.screenLocked == true)
             if supportsLiveSettings {
@@ -8731,10 +8719,32 @@ final class DeskModel: ObservableObject, Identifiable {
         if !viewerSession.cursorConfigured { sendCursorRequest() }
     }
 
+    func displayWindowError(for hello: Hello) -> String? {
+        if let displayWindowHostID, hello.deviceID != displayWindowHostID { return "分窗连接的主机身份已变化" }
+        guard let displayWindowTarget else { return nil }
+        guard hello.displaySwitchingV1 == true, hello.displayWindowsV1 == true,
+              hello.displays?.contains(where: { $0.id == displayWindowTarget }) == true else {
+            return "对端无法共享所选分窗显示器"
+        }
+        return nil
+    }
+
+    func configureRemoteDisplays(from hello: Hello) {
+        supportsDisplaySwitching = hello.displaySwitchingV1 == true
+        supportsDisplayWindows = supportsDisplaySwitching && hello.displayWindowsV1 == true
+        remoteDisplays = supportsDisplaySwitching ? (hello.displays ?? []) : []
+        remoteSelectedDisplayID = supportsDisplaySwitching ? (hello.selectedDisplayID ?? remoteDisplays.first?.id ?? 0) : 0
+        displaySwitchStatus = supportsDisplaySwitching ? currentRemoteDisplaySummary : ""
+    }
+
+    func canSelectRemoteDisplay(_ id: UInt32) -> Bool {
+        connected && supportsDisplaySwitching && !displaySwitchWorking && displayWindowTarget == nil
+            && id != remoteSelectedDisplayID && displayAvailableInWindow?(id) != false
+            && remoteDisplays.contains(where: { $0.id == id })
+    }
+
     func selectRemoteDisplay(_ id: UInt32) {
-        guard connected, supportsDisplaySwitching, displayWindowTarget == nil,
-              id != remoteSelectedDisplayID, displayAvailableInWindow?(id) != false,
-              remoteDisplays.contains(where: { $0.id == id }) else { return }
+        guard canSelectRemoteDisplay(id) else { return }
         requestRemoteDisplay(id, keepDisplay: false)
     }
 

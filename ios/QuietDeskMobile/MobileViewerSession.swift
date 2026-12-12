@@ -153,7 +153,11 @@ public final class MobileViewerSession: ObservableObject {
     @Published private(set) var typingNotice: String?
     private lazy var textTransmission = MobileTextTransmission(
         report: { [weak self] message in self?.typingNotice = message },
-        tapKey: { [weak self] code in self?.tapKey(code) }
+        tapKey: { [weak self] code in
+            guard let self, self.effectiveCanControl, let peer = self.inputPeer else { return }
+            self.sendKeyEdge(code, down: true, flags: 0, peer: peer)
+            self.sendKeyEdge(code, down: false, flags: 0, peer: peer)
+        }
     )
 
     // M-WP4 audio, displays, quality, effects, unlock, desktop actions & on-demand clipboard/files
@@ -749,13 +753,16 @@ public final class MobileViewerSession: ObservableObject {
         tapKey(quickKey.keyCode, extraFlags: quickKey.extraFlags)
     }
 
-    func sendEditingKey(_ keyCode: UInt16) {
-        guard effectiveCanControl, keyCode == 0x24 || keyCode == 0x33 else { return }
-        textTransmission.enqueueEditingKey(keyCode)
-    }
-
     func tapKey(_ keyCode: UInt16, extraFlags: UInt64 = 0) {
         guard effectiveCanControl, let peer = inputPeer else { return }
+        if textTransmission.busy {
+            guard extraFlags == 0, activeModifierFlags() == 0, MobileKeyMap.modifierBits(for: keyCode) == nil else {
+                typingNotice = "正在键入，快捷键未发送"
+                return
+            }
+            textTransmission.enqueueEditingKey(keyCode)
+            return
+        }
         if let flags = MobileKeyMap.modifierBits(for: keyCode) {
             guard physicalModifierFlags & flags != flags else { return }
             sendModifierFlags(keyCode: keyCode, flags: physicalModifierFlags | flags, peer: peer)

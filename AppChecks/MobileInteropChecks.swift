@@ -1365,7 +1365,14 @@ private func checkMobileTyping() throws {
     viewer.sendCommittedText(first, composed: true)
     viewer.sendCommittedText("乙", composed: true)
     viewer.sendCommittedText(longText, submitReturn: true, composed: true)
-    viewer.sendEditingKey(0x33)
+    guard let backspace = MobileKeyMap.primaryQuickKeys.first(where: { $0.id == "bs" }),
+          let enter = MobileKeyMap.primaryQuickKeys.first(where: { $0.id == "ret" }) else {
+        throw MobileCheckFailure("Missing editing shortcuts")
+    }
+    viewer.tapQuickKey(backspace)
+    viewer.tapKey(0x31)
+    viewer.tapQuickKey(enter)
+    viewer.stickyModifiers.shift = .oneShot
     try waitUntil("first pending text") { !host.state.get().typingRequests.isEmpty }
     let firstID = host.state.get().typingRequests[0]
     try reply(UUID(), 100)
@@ -1374,11 +1381,17 @@ private func checkMobileTyping() throws {
                 "IME overlapped a held request or accepted a stale result")
     host.state.update { $0.holdTyping = false }
     try reply(firstID, 100)
-    try waitUntil("ordered IME and trailing editing key") { host.state.get().receivedInputs.count == 2 }
+    try waitUntil("ordered IME and trailing editing keys") { host.state.get().receivedInputs.count >= 6 }
     let completed = host.state.get()
     try require(completed.receivedTypeTexts.map(\.text) == [first, "乙", String(longText.prefix(512)), "文"] &&
                 completed.receivedTypeTexts.map(\.submitReturn) == [false, false, false, true] &&
-                completed.receivedInputs.map(\.keyCode) == [0x33, 0x33], "Unexpected IME chunk, order or Return")
+                completed.receivedInputs.map(\.keyCode) == [0x33, 0x33, 0x31, 0x31, 0x24, 0x24] &&
+                completed.receivedInputs.allSatisfy { $0.flags & MobileKeyMap.flagShift == 0 } && viewer.stickyModifiers.shift == .oneShot,
+                "Unexpected IME chunk, order or modifier state for queued editing keys")
+    viewer.tapKey(0x24)
+    try waitUntil("modified editing key") { host.state.get().receivedInputs.count >= 8 }
+    try require(host.state.get().receivedInputs.suffix(2).allSatisfy { $0.flags & MobileKeyMap.flagShift != 0 } &&
+                !viewer.stickyModifiers.shift.isActive, "An idle Shift-Return lost its modifier")
     let emoji = String(repeating: "🙂", count: 512) + "e\u{301}"
     viewer.sendCommittedText(emoji, composed: true)
     try waitUntil("UTF-8 boundary and combining marks") { host.state.get().typingRequests.count == 6 && viewer.lastTypeTextResult?.id == host.state.get().typingRequests.last }
@@ -1389,7 +1402,7 @@ private func checkMobileTyping() throws {
     host.state.update { $0.holdTyping = true }
     viewer.sendCommittedText("中断", composed: true)
     viewer.sendCommittedText("后续", composed: true)
-    viewer.sendEditingKey(0x24)
+    viewer.tapKey(0x24)
     try waitUntil("partial request") { host.state.get().typingRequests.count >= 7 }
     let partialID = host.state.get().typingRequests[6]
     try reply(partialID, 1, error: "Interrupted")
@@ -1405,7 +1418,7 @@ private func checkMobileTyping() throws {
     try reply(cancelling, 2)
     try barrier("late cancelled result")
     try require(host.state.get().receivedTypeTexts.suffix(2).map(\.text) == ["中断", "取消"] &&
-                host.state.get().typingRequests.count == 8 && host.state.get().receivedInputs.count == 2,
+                host.state.get().typingRequests.count == 8 && host.state.get().receivedInputs.count == 8,
                 "Invalid, cancelled or partially typed batch leaked into a later request")
     viewer.disconnect()
     let legacy = try SyntheticMacHost(key: key, packets: packets)

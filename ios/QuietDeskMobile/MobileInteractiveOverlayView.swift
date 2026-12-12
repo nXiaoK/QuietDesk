@@ -748,9 +748,9 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         if !committed.isEmpty {
             session.sendCommittedText(committed, submitReturn: submitReturn, composed: composed)
         } else if submitReturn {
-            session.sendEditingKey(0x24)
+            session.tapKey(0x24)
         } else if raw.isEmpty && !composed {
-            session.sendEditingKey(0x33)
+            session.tapKey(0x33)
         }
     }
 

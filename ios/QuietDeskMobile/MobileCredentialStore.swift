@@ -511,6 +511,28 @@ public final class MobileDeviceStore: @unchecked Sendable {
         }
     }
 
+    func renameAccountRecordIfUnchanged(recordID: UUID, address: AccountAddress, deviceID: UUID?,
+                                        customName: String?, snapshot: AccountStateSnapshot?) throws -> ConnectionRecord? {
+        guard let snapshot, snapshot.phase == .loggedIn else { throw DeskError.invalid("请先登录账号") }
+        return try lock.withLock {
+            if let loadError { throw loadError }
+            guard let index = state.records.firstIndex(where: { $0.id == recordID }),
+                  state.records[index].deviceID == deviceID else {
+                throw DeskError.invalid("连接记录已更改，请重新发起连接")
+            }
+            guard try AccountAddress.parsed(state.records[index].address) == address else { return nil }
+            if let peer = snapshot.devices.first(where: { $0.nid == address.nid }),
+               peer.isSelf || (deviceID != nil && peer.uuid != deviceID) {
+                throw DeskError.invalid("连接记录已更改，请重新发起连接")
+            }
+            var next = state
+            let alias = customName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            next.records[index].customName = alias.isEmpty ? nil : alias
+            if next.records[index] != state.records[index] { try commitLocked(next) }
+            return next.records[index]
+        }
+    }
+
     public func updateDiscoveredEndpoint(recordID: UUID, deviceID: UUID, address: String, port: UInt16) throws -> ConnectionRecord? {
         try lock.withLock {
             if let loadError { throw loadError }

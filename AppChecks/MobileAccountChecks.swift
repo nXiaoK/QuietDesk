@@ -15,6 +15,61 @@ struct MobileAccountChecks {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkDownloads(in: root)
+        try checkAccountAliases(in: root)
+    }
+
+    private static func checkAccountAliases(in root: URL) throws {
+        let secrets = InMemoryMobileSecretStore()
+        let store = MobileDeviceStore(directory: root, secrets: secrets)
+        let local = AccountLocalDeviceState(uuid: UUID(), name: "Viewer")
+        let account = AccountProfileState(id: UUID(), username: "viewer", displayName: "Viewer")
+        let peer = AccountPeerState(uuid: UUID(), nid: 123456789, name: "Desk", platform: "macos",
+                                    online: true, status: .connectable)
+        let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, account: account, device: local, devices: [peer])
+        guard let membership = MobileAccountMembership(snapshot),
+              let address = try AccountAddress.parsed("QD:987-654-321") else { throw DeskError.invalid("Invalid fixture") }
+        let target = AccountDeviceIdentity(uuid: UUID(), nid: address.nid, name: "Other", platform: "macos")
+        let approval = MobileIDApproval(membership: membership, target: target,
+                                        credential: .init(id: UUID(), key: try PairingKey.generate()))
+        let record = try store.upsert(address: address.canonicalAddress, port: 5908, name: target.name, code: "",
+                                      tcpOnly: true, videoSettings: .highest, deviceID: target.uuid,
+                                      idApproval: approval, replaceIDApproval: true)
+        var expected = record
+        expected.customName = "Alias"
+        let edited = try store.renameAccountRecordIfUnchanged(recordID: record.id, address: address, deviceID: target.uuid,
+                                                               customName: " Alias ", snapshot: snapshot)
+        try require(edited == expected, "Cross-account rename changed connection metadata")
+        let saved = MobileDeviceStore(directory: root, secrets: secrets)
+        try require(saved.records() == [expected] && saved.isTCPOnly(record.id), "Rename did not preserve the saved record")
+        try require(saved.loadIDApproval(for: record.id)?.credential.id == approval.credential.id,
+                    "Rename replaced the saved ID approval")
+
+        let ownAddress = try AccountAddress(nid: peer.nid)
+        let redirected = try saved.renameAccountRecordIfUnchanged(recordID: record.id, address: ownAddress,
+                                                                   deviceID: target.uuid, customName: "Other", snapshot: snapshot)
+        try require(redirected == nil, "A different ID skipped the directory check")
+        func rejectEdit(_ state: AccountStateSnapshot, deviceID: UUID) throws {
+            do {
+                _ = try saved.renameAccountRecordIfUnchanged(recordID: record.id, address: address, deviceID: deviceID,
+                                                              customName: "Invalid", snapshot: state)
+            } catch DeskError.invalid { return }
+            throw DeskError.invalid("An unavailable account or stale record was accepted")
+        }
+        for phase in [AccountPhase.loggedOut, .suspended] {
+            try rejectEdit(.init(rev: 2, phase: phase, device: local), deviceID: target.uuid)
+        }
+        try rejectEdit(snapshot, deviceID: UUID())
+        let conflict = AccountPeerState(uuid: UUID(), nid: address.nid, name: "Replacement", platform: "macos",
+                                        online: true, status: .connectable)
+        try rejectEdit(.init(rev: 2, phase: .loggedIn, account: account, device: local, devices: [conflict]), deviceID: target.uuid)
+        try require(saved.records() == [expected] && saved.loadIDApproval(for: record.id)?.credential.id == approval.credential.id,
+                    "Rejected edit changed the original record or its approval")
+        let own = try saved.upsert(address: ownAddress.canonicalAddress, port: 5908, name: peer.name, customName: "Old",
+                                   code: "", deviceID: peer.uuid)
+        let cleared = try saved.renameAccountRecordIfUnchanged(recordID: own.id, address: ownAddress, deviceID: peer.uuid,
+                                                               customName: "  ", snapshot: snapshot)
+        try require(cleared?.customName == nil && cleared?.displayName == peer.name, "Same-account alias could not be cleared")
+        print("PASS same-account and cross-account ID aliases preserve metadata and approval; changed targets and stale edits do not take the alias path")
     }
 
     private static func checkDownloads(in root: URL) async throws {

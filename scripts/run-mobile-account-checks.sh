@@ -11,5 +11,6 @@ swift_build=(swift build --jobs "${QUIETDESK_SWIFT_JOBS:-2}" --scratch-path "$ro
 bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
     -I "$bin/Modules" "$bin"/QuietDeskCore.build/*.swift.o \
-    ios/QuietDeskMobile/MobileAccountFilesSheet.swift AppChecks/MobileAccountChecks.swift -o "$bin/MobileAccountChecks"
+    ios/QuietDeskMobile/MobileAccountFilesSheet.swift ios/QuietDeskMobile/MobileCredentialStore.swift \
+    AppChecks/MobileAccountChecks.swift -o "$bin/MobileAccountChecks"
 "$bin/MobileAccountChecks" "$root"

@@ -217,6 +217,14 @@ final class MobileHomeViewModel: ObservableObject {
     ) throws {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         if let accountAddress = try AccountAddress.parsed(trimmedAddress) {
+            if let editingID, let saved = try store.renameAccountRecordIfUnchanged(
+                recordID: editingID, address: accountAddress, deviceID: deviceID,
+                customName: customName, snapshot: account.snapshot
+            ) {
+                reload()
+                connectID(accountAddress, secret: nil, record: saved)
+                return
+            }
             guard account.snapshot?.phase == .loggedIn,
                   let peer = account.snapshot?.devices.first(where: { $0.nid == accountAddress.nid && !$0.isSelf }) else {
                 throw DeskError.invalid("请先登录账号，并确认此设备在本账号目录中")

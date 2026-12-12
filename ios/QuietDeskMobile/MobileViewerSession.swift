@@ -865,10 +865,11 @@ public final class MobileViewerSession: ObservableObject {
             try textTransmission.sendSecure(req, peer: peer, hostPlatform: hostPlatform)
             return
         }
+        guard password.allSatisfy({ MobileKeyMap.asciiKey(for: $0) != nil }) else {
+            throw DeskError.invalid("远端旧版本不支持直接键入非 ASCII 字符密码")
+        }
         for ch in password {
-            guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else {
-                throw DeskError.invalid("远端旧版本不支持直接键入非 ASCII 字符密码")
-            }
+            guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else { continue }
             let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
             tapKey(code, extraFlags: shiftFlag)
         }

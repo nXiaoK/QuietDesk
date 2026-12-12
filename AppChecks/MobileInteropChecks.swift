@@ -1428,6 +1428,10 @@ private func checkMobileTyping() throws {
     try waitUntil("legacy typing connection") { viewer.effectiveCanControl && !viewer.supportsTypeText }
     viewer.sendCommittedText("a中", submitReturn: true, composed: true)
     try require(viewer.typingNotice != nil, "Unsupported legacy text was silently discarded")
+    do {
+        try viewer.sendSecurePassword("b中", submitReturn: true)
+        throw MobileCheckFailure("Mixed input was accepted by the legacy secure field")
+    } catch is DeskError {}
     viewer.sendCommittedText("a", composed: true)
     try waitUntil("legacy ASCII") { legacy.state.get().receivedInputs.count >= 2 }
     try require(legacy.state.get().receivedInputs.map(\.keyCode) == [0, 0] && legacy.state.get().typingRequests.isEmpty,

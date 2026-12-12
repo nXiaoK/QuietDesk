@@ -988,10 +988,9 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
     }
 }
 
-/// What to tell the user when the host confirmed less than the menu entry asked for.
 fn limited_quality(chosen: StreamSettings, confirmed: StreamSettings) -> Option<String> {
     let lower = confirmed.longest_edge < chosen.longest_edge || confirmed.frames_per_second < chosen.frames_per_second || confirmed.megabits < chosen.megabits;
-    lower.then(|| format!("对端上限生效 · 实际画质 {}", confirmed.summary()))
+    lower.then(|| format!("协商后画质上限 · {}", confirmed.summary()))
 }
 
 impl Canvas {
@@ -3019,6 +3018,14 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_quality_does_not_blame_the_host_for_a_local_cap() {
+        let requested = StreamSettings::new(1920, 120, 30);
+        let actual = StreamSettings::new(1920, 60, 30);
+        assert_eq!(limited_quality(requested, requested), None);
+        assert_eq!(limited_quality(requested, actual), Some(format!("协商后画质上限 · {}", actual.summary())));
+    }
 
     #[test]
     fn double_clicks_use_event_spacing_across_a_clock_wrap_and_a_busy_ui() {

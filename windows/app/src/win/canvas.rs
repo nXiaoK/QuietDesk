@@ -375,12 +375,22 @@ pub(super) enum RecordUpdate {
 struct SessionMetrics {
     connected_since: Option<Instant>,
     presented: u64,
+    counted_serial: Option<u64>,
     sampled: Option<(Instant, u64)>,
 }
 
 impl SessionMetrics {
     fn connected(&mut self, now: Instant) {
-        *self = Self { connected_since: Some(now), presented: 0, sampled: Some((now, 0)) };
+        *self = Self { connected_since: Some(now), presented: 0, counted_serial: self.counted_serial, sampled: Some((now, 0)) };
+    }
+
+    fn count_frame(&mut self, serial: u64) -> bool {
+        if self.counted_serial == Some(serial) {
+            return false;
+        }
+        self.counted_serial = Some(serial);
+        self.presented += 1;
+        true
     }
 
     /// The frame rate since the previous sample and the time connected, or nothing when the session is not connected.
@@ -1698,15 +1708,18 @@ impl Canvas {
                 self.bitmap = None;
             } else if painted {
                 self.presented_stream = self.drawn_stream;
-                if let Some((_, width, height)) = self.bitmap.as_ref().filter(|_| self.presented_serial != self.uploaded_serial) {
+                if let Some((_, width, height)) = self.bitmap.as_ref()
+                    && let Some(serial) = self.uploaded_serial.filter(|_| self.presented_serial != self.uploaded_serial)
+                {
                     let submitted = Instant::now();
-                    let window = self
-                        .uploaded_serial
-                        .and_then(|serial| self.draw_stats.record(self.presented_serial, serial, self.uploaded_timing.take(), drawing, ending, submitted));
-                    self.session_metrics.presented += 1;
+                    let previous = self.session_metrics.counted_serial;
+                    let timing = self.uploaded_timing.take();
+                    if self.session_metrics.count_frame(serial) {
+                        let window = self.draw_stats.record(previous, serial, timing, drawing, ending, submitted);
+                        self.diagnostic.frame(*width, *height, self.uploaded_codec, window);
+                    }
                     self.presented_serial = self.uploaded_serial;
                     self.presented_at = Some(submitted);
-                    self.diagnostic.frame(*width, *height, self.uploaded_codec, window);
                 }
                 let changed_display = self.presented_display != self.uploaded_display;
                 self.presented_display = self.uploaded_display;
@@ -3064,6 +3077,21 @@ mod tests {
         assert!(!cursor_needs_paint(true, Some(&shown), &next));
         next.enabled = false;
         assert!(cursor_needs_paint(true, Some(&shown), &next));
+    }
+
+    #[test]
+    fn restoring_the_same_picture_does_not_count_it_twice_or_hide_a_later_skip() {
+        let start = Instant::now();
+        let mut metrics = SessionMetrics::default();
+        metrics.connected(start);
+        assert!(metrics.count_frame(5));
+        assert!(!metrics.count_frame(5));
+        assert_eq!(metrics.counted_serial, Some(5));
+        assert!(metrics.count_frame(7));
+        assert_eq!(metrics.sample(start + Duration::from_secs(1)).unwrap().0, 2);
+        metrics.connected(start + Duration::from_secs(2));
+        assert!(!metrics.count_frame(7));
+        assert_eq!(metrics.sample(start + Duration::from_secs(3)).unwrap().0, 0);
     }
 
     #[test]

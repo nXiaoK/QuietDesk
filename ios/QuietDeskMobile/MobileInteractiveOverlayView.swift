@@ -105,11 +105,12 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     private var tapHistory = MobileTouchTapHistory()
     private var virtualMouseExpanded = false
     private var gameKeysActive = false
-    private var hardwareKeyboardBlocked = false
+    private var surfaceBlocked = false
+    private var stageVisible = false
     private var keyboardRequested = false
     private var imeFlushTask: Task<Void, Never>?
     private var lastCursorPngCount: Int = -1
-    private var pointerLocked = false
+    private var hardwareMouse = MobileHardwareMouseState()
     private var gcObservers: [NSObjectProtocol] = []
 
     init(session: MobileViewerSession) {
@@ -121,8 +122,22 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         fatalError("init(coder:) has not been implemented")
     }
 
+    private var inputGate: MobileStageInputGate {
+        let window = viewIfLoaded?.window
+        return MobileStageInputGate(
+            focused: stageVisible && window?.isKeyWindow == true && window?.windowScene?.activationState == .foregroundActive,
+            blocked: surfaceBlocked, controllable: session.effectiveCanControl,
+            mouseMode: session.collaboration.mode == .mouse, editing: hiddenInput.isFirstResponder,
+            gameKeysActive: gameKeysActive
+        )
+    }
+
+    private var pointerLocked: Bool {
+        viewIfLoaded?.window?.windowScene?.pointerLockState?.isLocked == true
+    }
+
     override var prefersPointerLocked: Bool {
-        pointerLocked && session.collaboration.mode == .mouse && session.effectiveCanControl && session.supportsRelativeMouse
+        hardwareMouse.lockRequested && inputGate.forwardsMouse && session.supportsRelativeMouse
     }
 
     override func viewDidLoad() {
@@ -162,8 +177,13 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         configureGestureRecognizers()
         configureHardwarePeripherals()
         configureDraggingLabel()
-        NotificationCenter.default.addObserver(self, selector: #selector(lostKeyWindow),
-                                               name: UIWindow.didResignKeyNotification, object: nil)
+        let center = NotificationCenter.default
+        for name in [UIWindow.didResignKeyNotification, UIWindow.didBecomeKeyNotification,
+                     UIScene.willDeactivateNotification, UIScene.didActivateNotification] {
+            center.addObserver(self, selector: #selector(focusChanged(_:)), name: name, object: nil)
+        }
+        center.addObserver(self, selector: #selector(pointerLockChanged(_:)),
+                           name: UIPointerLockState.didChangeNotification, object: nil)
     }
 
     override func viewDidLayoutSubviews() {
@@ -184,16 +204,18 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        stageVisible = true
+        syncInputGate()
         reportOrientation()
         setKeyboardPresented(keyboardRequested)
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stageVisible = false
+        syncInputGate()
         discardImeText()
-        collaborationSurface.cancelContacts()
-        finishTwoFingerGesture(cancelled: true)
-        cancelSingleFinger(release: touchPointerGate.endButton())
+        session.releaseAllInputs()
     }
 
     deinit {
@@ -206,29 +228,29 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     func syncSessionState(virtualMouseExpanded: Bool, surfaceBlocked: Bool, gameKeysActive: Bool) {
         self.gameKeysActive = gameKeysActive
-        hardwareKeyboardBlocked = surfaceBlocked
-        collaborationSurface.sync(blocked: surfaceBlocked)
-        let mouseMode = session.collaboration.mode == .mouse
-        let gesturesEnabled = mouseMode && !surfaceBlocked
-        for gesture in view.gestureRecognizers ?? [] where gesture.isEnabled != gesturesEnabled {
-            gesture.isEnabled = gesturesEnabled
-        }
+        self.surfaceBlocked = surfaceBlocked
         self.virtualMouseExpanded = virtualMouseExpanded
-        if previousTouchMode != session.touchMode || (!session.effectiveCanControl && twoFingerRoute == .remoteScroll) {
-            finishTwoFingerGesture(cancelled: true)
-        }
-        if previousTouchMode != session.touchMode || !session.effectiveCanControl || !gesturesEnabled {
-            _ = touchPointerGate.endButton()
-            finishOneFingerDirectRoute(cancelled: true)
-            oneFingerPanMode = nil
-            longPressMode = nil
-            draggingLabel.isHidden = true
-            tapHistory.reset()
-        }
-        previousTouchMode = session.touchMode
+        syncInputGate()
         layoutVideoAspectFit()
         updateCursorOverlayImage()
         updateCursorOverlayPosition()
+    }
+
+    private func syncInputGate() {
+        let gate = inputGate
+        if !gate.forwardsMouse { hardwareMouse.reset() }
+        collaborationSurface.sync(blocked: !gate.surfaceAvailable)
+        for gesture in view.gestureRecognizers ?? [] where gesture.isEnabled != gate.gesturesEnabled {
+            gesture.isEnabled = gate.gesturesEnabled
+        }
+        if previousTouchMode != session.touchMode || !gate.gesturesEnabled || (!gate.controllable && twoFingerRoute == .remoteScroll) {
+            finishTwoFingerGesture(cancelled: true)
+        }
+        if previousTouchMode != session.touchMode || !gate.controllable || !gate.gesturesEnabled {
+            _ = touchPointerGate.endButton()
+            cancelSingleFinger(release: false)
+        }
+        previousTouchMode = session.touchMode
         setNeedsUpdateOfPrefersPointerLocked()
     }
 
@@ -237,6 +259,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         guard isViewLoaded, view.window != nil else { return }
         if wantVisible && !hiddenInput.isFirstResponder {
             discardImeText()
+            hardwareMouse.reset()
+            setNeedsUpdateOfPrefersPointerLocked()
             session.releaseAllInputs()
             if !hiddenInput.becomeFirstResponder() {
                 DispatchQueue.main.async { [weak self] in self?.onKeyboardVisibilityChanged?(false) }
@@ -477,8 +501,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     @objc private func handleSingleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended, touchPointerGate.allowsSingleFinger, session.effectiveCanControl else { return }
         let location = gr.location(in: view)
-        if session.supportsRelativeMouse && GCMouse.current != nil && !pointerLocked {
-            pointerLocked = true
+        if inputGate.forwardsMouse && session.supportsRelativeMouse && GCMouse.current != nil && !pointerLocked {
+            hardwareMouse.lockRequested = true
             setNeedsUpdateOfPrefersPointerLocked()
         }
         switch session.touchMode {
@@ -703,7 +727,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     }
 
     private var canForwardIme: Bool {
-        keyboardRequested && hiddenInput.isFirstResponder && view.window?.isKeyWindow == true && session.effectiveCanControl
+        keyboardRequested && hiddenInput.isFirstResponder && inputGate.surfaceAvailable && session.effectiveCanControl
     }
 
     @objc private func hiddenTextDidChange() {
@@ -737,9 +761,26 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         hiddenInput.text = Self.sentinel
     }
 
-    @objc private func lostKeyWindow(_ note: Notification) {
-        guard let window = note.object as? UIWindow, window === viewIfLoaded?.window else { return }
-        discardImeText()
+    @objc private func focusChanged(_ note: Notification) {
+        guard let window = viewIfLoaded?.window,
+              note.object as? UIWindow === window || note.object as? UIWindowScene === window.windowScene else { return }
+        if note.name == UIWindow.didResignKeyNotification || note.name == UIScene.willDeactivateNotification {
+            discardImeText()
+            hardwareMouse.reset()
+            session.releaseAllInputs()
+        }
+        syncInputGate()
+    }
+
+    @objc private func pointerLockChanged(_ note: Notification) {
+        guard let scene = note.userInfo?[UIPointerLockState.sceneUserInfoKey] as? UIWindowScene,
+              scene === viewIfLoaded?.window?.windowScene, !pointerLocked else { return }
+        releaseHardwareInput()
+    }
+
+    private func releaseHardwareInput() {
+        hardwareMouse.reset()
+        setNeedsUpdateOfPrefersPointerLocked()
         session.releaseAllInputs()
     }
 
@@ -758,6 +799,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     // MARK: - iPadOS Hardware Keyboard & Mouse (GCKeyboard + GCMouse)
 
     private func configureHardwarePeripherals() {
+        view.addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(mouseHover(_:))))
         if let keyboard = GCKeyboard.coalesced {
             bindHardwareKeyboard(keyboard)
         }
@@ -784,18 +826,30 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
             }
         }
         gcObservers.append(contentsOf: [kbObs, mouseObs])
+        for name in [Notification.Name.GCMouseDidDisconnect, .GCKeyboardDidDisconnect] {
+            gcObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.releaseHardwareInput() }
+            })
+        }
+    }
+
+    @objc private func mouseHover(_ gesture: UIHoverGestureRecognizer) {
+        hardwareMouse.hovering = gesture.state == .began || gesture.state == .changed
+        if !hardwareMouse.hovering && !pointerLocked && !hardwareMouse.pressedButtons.isEmpty {
+            releaseHardwareInput()
+        }
     }
 
     private func bindHardwareKeyboard(_ keyboard: GCKeyboard) {
+        keyboard.handlerQueue = .main
         keyboard.keyboardInput?.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
             guard let macCode = MobileKeyMap.macKeyCode(for: keyCode) else { return }
-            Task { @MainActor [weak self] in
-                guard let self, !self.hardwareKeyboardBlocked, !self.gameKeysActive,
-                      !self.hiddenInput.isFirstResponder, self.viewIfLoaded?.window?.isKeyWindow == true else { return }
-                if keyCode == .escape && pressed && self.pointerLocked {
-                    self.pointerLocked = false
-                    self.setNeedsUpdateOfPrefersPointerLocked()
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if keyCode == .escape && pressed && self.hardwareMouse.lockRequested {
+                    self.releaseHardwareInput()
                 }
+                guard self.inputGate.forwardsKeyboard else { return }
                 self.session.sendPhysicalKey(keyCode: macCode, down: pressed)
             }
         }
@@ -803,37 +857,28 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     private func bindHardwareMouse(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput else { return }
-        var primaryDown = false
+        mouse.handlerQueue = .main
         input.mouseMovedHandler = { [weak self] _, dx, dy in
-            Task { @MainActor [weak self] in
-                guard let self, self.session.collaboration.mode == .mouse else { return }
-                // GCMouse Y-axis is positive upward; remote screen Y is positive downward.
-                self.session.sendRelativeMouseDelta(dx: Double(dx), dy: Double(-dy), dragging: primaryDown)
+            MainActor.assumeIsolated {
+                guard let self, self.hardwareMouse.acceptsInput(self.inputGate, locked: self.pointerLocked) else { return }
+                self.session.sendRelativeMouseDelta(dx: Double(dx), dy: Double(-dy),
+                                                    dragging: self.hardwareMouse.pressedButtons.contains(0),
+                                                    pointerLocked: self.pointerLocked)
                 self.updateCursorOverlayPosition()
             }
         }
-        input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
-            primaryDown = pressed
-            Task { @MainActor [weak self] in
-                guard let self, self.session.collaboration.mode == .mouse else { return }
-                self.session.setMouseDown(pressed, button: 0)
-            }
-        }
-        input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            Task { @MainActor [weak self] in
-                guard let self, self.session.collaboration.mode == .mouse else { return }
-                self.session.setMouseDown(pressed, button: 1)
-            }
-        }
-        input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
-            Task { @MainActor [weak self] in
-                guard let self, self.session.collaboration.mode == .mouse else { return }
-                self.session.setMouseDown(pressed, button: 2)
+        for (number, button) in [input.leftButton, input.rightButton, input.middleButton].enumerated() {
+            button?.pressedChangedHandler = { [weak self] _, _, pressed in
+                MainActor.assumeIsolated {
+                    guard let self, self.hardwareMouse.acceptsInput(self.inputGate, locked: self.pointerLocked),
+                          self.hardwareMouse.button(number, pressed: pressed) else { return }
+                    self.session.setMouseDown(pressed, button: number)
+                }
             }
         }
         input.scroll.valueChangedHandler = { [weak self] _, scrollX, scrollY in
-            Task { @MainActor [weak self] in
-                guard let self, self.session.collaboration.mode == .mouse else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.hardwareMouse.acceptsInput(self.inputGate, locked: self.pointerLocked) else { return }
                 self.session.sendScroll(deltaX: Double(scrollX * 18), deltaY: Double(scrollY * 18))
             }
         }

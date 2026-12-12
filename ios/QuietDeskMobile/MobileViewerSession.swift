@@ -615,7 +615,7 @@ public final class MobileViewerSession: ObservableObject {
         dispatchPointer(input, flush: false)
     }
 
-    public func sendRelativeMouseDelta(dx: Double, dy: Double, dragging: Bool) {
+    public func sendRelativeMouseDelta(dx: Double, dy: Double, dragging: Bool, pointerLocked: Bool = true) {
         guard effectiveCanControl else { return }
         let w = Double(max(320, videoWidth))
         let h = Double(max(240, videoHeight))
@@ -629,7 +629,7 @@ public final class MobileViewerSession: ObservableObject {
         input.flags = activeModifierFlags()
         input.pointerDeltaX = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, dx))
         input.pointerDeltaY = min(RemoteInput.maximumPointerDelta, max(-RemoteInput.maximumPointerDelta, dy))
-        if supportsRelativeMouse {
+        if supportsRelativeMouse && pointerLocked {
             input.relativeMouse = true
         }
         dispatchPointer(input, flush: false)

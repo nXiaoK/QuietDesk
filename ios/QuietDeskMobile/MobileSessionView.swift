@@ -52,9 +52,15 @@ struct MobileSessionContainerView: View {
     private var controlsHidden: Bool { connected && immersive }
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
 
+    private var surfaceBlocked: Bool {
+        !connected || scenePhase != .active || operationsVisible || passwordSheet || gameProfileSheet ||
+            screenshot != nil || disconnectConfirmation || restartConfirmation || shutdownConfirmation ||
+            orientationMessage != nil || session.pendingFileOffer != nil || session.autoUnlockOffered
+    }
+
     private var gameKeysActive: Bool {
-        gameKeysEnabled && session.effectiveCanControl && scenePhase == .active && !operationsVisible &&
-            !gameProfileSheet && keyboardMode == nil && session.collaboration.mode == .mouse
+        gameKeysEnabled && session.effectiveCanControl && !surfaceBlocked &&
+            keyboardMode == nil && session.collaboration.mode == .mouse
     }
 
     var body: some View {
@@ -135,6 +141,9 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
             if !canControl { setKeyboardMode(nil) }
+        }
+        .onChange(of: surfaceBlocked) { _, blocked in
+            if blocked && connected { session.releaseAllInputs() }
         }
         .onChange(of: connected) { _, isConnected in
             if !isConnected { operationsVisible = false; gameKeysEnabled = false }
@@ -313,13 +322,13 @@ struct MobileSessionContainerView: View {
                     mapping: mapping,
                     virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil && !gameKeysActive,
                     gameKeysActive: gameKeysActive,
-                    surfaceBlocked: operationsVisible || passwordSheet || gameProfileSheet || scenePhase != .active || !connected,
+                    surfaceBlocked: surfaceBlocked,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape
                 )
-                .allowsHitTesting(!operationsVisible)
-                if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl && !operationsVisible && !controlsHidden && keyboardMode == nil &&
+                .allowsHitTesting(!surfaceBlocked)
+                if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl && !surfaceBlocked && !controlsHidden && keyboardMode == nil &&
                     ((session.touchMode == .directTouch && showVirtualMouse) ||
                      (session.touchMode == .trackpad && showPointerButtons)) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
@@ -601,7 +610,6 @@ struct MobileSessionContainerView: View {
     private var operationButton: some View {
         toolbarButton("操作", symbol: "switch.2", selected: operationsVisible) {
             setKeyboardMode(nil)
-            if !operationsVisible { session.releaseAllInputs() }
             withAnimation(.easeInOut(duration: 0.15)) { operationsVisible.toggle() }
         }
     }

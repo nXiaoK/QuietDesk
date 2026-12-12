@@ -1,7 +1,7 @@
 import Foundation
 import GameController
-import QuietDeskCore
 #if os(iOS)
+import QuietDeskCore
 import UIKit
 #endif
 
@@ -16,6 +16,39 @@ public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
         case .trackpad: return "鼠标指针"
         case .directTouch: return "屏幕触控"
         }
+    }
+}
+
+struct MobileStageInputGate {
+    let focused: Bool
+    let blocked: Bool
+    let controllable: Bool
+    let mouseMode: Bool
+    let editing: Bool
+    let gameKeysActive: Bool
+
+    var surfaceAvailable: Bool { focused && !blocked }
+    var gesturesEnabled: Bool { surfaceAvailable && mouseMode }
+    var forwardsKeyboard: Bool { surfaceAvailable && controllable && !editing && !gameKeysActive }
+    var forwardsMouse: Bool { gesturesEnabled && controllable && !editing }
+}
+
+struct MobileHardwareMouseState {
+    var hovering = false
+    var lockRequested = false
+    private(set) var pressedButtons: Set<Int> = []
+
+    func acceptsInput(_ gate: MobileStageInputGate, locked: Bool) -> Bool {
+        gate.forwardsMouse && (locked ? lockRequested : hovering)
+    }
+
+    mutating func button(_ button: Int, pressed: Bool) -> Bool {
+        if pressed { return pressedButtons.insert(button).inserted }
+        return pressedButtons.remove(button) != nil
+    }
+
+    mutating func reset() {
+        self = Self()
     }
 }
 

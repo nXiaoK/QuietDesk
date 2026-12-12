@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreVideo
 import Foundation
+import os
 import QuietDeskCore
 
 @main
@@ -13,6 +14,8 @@ struct MobileSessionToolsChecks {
 
     @MainActor
     static func main() async throws {
+        try await checkPickedFiles()
+        if CommandLine.arguments.contains("--files-only") { return }
         let tools = ViewerSessionTools()
         let viewer = AppleSessionExtensions()
         var outbound: [Message] = []
@@ -73,6 +76,91 @@ struct MobileSessionToolsChecks {
         try await checkRecording()
         print("Mobile session tools: legacy, snapshot, two-way consent, text, summary, withdrawal and teardown passed")
     }
+
+    private struct FileObservation {
+        var offer: ClipboardFileOffer?
+        var received: [URL] = []
+        var messages: [MessageKind] = []
+        var completion: Bool?
+    }
+
+    private static func checkPickedFiles() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let source = root.appendingPathComponent("相册原图.HEIC")
+        let original = Data("synthetic image file, not PNG".utf8)
+        try original.write(to: source)
+        do {
+            _ = try MobileOutgoingFiles(copying: [source, root.appendingPathComponent("missing")], temporaryDirectory: root)
+            throw Failure(detail: "Partial selection silently sent fewer files")
+        } catch is CocoaError {}
+        do {
+            _ = try await Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                return try MobileOutgoingFiles(copying: [source], temporaryDirectory: root)
+            }.value
+            throw Failure(detail: "Cancelled photo selection kept a staged file")
+        } catch is CancellationError {}
+        try check(try manager.contentsOfDirectory(atPath: root.path) == [source.lastPathComponent], "Cancelled or failed import leaked files")
+
+        func exercise(_ permissions: SessionPermission, accept: Bool?) async throws {
+            let observation = OSAllocatedUnfairLock(initialState: FileObservation())
+            let storage = root.appendingPathComponent(UUID().uuidString)
+            try manager.createDirectory(at: storage, withIntermediateDirectories: true)
+            let receiver = ClipboardTransfer(storage: storage, requireFileApproval: true, allowsChunkWindow: true,
+                                             allowsDecoupledFileTransfer: true, allowsOnDemandClipboard: true)
+            let sender = MobileClipboardCoordinator(baseDirectory: root.appendingPathComponent("sender")) { message in
+                observation.withLock { $0.messages.append(message.kind) }
+                receiver.receive(message)
+            }
+            defer { sender.stop(); receiver.stop() }
+            receiver.onSend = { [weak sender] message in _ = sender?.receive(message) }
+            receiver.onFileOffer = { offer in observation.withLock { $0.offer = offer } }
+            receiver.onExplicitFilesReceived = { urls in observation.withLock { $0.received = urls } }
+            let staged: URL
+            do {
+                let selected = try MobileOutgoingFiles(copying: [source], temporaryDirectory: root)
+                staged = selected.urls[0]
+                sender.sendFiles(selected, permits: permissions.contains) { success in
+                    observation.withLock { $0.completion = success }
+                }
+            }
+            let deadline = ContinuousClock.now + .seconds(4)
+            if permissions.contains(.filesToHost) {
+                while observation.withLock({ $0.offer == nil }), ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                guard let offer = observation.withLock({ $0.offer }) else { throw Failure(detail: "No explicit file offer") }
+                try check(offer.isExplicitDrop && offer.names == [source.lastPathComponent] && offer.bytes == original.count,
+                          "Photo was not offered under its original name and size")
+                try check(try Data(contentsOf: staged) == original, "Photo disappeared or changed before confirmation")
+                if let accept { receiver.respondToFileOffer(id: offer.id, accept: accept) } else { sender.stop() }
+            }
+            while observation.withLock({ $0.completion == nil }) || manager.fileExists(atPath: staged.deletingLastPathComponent().path) {
+                guard ContinuousClock.now < deadline else { throw Failure(detail: "File transfer did not finish or leaked staging") }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let state = observation.withLock { $0 }
+            let expected = permissions.contains(.filesToHost) && accept == true
+            try check(state.completion == expected && state.received.count == (expected ? 1 : 0), "Incorrect file permission or completion")
+            try check(!state.messages.contains(.clipboardManifest) && !state.messages.contains(.clipboard), "Photo touched the clipboard lane")
+            if !permissions.contains(.filesToHost) { try check(state.messages.isEmpty, "Clipboard-only permission sent a file") }
+            if let received = state.received.first {
+                try check(received.lastPathComponent == source.lastPathComponent, "Photo name changed")
+                try check(try Data(contentsOf: received) == original, "Photo contents changed")
+            }
+            try check(try Data(contentsOf: source) == original, "Staging cleanup touched the original")
+        }
+        try await exercise(.filesToHost, accept: true)
+        try await exercise(.clipboardToHost, accept: true)
+        try await exercise([.filesToHost, .clipboardToHost], accept: true)
+        try await exercise(.filesToHost, accept: false)
+        try await exercise(.filesToHost, accept: nil)
+        print("Mobile file selection: permissions, original bytes/name, cancellation, rejection, disconnect and cleanup passed")
+    }
+
     @MainActor
     private static func checkQualityAttribution() throws {
         let viewer = AppleSessionExtensions()

@@ -1044,6 +1044,22 @@ public final class MobileViewerSession: ObservableObject {
         clipboardCoordinator?.sendFiles(urls)
     }
 
+    func sendFiles(_ files: MobileOutgoingFiles, connection: UInt64) {
+        guard phase == .connected, mailbox.activeConnectionToken == connection,
+              let clipboardCoordinator else {
+            clipboardStatusMessage = "连接已更改，未发送文件，请重新选择"
+            return
+        }
+        clipboardCoordinator.sendFiles(files, permits: permitsSessionOperation) { [weak self] success in
+            guard !success else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.mailbox.activeConnectionToken == connection else { return }
+                self.clipboardStatusMessage = self.permitsSessionOperation(.filesToHost)
+                    ? "文件发送未完成，请检查连接和对端接收状态" : "对端未授权发送文件"
+            }
+        }
+    }
+
     public func respondToFileOffer(accept: Bool) {
         guard let offer = pendingFileOffer else { return }
         pendingFileOffer = nil

@@ -1,9 +1,18 @@
 #if os(iOS)
+import CoreTransferable
 import PhotosUI
 import QuietDeskCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+extension MobileOutgoingFiles: Transferable {
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            try MobileOutgoingFiles(copying: [received.file])
+        }
+    }
+}
 
 struct MobileSessionClipboardPage: View {
     @ObservedObject var session: MobileViewerSession
@@ -12,6 +21,7 @@ struct MobileSessionClipboardPage: View {
     @State private var exportingFiles = false
     @State private var exportStatus: String?
     @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var loadingFiles = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -53,12 +63,12 @@ struct MobileSessionClipboardPage: View {
             SessionCard {
                 SessionRow(title: "选择文件发送到远端…", symbol: "paperplane") { showingFileImporter = true }
                 SessionDivider()
-                PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                PhotosPicker(selection: $selectedPhotoItem, matching: .images, preferredItemEncoding: .current) {
                     SessionRow(title: "从相册选择图片作为文件发送…", symbol: "photo")
                 }
                 .buttonStyle(.plain)
             }
-            .disabled(!session.permitsSessionOperation(.filesToHost))
+            .disabled(loadingFiles || !session.permitsSessionOperation(.filesToHost))
             if let status = exportStatus ?? session.clipboardStatusMessage {
                 Text(QuietDeskText.text(status)).font(.caption).foregroundStyle(MobilePalette.Session.secondary)
             }
@@ -75,31 +85,43 @@ struct MobileSessionClipboardPage: View {
                 exportStatus = saved ? "已导出文件" : "已取消导出"
             }
         }
-        .onChange(of: selectedPhotoItem) { _, item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self),
-                   let image = UIImage(data: data), let png = image.pngData() {
-                    session.pushClipboardPNG(png)
+        .task(id: selectedPhotoItem) {
+            guard let item = selectedPhotoItem else { return }
+            defer { if selectedPhotoItem == item { selectedPhotoItem = nil } }
+            await prepareFiles {
+                guard let files = try await item.loadTransferable(type: MobileOutgoingFiles.self) else {
+                    throw DeskError.invalid("无法读取所选图片")
                 }
+                return files
             }
         }
         .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
-            guard case .success(let urls) = result, !urls.isEmpty else { return }
-            let temporary = FileManager.default.temporaryDirectory
-                .appendingPathComponent("quietdesk-outgoing-\(UUID().uuidString)", isDirectory: true)
-            try? FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
-            var copied: [URL] = []
-            for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                let destination = temporary.appendingPathComponent(url.lastPathComponent)
-                if (try? FileManager.default.copyItem(at: url, to: destination)) != nil {
-                    copied.append(destination)
+            guard case .success(let urls) = result else {
+                if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+                    exportStatus = "无法选择文件：\(error.localizedDescription)"
                 }
+                return
             }
-            if !copied.isEmpty { session.sendFiles(copied) }
+            guard !urls.isEmpty else { return }
+            Task {
+                await prepareFiles { try await Task.detached { try MobileOutgoingFiles(copying: urls) }.value }
+            }
+        }
+    }
+
+    private func prepareFiles(_ load: () async throws -> MobileOutgoingFiles) async {
+        let connection = session.mailbox.activeConnectionToken
+        loadingFiles = true
+        exportStatus = "正在读取所选文件…"
+        defer { loadingFiles = false }
+        do {
+            let files = try await load()
+            try Task.checkCancellation()
+            exportStatus = nil
+            session.sendFiles(files, connection: connection)
+        } catch {
+            exportStatus = Task.isCancelled || error is CancellationError ? nil : "文件读取失败：\(error.localizedDescription)"
         }
     }
 }

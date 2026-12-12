@@ -1,6 +1,37 @@
 import Foundation
 import QuietDeskCore
 
+final class MobileOutgoingFiles: Sendable {
+    private let directory: URL
+    let urls: [URL]
+
+    init(copying sources: [URL], temporaryDirectory: URL = FileManager.default.temporaryDirectory) throws {
+        guard !sources.isEmpty else { throw DeskError.invalid("未选择要发送的文件") }
+        let folder = temporaryDirectory.appendingPathComponent("quietdesk-outgoing-\(UUID().uuidString)", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        do {
+            urls = try sources.map { source in
+                try Task.checkCancellation()
+                guard source.isFileURL, !["", ".", "..", "/"].contains(source.lastPathComponent) else {
+                    throw DeskError.invalid("所选文件名无效")
+                }
+                let accessed = source.startAccessingSecurityScopedResource()
+                defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+                let destination = folder.appendingPathComponent(source.lastPathComponent)
+                try manager.copyItem(at: source, to: destination)
+                return destination
+            }
+            directory = folder
+        } catch {
+            try? manager.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
 /// Coordinates on-demand text/PNG clipboard exchange and explicit-approval file transfers for mobile viewers
 /// without ever polling the system pasteboard in the background.
 public final class MobileClipboardCoordinator: @unchecked Sendable {
@@ -180,10 +211,18 @@ public final class MobileClipboardCoordinator: @unchecked Sendable {
         }
     }
 
-    public func sendFiles(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
+    public func sendFiles(_ urls: [URL], completion: @escaping @Sendable (Bool) -> Void = { _ in }) {
+        guard !urls.isEmpty else { completion(false); return }
         let active = lock.withLock { transfer }
-        active.sendExplicitFiles(urls)
+        active.sendExplicitFiles(urls, completion: completion)
+    }
+
+    func sendFiles(_ files: MobileOutgoingFiles, permits: (SessionPermission) -> Bool,
+                   completion: @escaping @Sendable (Bool) -> Void) {
+        guard permits(.filesToHost) else { completion(false); return }
+        sendFiles(files.urls) { [files] success in
+            withExtendedLifetime(files) { completion(success) }
+        }
     }
 
     public func respondToFileOffer(id: UUID, accept: Bool) {

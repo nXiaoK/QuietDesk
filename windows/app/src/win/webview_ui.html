@@ -705,7 +705,7 @@ html, body {
     connectTab: 'direct',
     discovering: false,
     search: '',
-    form: { address: '', port: '5908', code: '', idTarget: '', idSecret: '', serverUrl: '', headscaleUrl: '' },
+    form: { address: '', port: '5908', code: '', idTarget: '', idSecret: '', headscaleUrl: '' },
     state: null,
   };
 
@@ -1074,7 +1074,6 @@ html, body {
 
   function renderAccountPage(s) {
     const acc = s.account || {};
-    if (!ui.form.serverUrl && acc.serverUrl) ui.form.serverUrl = acc.serverUrl;
 
     if (!acc.signedIn) {
       return `<div class="page">
@@ -1085,12 +1084,11 @@ html, body {
           </div>
         </div>
         <section class="card">
-          <div class="card-title">连接账号服务器</div>
-          <div class="card-desc">${esc(acc.status || '输入账号服务器地址并登录')}</div>
-          <div style="display:flex;gap:8px;">
-            <input class="input" id="f-server-url" style="flex:1;" placeholder="https://..." value="${esc(ui.form.serverUrl)}">
-            <button class="btn" data-act="account_probe">探测</button>
-            <button class="btn btn-primary" data-act="account_login">登录账号</button>
+          <div class="card-title">${esc(acc.serverUrl || '连接账号服务器')}</div>
+          <div class="card-desc" style="white-space:pre-line;">${esc(acc.status)}</div>
+          <div class="card-desc">在 Windows 原生账号页检查服务器，使用密码、登录链接或设备码登录。完成或取消登录后返回此页。</div>
+          <div>
+            <button class="btn btn-primary" data-act="account_login">打开账号登录页</button>
           </div>
         </section>
       </div>`;
@@ -1213,7 +1211,6 @@ html, body {
       ['f-code', 'code'],
       ['f-id-target', 'idTarget'],
       ['f-id-secret', 'idSecret'],
-      ['f-server-url', 'serverUrl'],
       ['f-headscale-url', 'headscaleUrl'],
     ];
     for (const [id, key] of map) {
@@ -1300,8 +1297,6 @@ html, body {
       send({ action: act, recordId: actEl.dataset.recordId });
     } else if (act === 'headscale_save') {
       send({ action: 'headscale_save', url: ui.form.headscaleUrl });
-    } else if (act === 'account_probe' || act === 'account_login') {
-      send({ action: act, serverUrl: ui.form.serverUrl });
     } else {
       send({ action: act });
     }
@@ -1345,6 +1340,10 @@ html, body {
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener('message', (event) => {
       const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      if (data.event === 'nativeLoginClosed') {
+        ui.page = data.page;
+        return;
+      }
       if (data.event === 'lanDiscovery') {
         if (!ui.discovering) return;
         ui.discovering = false;

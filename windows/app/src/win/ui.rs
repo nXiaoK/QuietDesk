@@ -3896,7 +3896,7 @@ impl Main {
         }
         fill(ID_LIST_MODE, &ListMode::ALL.map(ListMode::label), 0);
         fill(ID_ROSTER_GROUP, &["最近来访", "黑名单", "白名单"], 0);
-        for id in [ID_SECRET, ID_FIXED] {
+        for id in [ID_SECRET, ID_FIXED, ACCOUNT_PASSWORD] {
             self.message(id, EM_SETPASSWORDCHAR, '•' as usize, 0);
         }
         fill(
@@ -4269,21 +4269,17 @@ impl Main {
                 self.ensure_account();
                 self.refresh_account();
             }
-            "account_probe" => {
-                if let Some(url) = payload.get("serverUrl").and_then(Value::as_str) {
-                    self.set_text(ACCOUNT_SERVER, url.trim());
-                }
-                self.ensure_account();
-                self.command(ACCOUNT_PROBE, BN_CLICKED);
-            }
             "account_login" => {
-                if let Some(url) = payload.get("serverUrl").and_then(Value::as_str)
-                    && !url.trim().is_empty()
-                {
-                    self.set_text(ACCOUNT_SERVER, url.trim());
+                self.command(NAV_ACCOUNT, BN_CLICKED);
+                if self.directory_member.is_some() {
+                    return;
                 }
-                self.ensure_account();
-                self.command(ACCOUNT_LOGIN, BN_CLICKED);
+                if !webview.set_visible(self.window, false) {
+                    return self.alert("无法打开原生账号登录页，请稍后再试。");
+                }
+                self.workspace.layout();
+                let focus = if self.settings.account_configured { ACCOUNT_USERNAME } else { ACCOUNT_SERVER };
+                let _ = unsafe { SetFocus(Some(self.item(focus))) };
             }
             "account_logout" => self.command(ACCOUNT_LOGOUT, BN_CLICKED),
             "account_web" => self.command(ACCOUNT_WEB, BN_CLICKED),
@@ -4494,7 +4490,7 @@ struct WindowState {
 
 impl WindowState {
     fn sync_webview(&self, main: &Main, force: bool) {
-        let Some(webview) = self.webview.as_ref().filter(|wv| wv.is_ready()) else {
+        let Some(webview) = self.webview.as_ref().filter(|wv| wv.is_visible()) else {
             return;
         };
         main.hide_legacy_controls();
@@ -4509,6 +4505,17 @@ impl WindowState {
     }
 }
 
+fn login_return_page(command: usize, busy: bool) -> Option<&'static str> {
+    match command {
+        ACCOUNT_CANCEL_LOGIN if !busy => Some("account"),
+        NAV_DEVICES | NEW_CONNECTION => Some("devices"),
+        NAV_SHARING => Some("sharing"),
+        NAV_NETWORK => Some("network"),
+        NAV_SETTINGS => Some("settings"),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         let state = GetWindowLongPtrW(window, GWLP_USERDATA) as *const WindowState;
@@ -4516,7 +4523,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         };
         let workspace = &state.workspace;
-        let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_ready);
+        let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_visible);
         let release_talk = (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE;
         if release_talk && let Ok(mut main) = state.main.try_borrow_mut() {
             main.talk_key(false, false);
@@ -4556,7 +4563,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
-                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_ready()) {
+                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_visible()) {
                     webview.resize(window);
                 } else {
                     workspace.layout();
@@ -4570,7 +4577,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_DPICHANGED => {
                 workspace.dpi_changed((wparam.0 & 0xffff) as u32, &*(lparam.0 as *const RECT));
-                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_ready()) {
+                if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_visible()) {
                     webview.resize(window);
                 }
                 return LRESULT(0);
@@ -4583,7 +4590,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_WEBVIEW_READY => {
-                if let Ok(main) = state.main.try_borrow() {
+                if webview_ready && let Ok(main) = state.main.try_borrow() {
                     main.hide_legacy_controls();
                     if let Some(webview) = &state.webview {
                         webview.resize(window);
@@ -4648,18 +4655,37 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         };
         let mut next = Some((message, wparam, lparam));
         let mut webview_action = false;
+        let mut return_page = None;
         while let Some((message, wparam, lparam)) = next {
             if message == WM_WEBVIEW_MESSAGE {
                 if let Some(webview) = &state.webview {
                     for payload in webview.drain_messages() {
+                        if !webview.is_visible() {
+                            break;
+                        }
                         main.handle_webview_action(webview, &payload);
                         webview_action = true;
                     }
                 }
             } else {
+                if message == WM_COMMAND && wparam.0 >> 16 == BN_CLICKED as usize {
+                    return_page = login_return_page(wparam.0 & 0xffff, main.account_ui.dirty);
+                }
                 main.dispatch_event(message, wparam, lparam);
             }
             next = state.pending.borrow_mut().pop_front();
+        }
+        if let Some(webview) = state.webview.as_ref().filter(|wv| wv.is_ready() && !wv.is_visible())
+            && let Some(page) = return_page.or_else(|| main.directory_member.as_ref().map(|_| "account"))
+            && webview.set_visible(window, true)
+        {
+            if page == "account" {
+                for field in [ACCOUNT_PASSWORD, ACCOUNT_TOTP, ACCOUNT_LINK] {
+                    main.set_text(field, "");
+                }
+            }
+            webview.post_json(&json!({"event": "nativeLoginClosed", "page": page}));
+            webview_action = true;
         }
         state.sync_webview(&main, webview_action);
 
@@ -4803,7 +4829,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             {
                 continue;
             }
-            let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_ready);
+            let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_visible);
             if !webview_ready && (workspace_enter(window, &message) || IsDialogMessageW(window, &message).as_bool()) {
                 continue;
             }
@@ -4884,6 +4910,19 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn native_login_stays_open_for_account_actions_and_ignored_busy_cancellation() {
+        for command in [ACCOUNT_PROBE, ACCOUNT_PIN, ACCOUNT_LOGIN, ACCOUNT_LINK_LOGIN, ACCOUNT_CODE_LOGIN, ACCOUNT_REGISTER, ACCOUNT_RESET] {
+            assert_eq!(login_return_page(command, false), None);
+        }
+        assert_eq!(login_return_page(ACCOUNT_CANCEL_LOGIN, true), None);
+        assert_eq!(login_return_page(ACCOUNT_CANCEL_LOGIN, false), Some("account"));
+        assert_eq!(login_return_page(NAV_DEVICES, false), Some("devices"));
+        assert_eq!(login_return_page(NAV_NETWORK, false), Some("network"));
+        assert_eq!(login_return_page(NAV_SHARING, false), Some("sharing"));
+        assert_eq!(login_return_page(NAV_SETTINGS, false), Some("settings"));
+    }
 
     #[test]
     fn saved_record_actions_follow_reordering_and_consume_only_the_removal_request() {

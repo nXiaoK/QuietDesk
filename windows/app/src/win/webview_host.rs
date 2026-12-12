@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
     ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, ICoreWebView2Environment, ICoreWebView2WebMessageReceivedEventArgs,
 };
 use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, WebMessageReceivedEventHandler};
@@ -13,6 +13,7 @@ use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenKeyExW};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_APP};
 use windows::core::{HRESULT, Interface, PCWSTR, PWSTR, s};
 
@@ -41,6 +42,7 @@ struct ActiveWebView {
 
 pub struct WebViewHost {
     active: Rc<RefCell<Option<ActiveWebView>>>,
+    visible: Cell<bool>,
     inbox: Arc<Mutex<VecDeque<String>>>,
     _dll: HMODULE,
 }
@@ -107,11 +109,33 @@ impl WebViewHost {
             return None;
         }
 
-        Some(Self { active, inbox, _dll: module })
+        Some(Self { active, visible: Cell::new(true), inbox, _dll: module })
     }
 
     pub fn is_ready(&self) -> bool {
         self.active.borrow().is_some()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.get() && self.is_ready()
+    }
+
+    pub fn set_visible(&self, hwnd: HWND, visible: bool) -> bool {
+        let Some(controller) = self.active.borrow().as_ref().map(|active| active.controller.clone()) else {
+            return false;
+        };
+        let previous = self.visible.replace(visible);
+        if unsafe { controller.SetIsVisible(visible) }.is_err() {
+            self.visible.set(previous);
+            return false;
+        }
+        if visible {
+            self.resize(hwnd);
+            if unsafe { GetActiveWindow() } == hwnd {
+                let _ = unsafe { controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+            }
+        }
+        true
     }
 
     pub fn resize(&self, hwnd: HWND) {

@@ -49,8 +49,55 @@ pub enum PeerEvent {
 
 enum Delivery {
     Ordered,
+    ReliableInput(Instant),
     PacedVideo(u32),
     Realtime(Box<dyn FnOnce() -> bool + Send>),
+}
+
+impl Delivery {
+    fn at_enqueue(self, kind: MessageKind) -> Self {
+        if cfg!(windows) && kind == MessageKind::Input && matches!(self, Self::Ordered) { Self::ReliableInput(Instant::now()) } else { self }
+    }
+}
+
+#[derive(Default)]
+struct InputSendStats {
+    count: u64,
+    queue_total: Duration,
+    queue_peak: Duration,
+    write_total: Duration,
+    write_peak: Duration,
+}
+
+impl InputSendStats {
+    async fn write(&mut self, writer: &mut (impl AsyncWrite + Unpin), bytes: &[u8], queued: Instant) -> io::Result<()> {
+        let started = Instant::now();
+        writer.write_all(bytes).await?;
+        let write = started.elapsed();
+        let queue = started.duration_since(queued);
+        self.count += 1;
+        self.queue_total += queue;
+        self.queue_peak = self.queue_peak.max(queue);
+        self.write_total += write;
+        self.write_peak = self.write_peak.max(write);
+        Ok(())
+    }
+
+    fn take_report(&mut self) -> Option<String> {
+        if self.count == 0 {
+            return None;
+        }
+        let stats = std::mem::take(self);
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        Some(format!(
+            "viewer input send stats count={} queue_avg_ms={:.3} queue_peak_ms={:.3} write_avg_ms={:.3} write_peak_ms={:.3}",
+            stats.count,
+            ms(stats.queue_total) / stats.count as f64,
+            ms(stats.queue_peak),
+            ms(stats.write_total) / stats.count as f64,
+            ms(stats.write_peak),
+        ))
+    }
 }
 
 enum Outgoing {
@@ -121,6 +168,7 @@ impl PeerHandle {
         if self.shared.pending_bytes.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() > MAXIMUM_MESSAGE_BYTES * 2 {
             let _ = self.outgoing.send(Outgoing::Close(Some(DeskError::Network("网络发送队列已满".to_string()))));
         } else {
+            let delivery = delivery.at_enqueue(message.kind);
             let _ = self.outgoing.send(Outgoing::Message { bytes, delivery });
         }
         Ok(())
@@ -280,6 +328,7 @@ where
             let mut heartbeat = tokio::time::interval(config.heartbeat);
             let mut sequence = 0u64;
             let mut pacer = None;
+            let mut input_stats = InputSendStats::default();
             let stopped = loop {
                 tokio::select! {
                     next = queued.recv() => match next {
@@ -288,24 +337,22 @@ where
                                 shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                                 continue;
                             }
-                            let video_target = match delivery {
-                                Delivery::PacedVideo(target) => Some(target),
-                                Delivery::Ordered => None,
+                            let written = match delivery {
+                                Delivery::PacedVideo(target) => {
+                                    let now = Instant::now();
+                                    let pacing = pacer.get_or_insert_with(|| VideoPacer::at(target, now));
+                                    pacing.set_target(target, now);
+                                    pacing.write(&mut writer, &bytes).await
+                                }
+                                Delivery::Ordered => writer.write_all(&bytes).await,
+                                Delivery::ReliableInput(queued) => input_stats.write(&mut writer, &bytes, queued).await,
                                 Delivery::Realtime(fresh) => {
                                     if !fresh() {
                                         shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                                         continue;
                                     }
-                                    None
+                                    writer.write_all(&bytes).await
                                 }
-                            };
-                            let written = if let Some(target) = video_target {
-                                let now = Instant::now();
-                                let pacing = pacer.get_or_insert_with(|| VideoPacer::at(target, now));
-                                pacing.set_target(target, now);
-                                pacing.write(&mut writer, &bytes).await
-                            } else {
-                                writer.write_all(&bytes).await
                             };
                             shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                             if let Err(error) = written { break Err(DeskError::from(error)); }
@@ -332,6 +379,9 @@ where
                         };
                         let bytes = Message::new(MessageKind::Ping, payload).framed().expect("a ping fits a frame");
                         if let Err(error) = writer.write_all(&bytes).await { break Err(DeskError::from(error)); }
+                        if sequence > 1 && let Some(report) = input_stats.take_report() {
+                            log::info!("{report}");
+                        }
                     }
                 }
             };
@@ -366,6 +416,44 @@ mod tests {
 
     fn fast() -> PeerConfig {
         PeerConfig { heartbeat: Duration::from_millis(20), idle_timeout: Duration::from_millis(200) }
+    }
+
+    #[test]
+    fn only_windows_reliable_inputs_are_timed() {
+        assert_eq!(matches!(Delivery::Ordered.at_enqueue(MessageKind::Input), Delivery::ReliableInput(_)), cfg!(windows));
+        for kind in [MessageKind::ReleaseInput, MessageKind::InputStatus, MessageKind::Ping, MessageKind::Video, MessageKind::SessionMicrophone] {
+            assert!(matches!(Delivery::Ordered.at_enqueue(kind), Delivery::Ordered));
+        }
+        assert!(matches!(Delivery::Realtime(Box::new(|| true)).at_enqueue(MessageKind::Input), Delivery::Realtime(_)));
+        assert!(matches!(Delivery::PacedVideo(12).at_enqueue(MessageKind::MediaFrame), Delivery::PacedVideo(12)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_input_reports_separate_queue_and_write_times_only_for_completed_writes() {
+        let (mut writer, mut reader) = tokio::io::duplex(2);
+        let mut stats = InputSendStats::default();
+        assert!(stats.take_report().is_none());
+        let queued = Instant::now();
+        tokio::time::advance(Duration::from_millis(4)).await;
+        let read = async {
+            tokio::time::advance(Duration::from_millis(6)).await;
+            let mut bytes = [0; 3];
+            reader.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, [1, 2, 3]);
+        };
+        let (written, ()) = tokio::join!(biased; stats.write(&mut writer, &[1, 2, 3], queued), read);
+        written.unwrap();
+        let queued = Instant::now();
+        tokio::time::advance(Duration::from_millis(2)).await;
+        stats.write(&mut writer, &[4], queued).await.unwrap();
+        assert_eq!(reader.read_u8().await.unwrap(), 4);
+        drop(reader);
+        assert!(stats.write(&mut writer, &[5], Instant::now()).await.is_err());
+        assert_eq!(
+            stats.take_report().as_deref(),
+            Some("viewer input send stats count=2 queue_avg_ms=3.000 queue_peak_ms=4.000 write_avg_ms=3.000 write_peak_ms=6.000")
+        );
+        assert!(stats.take_report().is_none());
     }
 
     #[tokio::test]

@@ -48,6 +48,7 @@ const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING_DESKTOP_ACTIONS: usize = 8;
 const TOOL_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+const PAUSE_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 /// A host that does not confirm a quality change in this time has stopped responding.
 const SETTINGS_REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
@@ -421,7 +422,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_window: Option<DisplayWindow>,
     display_window_confirmed: bool,
     pending_settings: Option<SettingsRequest>,
-    pending_pause: Option<Uuid>,
+    pending_pause: Option<(Uuid, Instant)>,
     tracks_tool_replies: bool,
     tracks_desktop_action_replies: bool,
     pending_type_text: Option<(Uuid, Instant)>,
@@ -546,6 +547,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             .and_then(CollaborationReceiver::next_expiry)
             .map(|ms| session.mobile_collaboration_started + Duration::from_millis(ms));
         let settings_by = session.pending_settings.as_ref().map(|request| request.sent + SETTINGS_REPLY_TIMEOUT);
+        let pause_by = session.pending_pause.map(|(_, deadline)| deadline);
         let media_by = session.media.as_ref().and_then(ViewerMedia::deadline);
         let quality_by = session.adaptive.as_ref().and_then(AdaptiveQuality::deadline);
         let cursor_by = session.pending_cursor.map(|(_, deadline)| deadline);
@@ -637,6 +639,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             }
             _ = tokio::time::sleep_until(settings_by.unwrap_or(hello_by)), if settings_by.is_some() => {
                 Err(DeskError::Network("画质调整超过 25 秒未确认".to_string()))
+            }
+            _ = tokio::time::sleep_until(pause_by.unwrap_or(hello_by)), if pause_by.is_some() => {
+                Err(DeskError::Network("暂停或恢复画面超时，需要重新连接".into()))
             }
             _ = tokio::time::sleep_until(media_by.unwrap_or(hello_by)), if media_by.is_some() => {
                 session.update_media(|media| media.tick(Instant::now()))
@@ -1080,7 +1085,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::SessionPauseResult if hello.session_pause == Some(true) => {
                 let result: SessionPauseResult = message.read_json()?;
-                if self.pending_pause == Some(result.id) {
+                if self.pending_pause.is_some_and(|(id, _)| id == result.id) {
                     self.pending_pause = None;
                     self.paused = result.paused;
                     self.sync_collaboration();
@@ -1935,7 +1940,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 let request = SessionPauseRequest { id: Uuid::new_v4(), paused, keep_input: None };
                 self.cancel_input_replies(false)?;
-                self.pending_pause = Some(request.id);
+                self.pending_pause = Some((request.id, Instant::now() + PAUSE_REPLY_TIMEOUT));
                 self.peer.send(&Message::json(MessageKind::SessionPauseRequest, &request)?)
             }
             ViewerCommand::TypeText { text, submit_return } => {
@@ -3059,6 +3064,58 @@ mod tests {
         };
         let (end, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(session, exchange) }).await.unwrap();
         assert!(end.local_stop);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pause_and_resume_require_a_matching_reply_even_while_heartbeats_continue() {
+        for missing in [Some(true), Some(false), None] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut from_viewer) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let (notices, mut events) = mpsc::unbounded_channel();
+            let mut observer = Observer(notices, true);
+            let quality = StreamSettings::new(1920, 30, 8);
+            let session = run(viewer, incoming, &mut observer, quality, commands, acks);
+            let exchange = async {
+                let hello = serde_json::json!({"version":1,"name":"host","width":1280,"height":720,"settings":quality,"canControl":true,"sessionPause":true});
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Connected { session_pause: true, .. }));
+                let press = || input.send(ViewerCommand::Input(RemoteInput::new(crate::messages::InputKind::KeyDown))).unwrap();
+                for paused in [true, false] {
+                    input.send(ViewerCommand::Pause(paused)).unwrap();
+                    let message = next(&mut from_viewer).await;
+                    assert_eq!(message.kind, MessageKind::SessionPauseRequest);
+                    let request: SessionPauseRequest = message.read_json().unwrap();
+                    assert_eq!(request.paused, paused);
+                    let wrong = missing == Some(paused);
+                    let result = SessionPauseResult { id: if wrong { Uuid::new_v4() } else { request.id }, paused, error: None };
+                    host.send(&Message::json(MessageKind::SessionPauseResult, &result).unwrap()).unwrap();
+                    if wrong {
+                        tokio::time::sleep(PAUSE_REPLY_TIMEOUT - Duration::from_secs(1)).await;
+                        press();
+                        input.send(ViewerCommand::Pause(!paused)).unwrap();
+                        input.send(ViewerCommand::ReleaseInput).unwrap();
+                        assert_eq!(next(&mut from_viewer).await.kind, MessageKind::ReleaseInput);
+                        return;
+                    }
+                    while !matches!(events.recv().await.unwrap(), ViewerEvent::Paused { paused: current, error: None } if current == paused) {}
+                }
+                tokio::time::sleep(PAUSE_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+                press();
+                assert_eq!(next(&mut from_viewer).await.kind, MessageKind::Input);
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let (end, ()) = tokio::time::timeout(Duration::from_secs(25), async { tokio::join!(session, exchange) }).await.unwrap();
+            if missing.is_some() {
+                assert!(end.reason.contains("暂停或恢复画面超时"), "{}", end.reason);
+                assert!(end.should_retry(true));
+                assert!(!end.should_retry(false));
+            } else {
+                assert!(end.local_stop);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

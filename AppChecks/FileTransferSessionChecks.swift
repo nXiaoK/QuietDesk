@@ -176,7 +176,10 @@ struct FileTransferSessionChecks {
         mappedTarget.recoveryOwner = "test-account-a"
         let mappingID = mappingManager.open(mappedTarget, deviceID: nil, traffic: traffic, folder: documents)
         guard let mappingSession = mappingManager.session(mappingID) else { throw DeskError.invalid("Missing mapping session") }
-        try await until("Mapping session did not connect") { mappingSession.connection.ready }
+        try await until("Mapping session did not load the remote root") {
+            mappingSession.connection.ready && mappingSession.remote.listing?.isVirtualRoot == true &&
+                !mappingSession.remote.busy
+        }
         mappingSession.navigate(.remote, to: remote.path)
         try await until("Mapping path did not open") { mappingSession.remote.path == remote.path && !mappingSession.remote.busy }
         mappingSession.saveMapping()

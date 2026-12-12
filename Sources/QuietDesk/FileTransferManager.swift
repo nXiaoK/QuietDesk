@@ -362,10 +362,11 @@ final class FileTransferManager: ObservableObject {
         return saved.first { !$0.distribution && $0.target == identity && $0.owner == target.recoveryOwner && $0.folder == folder }?.mapping
     }
 
-    func restore(_ entry: FileTransferHistoryEntry, target: FileTransferTarget, deviceID: UUID?,
+    func restore(_ requested: FileTransferHistoryEntry, target: FileTransferTarget, deviceID: UUID?,
                  traffic: PortMappingTraffic) -> UUID? {
-        guard entry.target == target.recoveryIdentity, entry.owner == target.recoveryOwner,
-              history.contains(where: { $0.id == entry.id }) else { return nil }
+        guard requested.target == target.recoveryIdentity, requested.owner == target.recoveryOwner,
+              let entry = history.first(where: { $0.id == requested.id }),
+              entry.target == requested.target, entry.owner == requested.owner else { return nil }
         let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
             localScope: entry.folder.map(FileTransferAccessScope.directoryOnly) ?? .userAndVolumes,
             initialLocalPath: entry.folder?.path,

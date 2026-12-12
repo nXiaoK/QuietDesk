@@ -632,8 +632,17 @@ final class DeskModels: ObservableObject {
     }
 
     func reviewFileTransfer(_ entry: FileTransferHistoryEntry) -> UUID? {
-        let target = arrangedConnections.lazy.compactMap { try? self.viewer.fileTransferTarget(for: $0, recovering: true) }
-            .first { $0.recoveryIdentity == entry.target && $0.recoveryOwner == entry.owner }
+        let target: FileTransferTarget?
+        if let owner = entry.owner {
+            guard owner == services.account.fileTransferHistoryOwner,
+                  let peer = services.account.snapshot?.devices.first(where: { !$0.isSelf && $0.uuid.uuidString == entry.target }) else {
+                return nil
+            }
+            target = try? viewer.fileTransferTarget(for: peer, recovering: true)
+        } else {
+            target = arrangedConnections.lazy.compactMap { try? self.viewer.fileTransferTarget(for: $0, recovering: true) }
+                .first { $0.recoveryIdentity == entry.target && $0.recoveryOwner == nil }
+        }
         guard let target else { return nil }
         return fileTransfers.restore(entry, target: target, deviceID: services.trafficHistoryStore.localDeviceID,
                                      traffic: services.fileTransferTraffic)

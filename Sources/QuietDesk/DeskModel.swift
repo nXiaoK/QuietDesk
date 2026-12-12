@@ -5078,16 +5078,16 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func accountFileTarget(_ destination: AccountLaunchTarget, cached: AccountRouteRunner.Cache? = nil, recovering: Bool = false) -> FileTransferTarget {
         let identities = Set([destination.peer?.uuid.uuidString, destination.recordID?.uuidString].compactMap { $0 })
-        let cache = cached ?? services.allModels.compactMap(\.accountAttempt).first {
+        let cache = recovering ? nil : (cached ?? services.allModels.compactMap(\.accountAttempt).first {
             $0.destination.peer?.uuid == destination.peer?.uuid && $0.destination.matches(services.account.snapshot)
                 && $0.cache?.credential.scope == .full
-        }?.cache
+        }?.cache)
         let owner = FileTransferTarget.accountOwner(server: destination.serverURL, account: destination.accountID,
                                                     installation: destination.installationID)
         return FileTransferTarget(identities: identities, title: destination.name,
                                   recoveryIdentity: destination.peer?.uuid.uuidString, recoveryOwner: owner) { [weak self] in
             guard let self else { throw DeskError.invalid("连接配置不可用") }
-            return [self.accountToolCandidate(destination, cached: recovering ? nil : cache)]
+            return [self.accountToolCandidate(destination, cached: cache)]
         }
     }
 
@@ -5162,8 +5162,8 @@ final class DeskModel: ObservableObject, Identifiable {
         return key.approvedConnectionID == nil || key.scope == .full
     }
 
-    func fileTransferTarget(for peer: AccountPeerState) throws -> FileTransferTarget {
-        accountFileTarget(try accountDestination(for: peer))
+    func fileTransferTarget(for peer: AccountPeerState, recovering: Bool = false) throws -> FileTransferTarget {
+        accountFileTarget(try accountDestination(for: peer), recovering: recovering)
     }
 
     func fileTransferTarget(for record: ConnectionRecord, enteredKey: PairingKey? = nil, recovering: Bool = false) throws -> FileTransferTarget {

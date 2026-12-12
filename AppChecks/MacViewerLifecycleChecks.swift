@@ -28,11 +28,13 @@ private struct MacViewerLifecycleChecks {
         let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://viewer.invalid"),
             account: .init(id: UUID(), username: "fixture", displayName: "Synthetic Account"),
             device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [peer], relayConfigs: [node])
+        try seedTransferHistory(snapshot, peer: peer)
         let services = DeskServices(account: AccountModel(bridge: OfflineBridge(), remembersConfiguration: false,
                                                           snapshot: snapshot))
         let models = DeskModels(services: services)
         try checkDisplayRetry(models, peer: peer)
         try checkTransportPreferences(models, peer: peer, endpoint: node.endpoint())
+        try checkFileReview(models, peer: peer)
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {
@@ -143,5 +145,46 @@ private struct MacViewerLifecycleChecks {
                     && UserDefaults.standard.string(forKey: "relayPeerAssist") == oldAssist && hub.mediaTCPOnly,
                     "Selecting a benchmark route rewrote the form or global transport defaults")
         print("PASS shared transport settings, pending retry cancellation, session snapshots, restart and benchmark overrides")
+    }
+
+    private static func seedTransferHistory(_ snapshot: AccountStateSnapshot, peer: AccountPeerState) throws {
+        guard let account = snapshot.account else { throw DeskError.invalid("Missing fixture account") }
+        let folder = URL.applicationSupportDirectory.appending(path: AppDataLocation.folderName(), directoryHint: .isDirectory)
+            .appending(path: "FileCenter", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let item = FileTransferTaskItem(direction: .download, name: "synthetic.bin", isDirectory: false,
+            sourcePath: "/synthetic.bin", destinationDirectory: folder.path,
+            destinationPath: folder.appending(path: "synthetic.bin").path, totalBytes: 1024, state: .interrupted)
+        func entry(server: String = snapshot.server.url, accountID: UUID = account.id,
+                   installation: UUID = snapshot.device.uuid, deviceID: UUID = peer.uuid) -> FileTransferHistoryEntry {
+            .init(id: UUID(), target: deviceID.uuidString,
+                  owner: FileTransferTarget.accountOwner(server: server, account: accountID, installation: installation),
+                  title: "Synthetic", folder: folder, distribution: false, destination: nil, mapping: nil,
+                  tasks: [item], checkpoints: [:])
+        }
+        let entries = [entry(), entry(server: "https://other.invalid"), entry(accountID: UUID()),
+                       entry(installation: UUID()), entry(deviceID: UUID())]
+        try JSONEncoder().encode(entries).write(to: folder.appending(path: "History.json"))
+    }
+
+    private static func checkFileReview(_ models: DeskModels, peer: AccountPeerState) throws {
+        let manager = models.fileTransfers
+        guard models.arrangedConnections.isEmpty, manager.history.count == 5, let entry = manager.history.first else {
+            throw DeskError.invalid("Missing isolated directory-only transfer history")
+        }
+        for mismatch in manager.history.dropFirst() {
+            try require(models.reviewFileTransfer(mismatch) == nil, "Accepted changed account, server, installation or device")
+        }
+        try require(manager.sessions.isEmpty && manager.history.count == 5, "Failed review consumed history")
+        var stale = entry
+        stale.tasks = []
+        guard let reviewed = models.reviewFileTransfer(stale), reviewed == entry.id,
+              let session = manager.session(reviewed), case .disconnected = session.connection else {
+            throw DeskError.invalid("Directory-only review failed or opened a connection")
+        }
+        try require(session.target.recoveryIdentity == peer.uuid.uuidString && session.target.recoveryOwner == entry.owner
+                    && session.tasks.first?.state == .interrupted && models.reviewFileTransfer(entry) == nil,
+                    "Review changed the target, started a transfer or consumed the entry twice")
+        print("PASS directory-only transfer review, account/server/installation/device mismatch and explicit resume gate")
     }
 }

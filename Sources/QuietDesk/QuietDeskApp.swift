@@ -1363,23 +1363,26 @@ struct DeskView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             } else if model.connected && model.sessionInputSuspended {
+                let pause = model.sessionPausePresentation
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
                         Image(systemName: model.sessionResumingFromIdle ? "arrow.triangle.2.circlepath" : "pause.circle")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(DeskPalette.secondary)
-                        Text(QuietDeskText.text(model.sessionResumingFromIdle ? "正在恢复连接画面…" : "空闲暂停"))
+                        Text(QuietDeskText.text(pause.title))
                             .font(.system(size: 18, weight: .semibold))
                     }
-                    Text(model.sessionPauseStatus.isEmpty ? "窗口离开前台已满 10 分钟，已暂停画面与自动剪贴板。" : model.sessionPauseStatus)
+                    Text(pause.detail)
                         .font(.system(size: 13))
                         .foregroundStyle(DeskPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("加密连接保持，暂不发送键鼠；返回窗口后继续连接，首次操作不会发往旧画面。")
-                        .font(.caption)
-                        .foregroundStyle(DeskPalette.muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !model.sessionPauseWorking {
+                    if model.viewerMayViewVideo {
+                        Text("加密连接保持，暂不发送键鼠；返回窗口后继续连接，首次操作不会发往旧画面。")
+                            .font(.caption)
+                            .foregroundStyle(DeskPalette.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if pause.canResume {
                         HStack {
                             Spacer()
                             Button("恢复画面") { model.resumeSession() }
@@ -2040,7 +2043,7 @@ struct DeskView: View {
         if model.relativeMouseCaptured { return "相对鼠标锁定" }
         if model.connected {
             if model.sessionInputSuspended {
-                return QuietDeskText.text(model.sessionResumingFromIdle ? "正在恢复连接画面…" : "空闲暂停")
+                return QuietDeskText.text(model.sessionPausePresentation.title)
             }
             if model.controlling { return "控制中" }
             return model.effectiveViewerCanControl ? "已释放控制" : "仅观看"

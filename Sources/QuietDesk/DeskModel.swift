@@ -751,6 +751,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var sessionPauseWorking = false
     @Published private(set) var sessionPauseStatus = ""
     var sessionResumingFromIdle: Bool { mode == .viewer && pauseTransmission.isResuming }
+    var sessionPausePresentation: (title: String, detail: String, canResume: Bool) {
+        pauseTransmission.viewerPausePresentation(mayView: viewerMayViewVideo, status: sessionPauseStatus)
+    }
     @Published private(set) var managedIdleLocked = false
     @Published private(set) var managedIdleAwaitingFrame = false
     var managedIdleCanvasCovered: Bool { managedIdleLocked || managedIdleAwaitingFrame }
@@ -6224,7 +6227,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard pauseTransmission.leaveUnavailableInputOnly(available: available) else { return }
         controlResumption.cancel()
         viewerSession.restoreCanvasFocusAfterIdle = false
-        sessionPauseStatus = viewerMayViewVideo ? "正在恢复画面…" : "正在等待共享端恢复观看权限"
+        sessionPauseStatus = "正在恢复画面…"
         publishSessionPause()
         sendNextSessionPause()
     }
@@ -8523,7 +8526,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     idlePolicy.synchronize(paused: result.paused, now: SessionClock.now)
                 }
             } else {
-                sessionPauseStatus = pauseTransmission.inputOnly ? "" : result.paused ? "空闲暂停 · 加密会话仍保持" : "正在等待恢复后的新画面…"
+                sessionPauseStatus = pauseTransmission.viewerAcknowledgedPauseStatus
             }
             publishSessionPause()
             sendNextSessionPause()

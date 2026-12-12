@@ -315,6 +315,20 @@ final class HostSession {
 }
 
 extension SessionPauseTransmission {
+    var viewerAcknowledgedPauseStatus: String {
+        if inputOnly { return "" }
+        if desiredPaused { return "空闲暂停 · 加密会话仍保持" }
+        if freshFrameToken != nil { return "正在等待恢复后的新画面…" }
+        return isResuming ? "正在恢复画面…" : ""
+    }
+
+    func viewerPausePresentation(mayView: Bool, status: String) -> (title: String, detail: String, canResume: Bool) {
+        guard mayView else { return ("等待观看权限", "正在等待共享端恢复观看权限", false) }
+        let title = isResuming ? "正在恢复连接画面…" : "空闲暂停"
+        let detail = status.isEmpty ? "窗口离开前台已满 10 分钟，已暂停画面与自动剪贴板。" : status
+        return (title, detail, pending == nil && freshFrameToken == nil && !isResuming)
+    }
+
     mutating func leaveUnavailableInputOnly(available: Bool) -> Bool {
         guard inputOnly, !available else { return false }
         choose(paused: false)

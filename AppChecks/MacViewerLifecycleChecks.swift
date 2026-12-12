@@ -55,18 +55,27 @@ private struct MacViewerLifecycleChecks {
             if awaitingPause {
                 try require(state.nextViewerRequest(mayView: true) == nil && state.receive(result), "Overlapping resume")
             }
+            let status = state.viewerAcknowledgedPauseStatus
+            let blocked = state.viewerPausePresentation(mayView: false, status: status)
+            let restoring = state.viewerPausePresentation(mayView: true, status: status)
+            try require(blocked.title == "等待观看权限" && blocked.detail.contains("观看权限") && !blocked.canResume
+                        && restoring.detail == "正在恢复画面…" && !restoring.canResume,
+                        "Late pause acknowledgement replaced view withdrawal or resume with an idle notice")
             try require(state.nextViewerRequest(mayView: false) == nil, "Resumed without view permission")
             guard let resume = state.nextViewerRequest(mayView: true), !resume.paused, resume.keepInput == nil else {
                 throw DeskError.invalid("Lost resume after input withdrawal")
             }
             try require(!state.receive(result) && state.receive(.init(id: resume.id, paused: false)), "Stale pause accepted")
             guard let token = state.freshFrameToken, state.inputSuspended else { throw DeskError.invalid("Missing frame gate") }
+            try require(state.viewerAcknowledgedPauseStatus == "正在等待恢复后的新画面…", "Missing fresh-frame notice")
             try require(!state.decodedFreshFrame(token: UUID()) && state.decodedFreshFrame(token: token)
                         && !state.inputSuspended && !state.inputOnly, "Resume did not wait for the matching frame")
         }
         var idle = SessionPauseTransmission(paused: true)
         try require(!idle.leaveUnavailableInputOnly(available: false) && idle.desiredPaused, "Idle pause changed")
-        print("PASS input-only control withdrawal, pending acknowledgement, view return and fresh-frame gate")
+        let notice = idle.viewerPausePresentation(mayView: true, status: idle.viewerAcknowledgedPauseStatus)
+        try require(notice.title == "空闲暂停" && notice.canResume, "A true idle pause lost its resume action")
+        print("PASS input-only withdrawal, late acknowledgement, permission notices, idle action and fresh-frame gate")
     }
 
     private static func checkDisplayRetry(_ models: DeskModels, peer: AccountPeerState) throws {

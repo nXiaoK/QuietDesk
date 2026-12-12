@@ -4373,11 +4373,11 @@ impl WindowState {
         main.hide_legacy_controls();
         let snapshot = main.webview_snapshot();
         if let Ok(encoded) = serde_json::to_string(&snapshot) {
-            let mut last = self.last_webview_json.borrow_mut();
-            if force || *last != encoded {
-                *last = encoded;
-                webview.post_json(&snapshot);
+            if !force && *self.last_webview_json.borrow() == encoded {
+                return;
             }
+            self.last_webview_json.replace(encoded);
+            webview.post_json(&snapshot);
         }
     }
 }

@@ -115,24 +115,22 @@ impl WebViewHost {
     }
 
     pub fn resize(&self, hwnd: HWND) {
-        let borrow = self.active.borrow();
-        let Some(active) = borrow.as_ref() else {
+        let Some(controller) = self.active.borrow().as_ref().map(|active| active.controller.clone()) else {
             return;
         };
         let mut rect = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
-            let _ = unsafe { active.controller.SetBounds(rect) };
+            let _ = unsafe { controller.SetBounds(rect) };
         }
     }
 
     pub fn post_json(&self, value: &serde_json::Value) {
-        let borrow = self.active.borrow();
-        let Some(active) = borrow.as_ref() else {
+        let Some(webview) = self.active.borrow().as_ref().map(|active| active.webview.clone()) else {
             return;
         };
         if let Ok(json) = serde_json::to_string(value) {
             let w = wide(&json);
-            let _ = unsafe { active.webview.PostWebMessageAsJson(PCWSTR(w.as_ptr())) };
+            let _ = unsafe { webview.PostWebMessageAsJson(PCWSTR(w.as_ptr())) };
         }
     }
 
@@ -144,7 +142,7 @@ impl WebViewHost {
     }
 
     pub fn close(&self) {
-        if let Some(active) = self.active.borrow_mut().take() {
+        if let Some(active) = self.active.take() {
             let _ = unsafe { active.controller.Close() };
         }
     }

@@ -72,7 +72,7 @@ public final class Peer {
     /// Takes over the raw byte stream on listeners that route approval or account exchanges.
     public var onUnsecuredReady: ((NWConnection) -> Void)?
     public var onMessage: ((Message) -> Void)?
-    public var onMessageHandled: ((Message, @escaping () -> Void) -> Void)?
+    public var onMessageHandled: ((Message, @escaping @Sendable () -> Void) -> Void)?
     public var onClose: ((String) -> Void)?
     /// Lifecycle cleanup for the owner of the accepted connection, independent of its channel handlers.
     public var onTransportClosed: (() -> Void)?
@@ -547,17 +547,15 @@ public final class Peer {
                                 self.waitingForMessage = true
                                 let handlingStartedAt = self.diagnostics?.start()
                                 let kind = message.kind
-                                handle(message) { [weak self] in
-                                    guard let self else { return }
-                                    self.queue.async { [weak self] in
-                                        guard let self, !self.closed, self.waitingForMessage,
-                                              self.deliverySequence == sequence else { return }
-                                        self.diagnostics?.record(.messageHandler, since: handlingStartedAt, kind: kind, identifier: identifier)
-                                        self.waitingForMessage = false
-                                        if self.isMapping || self.isFileTransfer { self.lastReceived = SessionClock.uptime }
-                                        self.receiveHeader()
-                                    }
+                                let resume: @Sendable () -> Void = { [weak self] in
+                                    guard let self, !self.closed, self.waitingForMessage,
+                                          self.deliverySequence == sequence else { return }
+                                    self.diagnostics?.record(.messageHandler, since: handlingStartedAt, kind: kind, identifier: identifier)
+                                    self.waitingForMessage = false
+                                    if self.isMapping || self.isFileTransfer { self.lastReceived = SessionClock.uptime }
+                                    self.receiveHeader()
                                 }
+                                handle(message) { [queue = self.queue] in queue.async(execute: resume) }
                                 return
                             }
                             self.onMessage?(message)

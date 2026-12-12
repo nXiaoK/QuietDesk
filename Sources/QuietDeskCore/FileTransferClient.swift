@@ -61,6 +61,8 @@ public actor FileTransferClient {
         let direction: Direction
         let reply: CheckedContinuation<FileTransferResult, Error>
         let progress: @Sendable (FileTransferProgress) -> Void
+        let monitorID = UUID()
+        var monitorTask: Task<Void, Never>?
         var sender: TransferFileSender?
         var resumeOffset: UInt64?
         var stoppedBy: Error?
@@ -295,17 +297,17 @@ public actor FileTransferClient {
             let transfer = Active(id: id, direction: direction, reply: continuation, progress: progress)
             active = transfer
             peer.send(begin)
-            Task { [weak self, weak transfer] in
+            transfer.monitorTask = Task { [weak self, monitorID = transfer.monitorID] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(15))
-                    guard let transfer, await self?.monitor(transfer) == true else { return }
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard await self?.monitor(monitorID) == true else { return }
                 }
             }
         }
     }
 
-    private func monitor(_ transfer: Active) -> Bool {
-        guard active === transfer else { return false }
+    private func monitor(_ monitorID: UUID) -> Bool {
+        guard let transfer = active, transfer.monitorID == monitorID else { return false }
         guard SessionClock.uptime - transfer.lastActivity < 45 else {
             disconnect(.disconnected("等待文件传输数据超时", mayTryAlternateRoute: true))
             return false
@@ -313,7 +315,7 @@ public actor FileTransferClient {
         return true
     }
 
-    private func consume(_ message: Message, processed: @escaping () -> Void) {
+    private func consume(_ message: Message, processed: @Sendable () -> Void) {
         guard disconnectError == nil else { return }
         do {
             if message.kind == .fileData {
@@ -490,11 +492,9 @@ public actor FileTransferClient {
                 guard !sender.pacingPending else { return }
                 sender.pacingPending = true
                 let chunk = min(sender.available, traffic.fileChunkBytes)
-                traffic.submit(owner: sender.pacingID, bytes: chunk, incoming: false) { [weak self, weak active, weak sender] in
-                    Task {
-                        guard let active, let sender else { return }
-                        await self?.pacedSend(active, sender: sender, maximumBytes: chunk)
-                    }
+                let pacingID = sender.pacingID
+                traffic.submit(owner: pacingID, bytes: chunk, incoming: false) { @Sendable [weak self] in
+                    Task { await self?.pacedSend(pacingID: pacingID, maximumBytes: chunk) }
                 }
             } else {
                 while sender.available > 0 { peer.send(try sender.nextMessage()) }
@@ -502,8 +502,9 @@ public actor FileTransferClient {
         } catch { beginStop(active, delete: false, error: error) }
     }
 
-    private func pacedSend(_ transfer: Active, sender: TransferFileSender, maximumBytes: Int) {
-        guard active === transfer, transfer.stoppedBy == nil else { return }
+    private func pacedSend(pacingID: UUID, maximumBytes: Int) {
+        guard let transfer = active, transfer.stoppedBy == nil, let sender = transfer.sender,
+              sender.pacingID == pacingID, sender.pacingPending else { return }
         sender.pacingPending = false
         do {
             peer.send(try sender.nextMessage(maximumBytes: maximumBytes))
@@ -537,6 +538,7 @@ public actor FileTransferClient {
     }
 
     private func finish(_ transfer: Active, result: Result<FileTransferResult, Error>, stopError: Error? = nil) {
+        transfer.monitorTask?.cancel()
         if let sender = transfer.sender { traffic?.cancel(owner: sender.pacingID) }
         active = nil
         transfer.reply.resume(with: result)

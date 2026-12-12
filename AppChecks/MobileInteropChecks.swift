@@ -1320,6 +1320,17 @@ private func checkSceneRecovery() throws {
     try require(!viewer.effectiveCanControl, "Background viewer accepted input on a legacy host")
     viewer.setSceneBackgrounded(false)
     try require(viewer.effectiveCanControl && replacement.state.get().pauseRequests.isEmpty, "Legacy host required a pause acknowledgement")
+    replacement.stop()
+    try waitUntil("foreground disconnect") { if case .reconnecting = viewer.phase { return true }; return false }
+    viewer.setSceneBackgrounded(true)
+    let finalHost = try SyntheticMacHost(key: key, packets: packets, preferredPort: original.port, hostDeviceID: original.hostDeviceID)
+    defer { finalHost.stop() }
+    finalHost.state.update { $0.holdVideo = true }
+    viewer.setSceneBackgrounded(false)
+    try waitUntil("foreground retry handshake") { viewer.phase == .connected }
+    try require(viewer.isResuming && !viewer.effectiveCanControl, "Foreground disconnect allowed input before a replacement frame")
+    finalHost.state.update { $0.holdVideo = false }
+    try waitUntil("late backgrounding also restores control") { viewer.effectiveCanControl && !viewer.isResuming }
     print("PASS iOS serializes scene requests, ignores stale responses and recovers after a paused disconnect")
 }
 

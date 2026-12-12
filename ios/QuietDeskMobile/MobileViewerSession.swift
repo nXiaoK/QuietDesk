@@ -2607,7 +2607,7 @@ public final class MobileViewerSession: ObservableObject {
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
         textTransmission.cancel()
-        if phase == .connected && (isBackgrounded || pauseTransmission.inputSuspended) { needsReconnectFrame = true }
+        if phase == .connected { needsReconnectFrame = true }
         pauseDeadline?.cancel()
         pauseDeadline = nil
         pauseTransmission = SessionPauseTransmission()

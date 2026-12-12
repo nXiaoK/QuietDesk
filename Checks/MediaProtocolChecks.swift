@@ -869,6 +869,76 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try rejects { _ = try MediaFrameParity.make(header: large.header, frameBytes: largeParts[0].frameBytes, fragments: largeParts) }
     }
 
+    run("Only matched receipts on an unrepaired head frame measure decoder backlog; all credits still require a decode") {
+        let time = MediaCheckClock()
+        let cache = try MediaRetransmissionCache(stream: stream, limits: MediaBufferLimits(maximumFrames: 6), clock: { time.now })
+        let opening = try frame(1, idr: true, sequence: 1)
+        _ = try cache.insert(opening, deadline: 1)
+        _ = cache.handle(try MediaFeedback(kind: .reassembled, header: opening.header), estimatedRoundTrip: 0.005)
+        try require(cache.decodeBacklog(for: opening.header) == nil, "Startup IDR counted as decoder pressure")
+        _ = cache.handle(try MediaFeedback(kind: .decoded, header: opening.header), estimatedRoundTrip: 0.005)
+        for id in UInt64(2)...7 {
+            let predicted = try frame(id, sequence: UInt32(id))
+            _ = try cache.insert(predicted, deadline: 1)
+            if id == 7 {
+                let nack = try MediaFeedback(kind: .nack, header: predicted.header, missingRanges: [.init(first: 0, count: 1)])
+                _ = cache.handle(nack, estimatedRoundTrip: 0.005)
+            }
+            _ = cache.handle(try MediaFeedback(kind: .reassembled, header: predicted.header), estimatedRoundTrip: 0.005)
+        }
+        let second = try frame(2).header
+        time.now = 0.08
+        _ = cache.handle(try MediaFeedback(kind: .reassembled, header: second), estimatedRoundTrip: 0.005)
+        time.now = 0.12
+        let backlog = cache.decodeBacklog(for: second)
+        try require(backlog?.delay == 0.12 && backlog?.depth == 6 && cache.pendingFrameCount == 6,
+                    "Duplicate reassembly erased delay or released a frame")
+        let third = try frame(3).header
+        let stale = try frame(2, stream: nextStream).header
+        try require(cache.decodeBacklog(for: third) == nil && cache.decodeBacklog(for: stale) == nil,
+                    "Cumulative or stale feedback contaminated the sample")
+        let receipt = try MediaFeedback(kind: .decoded, header: frame(6).header)
+        let events = cache.handle(receipt, estimatedRoundTrip: 0.005)
+        try require(terminal(events) == [2, 3, 4, 5, 6] && cache.pendingFrameCount == 1, "Cumulative ACK changed credit release order")
+        try require(cache.decodeBacklog(for: receipt.header) == nil && cache.handle(receipt, estimatedRoundTrip: 0.005).isEmpty,
+                    "A repeated decode ACK was counted twice")
+        let repaired = try frame(7).header
+        try require(cache.decodeBacklog(for: repaired) == nil, "A repaired frame counted as decoder pressure")
+    }
+
+    run("Decoder pressure requires sustained late, slow receipts and recovers on healthy output or stalled progress") {
+        try require(MediaDecodeWindow.allows(roundTrip: 0.020, lastPongAt: 2, at: 2.4), "A fresh low RTT was ignored")
+        try require(!MediaDecodeWindow.allows(roundTrip: nil, lastPongAt: 2, at: 2.4)
+                    && !MediaDecodeWindow.allows(roundTrip: 0.021, lastPongAt: 2, at: 2.4)
+                    && !MediaDecodeWindow.allows(roundTrip: 0.005, lastPongAt: 2, at: 2.5)
+                    && !MediaDecodeWindow.allows(roundTrip: 0.005, lastPongAt: 0, at: 0.1),
+                    "Missing, stale or high RTT allowed a reduced window")
+        var window = MediaDecodeWindow()
+        var now: TimeInterval = 0
+        func samples(_ count: Int, delay: TimeInterval, depth: Int, interval: TimeInterval) {
+            for _ in 0..<count {
+                now += interval
+                window.observe(delay: delay, depth: depth, framesPerSecond: 60, at: now)
+            }
+        }
+        samples(10, delay: 0.1, depth: 1, interval: 0.10)
+        samples(10, delay: 0.1, depth: 6, interval: 1.0 / 60)
+        samples(3, delay: 0.2, depth: 6, interval: 0.045)
+        try require(!window.limited, "Sparse frames, full-rate playback or brief stalls reduced credits")
+        samples(1, delay: 0.2, depth: 6, interval: 0.045)
+        try require(window.limited, "A six-deep, 22 fps decoder queue did not reduce capture credits")
+        samples(11, delay: 0.012, depth: 1, interval: 0.017)
+        try require(window.limited, "Transient good frames removed the limit early")
+        samples(1, delay: 0.012, depth: 1, interval: 0.017)
+        try require(!window.limited, "Recovered playback did not restore the normal window")
+        samples(5, delay: 0.2, depth: 6, interval: 0.045)
+        try require(!window.expire(at: now + 0.1, outstanding: 3) && window.limited, "A normal decoder pause removed the limit")
+        now += 0.16
+        try require(window.expire(at: now, outstanding: 3) && !window.limited, "A buffering decoder could not reopen the window")
+        samples(12, delay: 0.2, depth: 6, interval: 0.045)
+        try require(!window.limited, "An incompatible decoder repeatedly stalled behind the reduced window")
+    }
+
     run("Dynamic BDP frame window scales with FPS and RTT up to 24 while preserving static default") {
         try require(MediaBufferLimits.receiveFrameWindow == 6 && MediaBufferLimits.maximumDynamicFrameWindow == 24,
                     "Baseline or dynamic ceiling changed unexpectedly")

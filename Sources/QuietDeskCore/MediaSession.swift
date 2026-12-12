@@ -213,6 +213,8 @@ public final class MediaSession: @unchecked Sendable {
     private var viewerAcceptsMarkedRepairs = false
     private var datagramInteractiveNegotiated = false
     private var dynamicFrameWindowNegotiated = false
+    private var decodeWindowEnabled = false
+    private var decodeWindow = MediaDecodeWindow()
     private var parityFECNegotiated = false
     private var blockFECNegotiated = false
     // Host only: the largest frame, in fragments, the viewer accepts block FEC shards for.
@@ -544,6 +546,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             let changed = self.settings != value
+            if value.framesPerSecond != self.settings.framesPerSecond { self.decodeWindow = MediaDecodeWindow() }
             self.settings = value
             if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
             self.videoPeer?.setVideoPacing(VideoSendPacing(megabits: value.megabits))
@@ -779,6 +782,9 @@ public final class MediaSession: @unchecked Sendable {
             peerAssistV1Negotiated = relayRoutingNegotiated && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
+            #if os(macOS)
+            decodeWindowEnabled = dynamicFrameWindowNegotiated && value.decodeWindowV1 == true
+            #endif
             parityFECNegotiated = value.parityFEC == true
             blockFECNegotiated = value.blockFEC == true
             fecFragmentLimit = value.fecFragmentLimit.map { min(BlockFECPlanner.maximumProtectedFrameFragments, max(2, $0)) }
@@ -1196,6 +1202,7 @@ public final class MediaSession: @unchecked Sendable {
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
         lastAnsweredChallengeAt = 0
         observedDeliveryRoundTrip = nil
+        if decodeWindowEnabled { refreshHostFrameWindow() }
         refreshInteractiveDatagramAvailability()
         udpJitter.reset()
         peer.onReady = { [weak self, weak peer] in
@@ -1525,10 +1532,17 @@ public final class MediaSession: @unchecked Sendable {
                                                         roundTripSeconds: effectiveRoundTripSeconds)
     }
 
+    private var canLimitDecodeWindow: Bool {
+        decodeWindowEnabled && active?.path == .udp && transaction == nil && !recoveryHold && !paused && !configurationSuspended
+            && udpVerified && hasMeasuredRoundTrip && !schedulingClock.hasRecentGap
+            && MediaDecodeWindow.allows(roundTrip: effectiveRoundTripSeconds, lastPongAt: lastPongAt, at: mediaTime)
+    }
+
     private func refreshHostFrameWindow(forceNotify: Bool = false) {
         guard side == .host, negotiated else { return }
         cache?.updateLimits(bufferLimits)
-        let target = effectiveHostReceiveWindow
+        if decodeWindowEnabled && !canLimitDecodeWindow { decodeWindow = MediaDecodeWindow() }
+        let target = decodeWindow.limited ? MediaBufferLimits.legacyFrameWindow : effectiveHostReceiveWindow
         if forceNotify || target != lastReportedReceiveWindow {
             lastReportedReceiveWindow = target
             onReceiveFrameWindow?(target)
@@ -1537,7 +1551,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private var bufferLimits: MediaBufferLimits {
         let maximumFrames: Int
-        if side == .viewer {
+        if side == .viewer || (decodeWindowEnabled && (transaction?.path ?? active?.path) == .udp) {
             maximumFrames = dynamicFrameWindowNegotiated
                 ? MediaBufferLimits.maximumDynamicFrameWindow : MediaBufferLimits.receiveFrameWindow
         } else {
@@ -1833,6 +1847,12 @@ public final class MediaSession: @unchecked Sendable {
            reassembledAtPeer.insert(feedback.header).inserted {
             discardQueued(feedback.header)
         }
+        if feedback.kind == .decoded, !viaControl, canLimitDecodeWindow,
+           let backlog = cache?.decodeBacklog(for: feedback.header) {
+            let wasLimited = decodeWindow.limited
+            decodeWindow.observe(delay: backlog.delay, depth: backlog.depth, framesPerSecond: settings.framesPerSecond, at: mediaTime)
+            if wasLimited != decodeWindow.limited { refreshHostFrameWindow() }
+        }
         handleSendEvents(cache?.handle(accepted, estimatedRoundTrip: udpDeliveryRoundTrip) ?? [])
     }
 
@@ -2115,6 +2135,10 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func clearDatagrams() {
+        if decodeWindowEnabled, !stopped {
+            decodeWindow = MediaDecodeWindow()
+            refreshHostFrameWindow()
+        }
         pacingGeneration &+= 1
         pacingTimer?.cancel(); pacingTimer = nil; pacingScheduled = false
         pollTimer?.cancel(); pollTimer = nil; pollScheduled = false
@@ -2249,6 +2273,10 @@ public final class MediaSession: @unchecked Sendable {
                 sampleDirectReduction = false
             }
         } else {
+            if decodeWindowEnabled, decodeWindow.expire(at: mediaTime, outstanding: cache?.pendingFrameCount ?? 0)
+                || (decodeWindow.limited && !canLimitDecodeWindow) {
+                refreshHostFrameWindow()
+            }
             handleSendEvents(cache?.expire() ?? [])
             sendTailProbes()
             if now - sampleStartedAt >= 1 {

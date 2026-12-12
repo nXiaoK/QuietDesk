@@ -363,6 +363,8 @@ pub struct MediaControl {
     pub datagram_interactive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_frame_window: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_window_v1: Option<bool>,
     #[serde(rename = "parityFEC", default, skip_serializing_if = "Option::is_none")]
     pub parity_fec: Option<bool>,
     #[serde(rename = "blockFEC", default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +431,7 @@ impl MediaControl {
             relay_routing: None,
             datagram_interactive: None,
             dynamic_frame_window: None,
+            decode_window_v1: None,
             parity_fec: None,
             block_fec: None,
             datagram_audio: None,
@@ -492,6 +495,7 @@ impl MediaControl {
             && (self.media_failure.is_none() || matches!(operation, Abort | Recover))
             && (negotiating || flags.iter().all(Option::is_none))
             && self.receive_frame_window.is_none_or(|window| operation == Request && window > 0)
+            && (self.decode_window_v1.is_none() || operation == Request && self.dynamic_frame_window == Some(true))
             && self.fec_fragment_limit.is_none_or(|limit| operation == Request && limit > 0)
             && (self.marked_repairs.is_none() || operation == Request)
             && (self.fast.is_none() || operation == Prepare)
@@ -1723,8 +1727,14 @@ mod tests {
         offer.validate().unwrap();
         assert_eq!(offer.token.as_deref(), Some(&[7u8; 32][..]));
         assert_eq!(serde_json::to_value(&offer).unwrap()["datagramKey"], secret);
+        let mut invalid_offer = offer;
+        invalid_offer.dynamic_frame_window = Some(true);
+        invalid_offer.decode_window_v1 = Some(true);
+        assert!(invalid_offer.validate().is_err());
 
         let invalid = [
+            r#"{"operation":"request","decodeWindowV1":true}"#,
+            r#"{"operation":"request","dynamicFrameWindow":false,"decodeWindowV1":true}"#,
             r#"{"operation":"request","sessionID":"11111111-1111-1111-1111-111111111111"}"#,
             r#"{"operation":"offer","sessionID":"11111111-1111-1111-1111-111111111111"}"#,
             r#"{"operation":"prepare","sessionID":"11111111-1111-1111-1111-111111111111","transportEpoch":1,"codecEpoch":1,"path":"shared"}"#,

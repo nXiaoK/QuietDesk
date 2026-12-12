@@ -90,6 +90,27 @@ func runMediaSessionProtocolChecks() {
             try MediaControl(.recover, sessionID: session, transportEpoch: 1, codecEpoch: 1, relayRouting: true).validate()
         }
     }
+    run("Decoder-aware credits are an optional viewer request on top of the dynamic frame window") {
+        struct PreviousRequest: Decodable {
+            let operation: String
+            let dynamicFrameWindow: Bool
+            let receiveFrameWindow: Int
+        }
+        let legacy = try MediaControl(.request, receiveFrameWindow: 6, dynamicFrameWindow: true).message()
+        try check(MediaControl.read(legacy.payload).decodeWindowV1 == nil && !String(decoding: legacy.payload, as: UTF8.self).contains("decodeWindowV1"),
+                  "A legacy request opted in to decoder-aware credits")
+        let windows = try MediaControl.read(Data(#"{"operation":"request","receiveFrameWindow":6,"dynamicFrameWindow":true,"decodeWindowV1":true}"#.utf8))
+        try check(windows.decodeWindowV1 == true, "The Windows opt-in was lost")
+        let previous = try JSONDecoder().decode(PreviousRequest.self, from: windows.message().payload)
+        try check(previous.operation == "request" && previous.dynamicFrameWindow && previous.receiveFrameWindow == 6, "Legacy frame negotiation changed")
+        try rejects("Accepted decoder-aware credits without dynamic support") {
+            try MediaControl(.request, decodeWindowV1: true).validate()
+        }
+        try rejects("Accepted a decoder credit request in an offer") {
+            let token = Data(repeating: 7, count: 32)
+            try MediaControl(.offer, sessionID: UUID(), token: token, datagramKey: token, dynamicFrameWindow: true, decodeWindowV1: true).validate()
+        }
+    }
     run("A media request can opt in to marked repairs and legacy requests omit the capability") {
         let legacy = try MediaControl.read(Data(#"{"operation":"request"}"#.utf8))
         let modern = try MediaControl.read(MediaControl(.request, markedRepairs: true, datagramInteractive: true,

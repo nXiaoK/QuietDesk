@@ -32,6 +32,7 @@ public struct MediaControl: Codable, Sendable {
     public let datagramInteractive: Bool?
     // Negotiated over request/offer so both peers scale frame credits dynamically with FPS and measured RTT (up to 24).
     public let dynamicFrameWindow: Bool?
+    public let decodeWindowV1: Bool?
     // Negotiated over request/offer so UDP video streams can protect multi-fragment P-frames with single-packet XOR parity FEC.
     public let parityFEC: Bool?
     // Negotiated over request/offer so UDP video streams can protect large P-frames and IDR keyframes with multi-shard Cauchy Reed-Solomon block FEC.
@@ -56,7 +57,7 @@ public struct MediaControl: Codable, Sendable {
                 transportEpoch: UInt32? = nil, codecEpoch: UInt32? = nil, path: String? = nil,
                 mediaFailure: Bool? = nil, encodeMilliseconds: Double? = nil, relayRouting: Bool? = nil,
                 deliveryMilliseconds: Double? = nil, receiveFrameWindow: Int? = nil, markedRepairs: Bool? = nil,
-                encodeIdle: Bool? = nil, datagramInteractive: Bool? = nil, dynamicFrameWindow: Bool? = nil,
+                encodeIdle: Bool? = nil, datagramInteractive: Bool? = nil, dynamicFrameWindow: Bool? = nil, decodeWindowV1: Bool? = nil,
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil) {
@@ -71,6 +72,7 @@ public struct MediaControl: Codable, Sendable {
         self.mappedTransfer = mappedTransfer
         self.datagramInteractive = datagramInteractive
         self.dynamicFrameWindow = dynamicFrameWindow
+        self.decodeWindowV1 = decodeWindowV1
         self.parityFEC = parityFEC
         self.blockFEC = blockFEC
         self.datagramAudio = datagramAudio
@@ -91,6 +93,7 @@ public struct MediaControl: Codable, Sendable {
               markedRepairs == nil || operation == .request,
               datagramInteractive == nil || operation == .request || operation == .offer,
               dynamicFrameWindow == nil || operation == .request || operation == .offer,
+              decodeWindowV1 == nil || (operation == .request && dynamicFrameWindow == true),
               parityFEC == nil || operation == .request || operation == .offer,
               blockFEC == nil || operation == .request || operation == .offer,
               datagramAudio == nil || operation == .request || operation == .offer,

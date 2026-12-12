@@ -1301,6 +1301,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             let mut request = ViewerMedia::request();
             media.request_fast_recovery(&mut request);
             media.request_dynamic_window(&mut request);
+            if cfg!(windows) && self.confirm_quality && hello.host_platform.as_deref() == Some("macos") {
+                request.decode_window_v1 = Some(true);
+            }
             if self.datagrams.enabled() {
                 request.request_fragment_features();
                 media.request_interactive(&mut request);
@@ -3537,6 +3540,37 @@ mod tests {
         };
         let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(session, exchange) }).await.unwrap();
         assert!(end.local_stop);
+    }
+
+    #[tokio::test]
+    async fn decode_window_is_opt_in_for_windows_desktop_viewing_a_mac() {
+        for (platform, desktop) in [(Some("macos"), true), (Some("macos"), false), (Some("windows"), true), (None, true)] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut messages) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (commands, queue) = mpsc::unbounded_channel();
+            let (_decoder, acknowledgements) = mpsc::unbounded_channel();
+            let quality = StreamSettings::new(1920, 60, 12);
+            let attempt = Attempt::new(quality, queue);
+            let attempt = if desktop { attempt.with_confirmed_quality(quality, None) } else { attempt };
+            let mut decoder = Decoder;
+            let session = attempt.run(viewer, incoming, &mut decoder, acknowledgements);
+            let exchange = async {
+                let hello = serde_json::json!({"version":1, "name":"host", "width":640, "height":360, "settings":quality,
+                    "canControl":false, "hostPlatform":platform, "mediaTransportV1":true, "extendedVideoSettings":true, "highRefreshVideoSettings":true});
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                let message = next(&mut messages).await;
+                let request = MediaControl::read(&message).unwrap();
+                let expected = cfg!(windows) && desktop && platform == Some("macos");
+                assert_eq!(request.dynamic_frame_window, Some(true));
+                assert_eq!(request.decode_window_v1, expected.then_some(true));
+                let json: serde_json::Value = message.read_json().unwrap();
+                assert_eq!(json.get("decodeWindowV1").is_some(), expected);
+                commands.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let (end, ()) = tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(session, exchange) }).await.unwrap();
+            assert!(end.local_stop);
+        }
     }
 
     #[tokio::test]

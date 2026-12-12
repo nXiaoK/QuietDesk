@@ -838,6 +838,47 @@ public final class MediaFrameReassembler {
 
 public enum MediaFrameTerminalReason: Sendable { case decoded, expired, superseded }
 
+package struct MediaDecodeWindow {
+    private static let progressTimeout: TimeInterval = 0.15
+    private var lastDecodeAt: TimeInterval?
+    private var consecutive = 0
+    private var bypass = false
+    package private(set) var limited = false
+
+    package init() {}
+
+    package static func allows(roundTrip: TimeInterval?, lastPongAt: TimeInterval, at now: TimeInterval) -> Bool {
+        guard let roundTrip, (0...0.020).contains(roundTrip), lastPongAt > 0 else { return false }
+        return (0..<0.5).contains(now - lastPongAt)
+    }
+
+    package mutating func observe(delay: TimeInterval, depth: Int, framesPerSecond: Int, at now: TimeInterval) {
+        guard !bypass, delay.isFinite, delay >= 0, depth > 0, framesPerSecond > 0, now.isFinite else { return }
+        let interval = lastDecodeAt.map { now - $0 }
+        lastDecodeAt = now
+        guard let interval, interval > 0, interval < Self.progressTimeout else {
+            consecutive = 0
+            return
+        }
+        let budget = 1 / Double(framesPerSecond)
+        if limited {
+            consecutive = delay <= 2 * budget && (depth == 1 || interval <= 1.2 * budget) ? consecutive + 1 : 0
+            if consecutive >= 12 { limited = false; consecutive = 0 }
+        } else {
+            consecutive = depth >= 3 && delay >= max(0.060, 3 * budget) && interval >= 1.1 * budget ? consecutive + 1 : 0
+            if consecutive >= 4 { limited = true; consecutive = 0 }
+        }
+    }
+
+    package mutating func expire(at now: TimeInterval, outstanding: Int) -> Bool {
+        guard let lastDecodeAt, now - lastDecodeAt >= Self.progressTimeout else { return false }
+        let wasLimited = limited
+        self = Self()
+        bypass = wasLimited && outstanding >= MediaBufferLimits.legacyFrameWindow
+        return wasLimited
+    }
+}
+
 public enum MediaSendEvent: Sendable {
     case retransmit([MediaFragment])
     case terminal(header: MediaFrameHeader, sequence: UInt32, reason: MediaFrameTerminalReason)
@@ -868,7 +909,8 @@ public final class MediaRetransmissionCache {
         let insertedAt: TimeInterval
         let extraBudget: TimeInterval
         var deadline: TimeInterval
-        var reassembled = false
+        var reassembledAt: TimeInterval?
+        var reassembled: Bool { reassembledAt != nil }
         var repairRounds = 0
         var lastRepairAt: TimeInterval?
         // When pacing of the original fragments finished, and whether the receiver reported on the
@@ -941,6 +983,14 @@ public final class MediaRetransmissionCache {
         frames[frameID]?.header
     }
 
+    package func decodeBacklog(for header: MediaFrameHeader) -> (delay: TimeInterval, depth: Int)? {
+        guard !header.isIDR, let frame = frames[header.frameID], frame.header == header,
+              let reassembledAt = frame.reassembledAt, frame.repairRounds == 0, frame.probes == 0,
+              frames.keys.min() == header.frameID else { return nil }
+        let depth = frames.values.lazy.filter { $0.reassembled && !$0.header.isIDR }.count
+        return (currentTime() - reassembledAt, depth)
+    }
+
     /// The sender finished pacing a frame's original fragments.
     public func originalsSubmitted(_ header: MediaFrameHeader) {
         guard header.stream == stream, var cached = frames[header.frameID], cached.header == header,
@@ -1004,10 +1054,12 @@ public final class MediaRetransmissionCache {
         case .reassembled:
             heard(feedback.header.frameID)
             if var cached = frames[feedback.header.frameID] {
-                if !cached.reassembled, let timeout = limits.completedFrameTimeToLive {
-                    cached.deadline = max(cached.deadline, now + timeout)
+                if !cached.reassembled {
+                    cached.reassembledAt = now
+                    if let timeout = limits.completedFrameTimeToLive {
+                        cached.deadline = max(cached.deadline, now + timeout)
+                    }
                 }
-                cached.reassembled = true
                 frames[feedback.header.frameID] = cached
             }
         case .nack:

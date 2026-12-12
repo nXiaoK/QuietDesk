@@ -58,6 +58,7 @@ uuid.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 windows = { version = "0.62.2", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
     "Win32_Devices_Enumeration_Pnp",
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Devices_Properties",

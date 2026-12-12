@@ -5,7 +5,12 @@ pub use crate::display_modes::DisplayMode;
 use crate::display_modes::{LiveMode, TemporaryMode, matching_mode};
 use quietdesk_core::display::{MAX_DISPLAY_DIMENSION, MAX_DISPLAYS, MIN_DISPLAY_DIMENSION, RemoteDisplayBounds, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+    DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PATH_TARGET_INFO, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY};
@@ -52,7 +57,74 @@ fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
 
 pub(super) fn refresh_rate(window: HWND) -> Option<i64> {
     let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
-    mode_refresh(current_mode(&monitor_info(monitor)?.szDevice).as_ref())
+    let device = monitor_info(monitor)?.szDevice;
+    let reported = mode_refresh(current_mode(&device).as_ref())?;
+    Some(viewer_refresh(reported, || active_refresh(&device)))
+}
+
+fn viewer_refresh(reported: i64, precise: impl FnOnce() -> Option<DISPLAYCONFIG_RATIONAL>) -> i64 {
+    if !matches!(reported, 23 | 29 | 47 | 59 | 119 | 239) {
+        return reported;
+    }
+    let Some(rate) = precise().filter(|rate| rate.Denominator != 0) else { return reported };
+    let nominal = (reported + 1) * i64::from(rate.Denominator);
+    if (nominal * 999..=nominal * 1000).contains(&(i64::from(rate.Numerator) * 1000)) { reported + 1 } else { reported }
+}
+
+fn target_refresh(target: &DISPLAYCONFIG_PATH_TARGET_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> Option<DISPLAYCONFIG_RATIONAL> {
+    if target.refreshRate.Numerator != 0 && target.refreshRate.Denominator != 0 {
+        return Some(target.refreshRate);
+    }
+    let mode = modes.get(unsafe { target.Anonymous.modeInfoIdx } as usize)?;
+    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET || mode.id != target.id || mode.adapterId != target.adapterId {
+        return None;
+    }
+    Some(unsafe { mode.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq })
+}
+
+fn active_refresh(device: &[u16; 32]) -> Option<DISPLAYCONFIG_RATIONAL> {
+    let device = from_wide(device);
+    for _ in 0..2 {
+        let (mut path_count, mut mode_count) = (0, 0);
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) } != ERROR_SUCCESS
+            || path_count == 0
+            || mode_count == 0
+        {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        match unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut path_count, paths.as_mut_ptr(), &mut mode_count, modes.as_mut_ptr(), None) } {
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            ERROR_SUCCESS => {}
+            _ => return None,
+        }
+        modes.truncate(mode_count as usize);
+        let mut found = None;
+        for path in paths.into_iter().take(path_count as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if unsafe { DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut source).cast()) } != 0 {
+                return None;
+            }
+            if from_wide(&source.viewGdiDeviceName).eq_ignore_ascii_case(&device) {
+                let rate = target_refresh(&path.targetInfo, &modes)?;
+                if found.is_some_and(|previous| previous != rate) {
+                    return None;
+                }
+                found = Some(rate);
+            }
+        }
+        return found;
+    }
+    None
 }
 
 fn current_mode(device: &[u16; 32]) -> Option<DEVMODEW> {
@@ -391,6 +463,44 @@ mod tests {
         assert!(!high.same_surface(&standard));
         high.refresh_hz = None;
         assert!(high.same_surface(&standard));
+    }
+
+    #[test]
+    fn fractional_viewer_refresh_keeps_the_nominal_frame_rate_without_changing_capture() {
+        for (reported, numerator, denominator) in [(29, 30_000, 1001), (29, 2997, 100), (59, 60_000, 1001), (59, 5994, 100), (119, 120_000, 1001)] {
+            let mode = DEVMODEW { dmFields: DM_DISPLAYFREQUENCY, dmDisplayFrequency: reported, ..Default::default() };
+            let capture = mode_refresh(Some(&mode)).unwrap();
+            assert_eq!(capture, i64::from(reported));
+            let viewer = viewer_refresh(capture, || Some(DISPLAYCONFIG_RATIONAL { Numerator: numerator, Denominator: denominator }));
+            assert_eq!(viewer, capture + 1);
+            let requested = quietdesk_core::messages::StreamSettings::new(1920, viewer, 12);
+            assert_eq!(requested.limited_to(&requested).frames_per_second, viewer);
+        }
+    }
+
+    #[test]
+    fn viewer_refresh_keeps_real_lower_rates_and_falls_back_when_precision_is_unavailable() {
+        for (reported, numerator, denominator) in [(29, 29, 1), (59, 59, 1), (59, 599, 10), (59, 0, 0), (59, 120, 1), (29, 60_000, 1001)] {
+            assert_eq!(viewer_refresh(reported, || Some(DISPLAYCONFIG_RATIONAL { Numerator: numerator, Denominator: denominator })), reported);
+        }
+        assert_eq!(viewer_refresh(59, || None), 59);
+        for reported in [24, 30, 50, 60, 75, 144] {
+            assert_eq!(viewer_refresh(reported, || unreachable!()), reported);
+        }
+    }
+
+    #[test]
+    fn missing_path_timing_uses_only_the_matching_target_signal() {
+        let mut target = DISPLAYCONFIG_PATH_TARGET_INFO { id: 7, ..Default::default() };
+        let mut mode = DISPLAYCONFIG_MODE_INFO { infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, id: 7, ..Default::default() };
+        let timing = DISPLAYCONFIG_RATIONAL { Numerator: 60_000, Denominator: 1001 };
+        mode.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq = timing;
+        assert_eq!(target_refresh(&target, &[mode]), Some(timing));
+        assert_eq!(target_refresh(&target, &[]), None);
+        mode.id = 8;
+        assert_eq!(target_refresh(&target, &[mode]), None);
+        target.refreshRate = DISPLAYCONFIG_RATIONAL { Numerator: 59, Denominator: 1 };
+        assert_eq!(target_refresh(&target, &[mode]), Some(target.refreshRate));
     }
 
     #[test]

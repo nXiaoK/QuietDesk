@@ -39,6 +39,7 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::HRAWINPUT;
@@ -785,6 +786,11 @@ fn open_window(
         });
         Ok(ViewerWindow { window, records })
     }
+}
+
+fn message_timestamp(tick: u32, now: u64) -> Duration {
+    let age = (now as u32).wrapping_sub(tick);
+    Duration::from_millis(now.saturating_sub(u64::from(age)))
 }
 
 fn point(lparam: LPARAM) -> (i32, i32) {
@@ -2803,6 +2809,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if canvas.controlling() && !canvas.marking =>
             {
                 let down = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
+                let pressed_at = message_timestamp(GetMessageTime() as u32, GetTickCount64());
                 let (x, y) = point(lparam);
                 let button = match message {
                     WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
@@ -2830,7 +2837,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     }
                 }
                 canvas.flush_move();
-                let input = canvas.translator.button(button, down, position.0, position.1, canvas.started.elapsed(), (x, y));
+                let input = canvas.translator.button(button, down, position.0, position.1, pressed_at, (x, y));
                 canvas.send(ViewerCommand::Input(input));
                 if down {
                     SetCapture(window);
@@ -3013,6 +3020,21 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_clicks_use_event_spacing_across_a_clock_wrap_and_a_busy_ui() {
+        let mut translator = ViewerInputTranslator::new(Default::default(), DoubleClick { interval: Duration::from_millis(500), distance: 4 });
+        let wrap = 1u64 << 32;
+        let mut press = |tick, now| {
+            let at = message_timestamp(tick, now);
+            let clicks = translator.button(0, true, 0.5, 0.5, at, (20, 30)).clicks;
+            translator.button(0, false, 0.5, 0.5, at, (20, 30));
+            clicks
+        };
+        assert_eq!(press(u32::MAX - 99, wrap + 1), 1);
+        assert_eq!(press(400, wrap + 1000), 2);
+        assert_eq!(press(901, wrap + 1001), 1);
+    }
 
     #[test]
     fn chrome_and_bars_reject_new_input_but_allow_a_matching_release() {

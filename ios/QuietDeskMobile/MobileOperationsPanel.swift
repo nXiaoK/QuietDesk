@@ -646,7 +646,7 @@ struct MobileOperationsPanel: View {
         SessionCard {
             SessionRow(title: "设备", value: title)
             SessionDivider()
-            SessionRow(title: "状态", value: session.isPaused ? "已暂停" : "已连接")
+            SessionRow(title: "状态", value: session.isResuming ? "正在恢复画面…" : session.isPaused ? "已暂停" : "已连接")
             SessionDivider()
             SessionRow(title: "线路", value: session.accountLineLabel ?? session.mediaPathLabel)
             if let path = session.accountConnectionPathSummary {

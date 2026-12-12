@@ -434,9 +434,12 @@ struct MobileSessionContainerView: View {
 
     @ViewBuilder
     private var stageStatus: some View {
-        if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || zoomScale > 1.02) {
+        if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || session.isResuming || zoomScale > 1.02) {
             HStack(spacing: 8) {
-                if session.viewOnly || !session.canControl || session.isPaused {
+                if session.isResuming {
+                    Label("正在恢复画面…", systemImage: "arrow.clockwise")
+                        .font(.caption).padding(.horizontal, 6).padding(.vertical, 5)
+                } else if session.viewOnly || !session.canControl || session.isPaused {
                     Label(session.isPaused ? "画面已暂停" : QuietDeskText.text("仅观看"),
                           systemImage: session.isPaused ? "pause.circle" : "eye")
                         .font(.caption).padding(.horizontal, 6).padding(.vertical, 5)

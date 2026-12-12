@@ -133,6 +133,10 @@ final class SyntheticMacHost {
         var streaming = false
         var prepared = false
         var paused = false
+        var pauseRequests: [SessionPauseRequest] = []
+        var holdPauseResult = false
+        var advertisePause = true
+        var holdVideo = false
         var nextIndex = 0
         var sequence: UInt32 = 0
         var waiting: Set<UInt32> = []
@@ -373,7 +377,7 @@ final class SyntheticMacHost {
                     deviceIdentityExchange: true,
                     highRefreshVideoSettings: true,
                     sessionEffects: true,
-                    sessionPause: true,
+                    sessionPause: self.state.get().advertisePause ? true : nil,
                     mediaTransportV1: true,
                     independentCursorV1: true,
                     relayTransportV1: relayReg != nil ? true : nil,
@@ -542,8 +546,13 @@ final class SyntheticMacHost {
                     self.state.update { $0.releaseInputCount += 1 }
                 case .sessionPauseRequest:
                     let req = try Wire.readJSON(SessionPauseRequest.self, message.payload)
-                    self.state.update { $0.paused = req.paused }
+                    let held = self.state.update { state in
+                        state.pauseRequests.append(req)
+                        state.paused = req.paused
+                        return state.holdPauseResult
+                    }
                     self.state.get().media?.setPaused(req.paused)
+                    if held { return }
                     peer.send(try Wire.json(.sessionPauseResult, SessionPauseResult(id: req.id, paused: req.paused, error: nil)))
                 case .input:
                     let input = try Wire.readJSON(RemoteInput.self, message.payload)
@@ -622,7 +631,7 @@ final class SyntheticMacHost {
                 }
             }
             let limit = s.receiverLimit ?? 6
-            guard s.streaming, !s.paused, s.prepared == recovery, let media = s.media,
+            guard s.streaming, !s.paused, !s.holdVideo, s.prepared == recovery, let media = s.media,
                   s.waiting.count < limit else {
                 return
             }
@@ -1257,6 +1266,53 @@ private final class LocalRelayNodeProcess {
 }
 
 @MainActor
+private func checkSceneRecovery() throws {
+    let key = try PairingKey.generate()
+    let packets = try encodeSyntheticFrames()
+    let original = try SyntheticMacHost(key: key, packets: packets)
+    defer { original.stop() }
+    let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
+    defer { viewer.disconnect() }
+    viewer.start(.init(displayTitle: "Synthetic Mac", host: "127.0.0.1", port: original.port, key: key, udpEnabled: false))
+    try waitUntil("first viewer frame") { viewer.effectiveCanControl && viewer.decodedFrameCount > 0 }
+    original.state.update { $0.holdPauseResult = true }
+    viewer.setSceneBackgrounded(true)
+    viewer.setSceneBackgrounded(false)
+    try waitUntil("pending pause request") { !original.state.get().pauseRequests.isEmpty }
+    guard let pause = original.state.get().pauseRequests.first, let peer = original.state.get().peer else {
+        throw MobileCheckFailure("Missing held pause")
+    }
+    try require(!viewer.effectiveCanControl && viewer.isResuming, "Input enabled while pause is pending")
+    peer.send(try Wire.json(.sessionPauseResult, SessionPauseResult(id: UUID(), paused: true)))
+    peer.send(try Wire.json(.inputStatus, InputFeedback(message: "pause barrier", capsLocked: false)))
+    try waitUntil("unmatched pause result processed") { viewer.lastInputFeedback == "pause barrier" }
+    try require(!viewer.isPaused && original.state.get().pauseRequests.count == 1, "Stale result changed pause state or sent overlapping requests")
+    original.state.update { $0.holdPauseResult = false }
+    peer.send(try Wire.json(.sessionPauseResult, SessionPauseResult(id: pause.id, paused: true)))
+    try waitUntil("resume and new frame after a rapid scene change") {
+        original.state.get().pauseRequests.map(\.paused) == [true, false] && viewer.effectiveCanControl
+    }
+    viewer.setSceneBackgrounded(true)
+    try waitUntil("confirmed background pause") { viewer.isPaused && original.state.get().paused }
+    original.stop()
+    try waitUntil("deferred background reconnect") { if case .reconnecting = viewer.phase { return true }; return false }
+    let before = viewer.decodedFrameCount
+    let replacement = try SyntheticMacHost(key: key, packets: packets, preferredPort: original.port, hostDeviceID: original.hostDeviceID)
+    defer { replacement.stop() }
+    replacement.state.update { $0.holdVideo = true; $0.advertisePause = false }
+    viewer.setSceneBackgrounded(false)
+    try waitUntil("replacement host handshake") { viewer.phase == .connected }
+    try require(!viewer.isPaused && viewer.isResuming && !viewer.effectiveCanControl, "Reconnected viewer accepted input before a fresh frame")
+    replacement.state.update { $0.holdVideo = false }
+    try waitUntil("fresh frame restores control") { viewer.decodedFrameCount > before && viewer.effectiveCanControl }
+    viewer.setSceneBackgrounded(true)
+    try require(!viewer.effectiveCanControl, "Background viewer accepted input on a legacy host")
+    viewer.setSceneBackgrounded(false)
+    try require(viewer.effectiveCanControl && replacement.state.get().pauseRequests.isEmpty, "Legacy host required a pause acknowledgement")
+    print("PASS iOS serializes scene requests, ignores stale responses and recovers after a paused disconnect")
+}
+
+@MainActor
 private func checkMacToolsFromMobileViewer() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-mac-tools-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1334,7 +1390,10 @@ private func checkMacToolsFromMobileViewer() throws {
 private struct MobileInteropChecks {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--mac-tools-only" {
-            try MainActor.assumeIsolated { try checkMacToolsFromMobileViewer() }
+            try MainActor.assumeIsolated {
+                try checkMacToolsFromMobileViewer()
+                try checkSceneRecovery()
+            }
             return
         }
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--ios-account" {

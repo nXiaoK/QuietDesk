@@ -121,6 +121,7 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var isPaused: Bool = false {
         didSet { if isPaused != oldValue { screenshotEpoch &+= 1 } }
     }
+    @Published private(set) var isResuming = false
 
     // M-WP3 interactive input, cursor & peripheral state
     @Published public var touchMode: MobileTouchMode = .directTouch {
@@ -330,11 +331,15 @@ public final class MobileViewerSession: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var connectedAtUptime: TimeInterval?
     private var hostSupportsPause = false
+    private var pauseTransmission = SessionPauseTransmission()
+    private var pauseDeadline: Task<Void, Never>?
+    private var freshFrameAfter: TimeInterval?
+    private var needsReconnectFrame = false
     @Published public private(set) var hostSupportsLiveSettings = false
     private var hostEndReason: String?
     private var hostEndedExplicitly: Bool { hostEndReason != nil }
     private var hostUpdateRestartStartedAt: TimeInterval?
-    private var isBackgrounded = false
+    @Published private var isBackgrounded = false
     private var deferredReconnectReason: String?
 
     public init(
@@ -406,7 +411,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var effectiveCanControl: Bool {
-        phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isBackgrounded
+        phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isResuming && !isBackgrounded
     }
 
     func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
@@ -419,7 +424,7 @@ public final class MobileViewerSession: ObservableObject {
     #if os(iOS)
     var screenshotContext: MobileScreenshotContext? {
         guard #available(iOS 17.4, *), assistanceInput == nil, hostPlatform == "macos",
-              phase == .connected, !isPaused, !isBackgrounded, !remoteScreenLocked, !managedScreenshotLocked, pendingDisplayRequestID == nil,
+              phase == .connected, !isPaused, !isResuming, !isBackgrounded, !remoteScreenLocked, !managedScreenshotLocked, pendingDisplayRequestID == nil,
               tuning?.pending == nil, let permission = sessionTools.snapshot,
               permission.permissions.contains([.view, .screenshot]),
               let display = selectedDisplayID, let geometry = collaborationGeometry,
@@ -437,13 +442,18 @@ public final class MobileViewerSession: ObservableObject {
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
-    private func didDecodeVideo(width: Int, height: Int, codec: VideoCodec) {
+    private func didDecodeVideo(width: Int, height: Int, codec: VideoCodec, receivedAt: TimeInterval) {
         let sizeChanged = videoWidth != width || videoHeight != height
         if videoWidth != width { videoWidth = width }
         if videoHeight != height { videoHeight = height }
         if sizeChanged && (collaboration.canvas != 0 || presentedFrame != nil) { refreshCollaboration() }
         if appliedCodec != codec && (appliedCodec == .av1 || codec == .av1) { appliedCodec = codec }
         decodedFrameCount += 1
+        if let threshold = freshFrameAfter, receivedAt >= threshold, let token = pauseTransmission.freshFrameToken,
+           pauseTransmission.decodedFreshFrame(token: token) {
+            needsReconnectFrame = false
+            updatePauseState()
+        }
         if decodedFrameCount == 1 {
             hasDecodedVideo = true
             diagnosticExport?.firstFrame()
@@ -488,7 +498,6 @@ public final class MobileViewerSession: ObservableObject {
         self.decodedFrameCount = 0
         if hasDecodedVideo { hasDecodedVideo = false }
         diagnosticVideo = nil
-        self.isPaused = false
         self.hostEndReason = nil
         self.hostUpdateRestartStartedAt = nil
         self.deferredReconnectReason = nil
@@ -1116,38 +1125,59 @@ public final class MobileViewerSession: ObservableObject {
         guard isBackgrounded != backgrounded else { return }
         isBackgrounded = backgrounded
         if backgrounded { screenshotEpoch &+= 1 }
-        refreshCollaboration()
         updateIdleTimer()
 
         if backgrounded {
-            stickyModifiers.clearAll()
-            physicalModifierFlags = 0
-            isDraggingButton = nil
-            if let peer = controlPeer {
-                peer.send(Message(.releaseInput))
-                if hostSupportsPause {
-                    let req = SessionPauseRequest(id: UUID(), paused: true)
-                    if let msg = try? Wire.json(.sessionPauseRequest, req) {
-                        peer.send(msg)
-                    }
-                }
-            }
+            releaseAllInputs()
             if case .reconnecting(_, _, let reason) = phase {
                 reconnectTask?.cancel()
                 reconnectTask = nil
                 deferredReconnectReason = reason
             }
-        } else {
-            if let peer = controlPeer, hostSupportsPause {
-                let req = SessionPauseRequest(id: UUID(), paused: false)
-                if let msg = try? Wire.json(.sessionPauseRequest, req) {
-                    peer.send(msg)
-                }
-            } else if deferredReconnectReason != nil, target != nil {
-                deferredReconnectReason = nil
-                dialAttempt(attemptNumber: max(1, backoff.attempt))
-            }
+        } else if deferredReconnectReason != nil, target != nil {
+            deferredReconnectReason = nil
+            dialAttempt(attemptNumber: max(1, backoff.attempt))
+            return
         }
+        synchronizeScenePause()
+    }
+
+    private func synchronizeScenePause() {
+        pauseTransmission.choose(paused: isBackgrounded && hostSupportsPause)
+        if !isBackgrounded, needsReconnectFrame, !pauseTransmission.inputSuspended {
+            pauseTransmission.requireFreshFrame()
+        }
+        updatePauseState()
+    }
+
+    private func updatePauseState() {
+        pauseDeadline?.cancel()
+        pauseDeadline = nil
+        if let peer = controlPeer, hostSupportsPause, let request = pauseTransmission.nextRequest() {
+            do { peer.send(try Wire.json(.sessionPauseRequest, request)) }
+            catch { peer.close(error.localizedDescription); return }
+        }
+        freshFrameAfter = pauseTransmission.freshFrameToken == nil ? nil : SessionClock.uptime
+        isPaused = pauseTransmission.appliedPaused
+        isResuming = !isBackgrounded && pauseTransmission.inputSuspended
+        refreshCollaboration()
+        guard isResuming, let peer = controlPeer else { return }
+        pauseDeadline = Task { [weak self, weak peer] in
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            guard let self, let peer, self.controlPeer === peer, self.isResuming else { return }
+            peer.close("恢复画面超时，请重新连接", retryable: true)
+        }
+    }
+
+    private func receiveScenePause(_ result: SessionPauseResult, peer: Peer) {
+        guard hostSupportsPause, let request = pauseTransmission.pending, pauseTransmission.receive(result) else { return }
+        if result.paused != request.paused && (result.error == nil || !isBackgrounded && result.paused) {
+            peer.close("无法确认远端画面状态，请重新连接", retryable: true)
+            return
+        }
+        mediaSession?.setPaused(result.paused)
+        if !isBackgrounded && !result.paused { pauseTransmission.requireFreshFrame() }
+        updatePauseState()
     }
 
     private func dialAttempt(attemptNumber: Int, unattendedPIN: String = "", reopenAccountRoute: (@MainActor () async throws -> MobileAccountRoute)? = nil) {
@@ -2034,7 +2064,7 @@ public final class MobileViewerSession: ObservableObject {
                                 ack(true)
                                 Task { @MainActor [weak self] in
                                     guard let self, self.attemptGeneration == generation else { return }
-                                    self.didDecodeVideo(width: w, height: h, codec: frame.packet.codec)
+                                    self.didDecodeVideo(width: w, height: h, codec: frame.packet.codec, receivedAt: receivedAt)
                                     self.sessionTools.record(frame.packet, stream: frame.header.stream,
                                                              frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
@@ -2055,10 +2085,7 @@ public final class MobileViewerSession: ObservableObject {
                     mediaPathLabel = directProxy == nil ? "TLS 控制通道兼容流" : "出站代理 · 代理端 DNS · TLS 控制通道"
                 }
 
-                if isBackgrounded && hostSupportsPause {
-                    let req = SessionPauseRequest(id: UUID(), paused: true)
-                    peer.send(try Wire.json(.sessionPauseRequest, req))
-                }
+                synchronizeScenePause()
 
             case .streamSettingsResult:
                 let res = try Wire.readJSON(StreamSettingsResult.self, message.payload)
@@ -2148,7 +2175,7 @@ public final class MobileViewerSession: ObservableObject {
                 }
 
             case .audioFrame:
-                guard supportsRemoteAudio, remoteAudioEnabled, !isPaused else { return }
+                guard supportsRemoteAudio, remoteAudioEnabled, !isPaused, !isBackgrounded else { return }
                 let pkt = try RemoteAudioPacket.decode(message.payload)
                 audioPlayer.push(pkt)
 
@@ -2227,11 +2254,7 @@ public final class MobileViewerSession: ObservableObject {
                 lastTypeTextResult = try Wire.readJSON(TypeTextResult.self, message.payload)
 
             case .sessionPauseResult:
-                let res = try Wire.readJSON(SessionPauseResult.self, message.payload)
-                if res.error == nil {
-                    isPaused = res.paused
-                    refreshCollaboration()
-                }
+                receiveScenePause(try Wire.readJSON(SessionPauseResult.self, message.payload), peer: peer)
 
             case .sessionTermination:
                 let term = try SessionTermination.read(message.payload)
@@ -2269,7 +2292,7 @@ public final class MobileViewerSession: ObservableObject {
                         }
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
-                            self.didDecodeVideo(width: w, height: h, codec: packet.codec)
+                            self.didDecodeVideo(width: w, height: h, codec: packet.codec, receivedAt: receivedAt)
                             self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
                     } else if case .failure(let error) = result {
@@ -2544,6 +2567,14 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
+        if phase == .connected && (isBackgrounded || pauseTransmission.inputSuspended) { needsReconnectFrame = true }
+        pauseDeadline?.cancel()
+        pauseDeadline = nil
+        pauseTransmission = SessionPauseTransmission()
+        freshFrameAfter = nil
+        hostSupportsPause = false
+        isPaused = false
+        isResuming = false
         #if os(iOS)
         pushToTalk.disconnect()
         #endif
@@ -2645,7 +2676,7 @@ public final class MobileViewerSession: ObservableObject {
         isDraggingButton = nil
         teardownActiveTransport()
         mailbox.clear()
-        isPaused = false
+        needsReconnectFrame = false
         usingRelayTransport = false
         relayPeerPathState = .relay
         phase = reason.map { .ended(reason: $0) } ?? .idle

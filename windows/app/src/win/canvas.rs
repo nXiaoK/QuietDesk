@@ -1556,7 +1556,11 @@ impl Canvas {
     fn update_pointer(&mut self) -> bool {
         let position = self.pointer_in_client();
         let owns = self.controlling() && self.owns_input();
-        self.local_pointer = self.relative_mouse.is_none() && owns && position.and_then(|(x, y)| self.fraction(x, y)).is_some_and(Self::inside_picture);
+        self.local_pointer = self.relative_mouse.is_none()
+            && owns
+            && position.is_some_and(|(left, top)| {
+                self.fraction(left, top).is_some_and(|point| Self::accepts_pointer(point, self.chrome.point_in_full_screen_dock(left, top), false))
+            });
         if position.is_none() {
             return false;
         }
@@ -1566,7 +1570,7 @@ impl Canvas {
                 None
             } else if independent && self.local_pointer {
                 self.cursor.handle()
-            } else if !independent && self.controlling() && self.hook.is_some() {
+            } else if self.local_pointer && self.hook.is_some() {
                 None
             } else {
                 LoadCursorW(None, IDC_ARROW).ok()

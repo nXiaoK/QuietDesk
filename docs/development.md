@@ -59,7 +59,17 @@ python3 scripts/package-app.py
 
 [build-ios.sh](../scripts/build-ios.sh) 接受 `simulator`、`ipa`、`all`。模拟器生成 Debug App 并检查可执行文件和 plist，设备构建采用 arm64 Release 与关闭代码签名的 Xcode 选项。结果是 `outputs/ios/QuietDesk-<版本>-iOS-unsigned.ipa` 和 SHA-256 清单，使用 `QUIETDESK_IOS_BUILD_DIR`、`QUIETDESK_IOS_DIST_DIR` 可更换路径。脚本在模拟器和设备包里检查 `PlugIns/QuietDeskBroadcast.appex` 的 ReplayKit 入口、扩展标识与版本。设备构建还检查主程序和扩展的 arm64 架构、plist、归档完整性，以及 plist 更新公钥与 [update-feed.json](../Resources/update-feed.json) 的一致性。
 
-签名 entitlement 审计会检查主应用和广播扩展的可读取签名中是否出现 Network Extension、multicast、App Groups 和推送条目。无签名 IPA 没有签名可供读取，因此这一步只能与项目签名配置、[Info.plist](../ios/Info.plist) 一起作静态核对。真机安装仍依赖用户所用重签渠道，要在真机使用系统屏幕广播，须为主应用和扩展配置同一可用 App Group，使两端的签名、描述文件及 `QuietDeskBroadcastGroup` 对应同一容器。重签后分别核验两者，并在设备上验证广播启动、停止及画面接收。[移动端广播步骤](mobile.md#iphone-与-ipad-共享屏幕)
+默认生成供普通重签的无签名包，不要求 App Groups 等付费权限。未设置 `QUIETDESK_BROADCAST_GROUP` 时，主应用和扩展的 `QuietDeskBroadcastGroup` 均为空，不能用来启动系统广播。无签名 IPA 的权限审计不代表签名或真机能力已验证。
+
+需要 ReplayKit 广播时，先为同一开发团队下的主应用和扩展注册同一 App Group。以下示例中的组名须替换为实际值：
+
+```sh
+group=group.com.example.quietdesk
+QUIETDESK_REQUIRE_BROADCAST=1 QUIETDESK_BROADCAST_GROUP="$group" ./scripts/build-ios.sh ipa
+QUIETDESK_BROADCAST_GROUP="$group" ./scripts/build-ios.sh verify-broadcast /path/to/resigned/Payload/QuietDeskMobile.app
+```
+
+`QUIETDESK_REQUIRE_BROADCAST=1` 禁止空组名；指定组名时，`simulator` 和 `ipa` 都校验格式及两份成品 plist 与请求值完全一致。构建仍不签名，须另行给主应用及扩展分别签入该组并嵌入各自的描述文件，权限可参考 [Broadcast.entitlements](../ios/Broadcast.entitlements)。`verify-broadcast` 只读核验两端的签名、团队、App ID、描述文件有效期及签名与描述文件中的组授权，不会构建、签名或安装。最后仍须在真机上按[移动端广播步骤](mobile.md#iphone-与-ipad-共享屏幕)验证容器可用、广播启动、对端收帧和停止。
 
 ## Android APK
 

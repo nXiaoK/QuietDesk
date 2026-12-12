@@ -247,7 +247,7 @@ impl Canvas {
         {
             return None;
         }
-        let frame = self.mailbox.frame.lock().ok()?;
+        let frame = self.mailbox.frame.lock().ok()?.clone();
         if Some(frame.serial) != self.presented_serial
             || frame.display != self.presented_display
             || frame.stream != self.presented_stream

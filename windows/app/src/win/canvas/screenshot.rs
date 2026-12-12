@@ -95,7 +95,7 @@ struct Capture {
     permission: Option<SessionPermissionSnapshot>,
     width: usize,
     height: usize,
-    pixels: Vec<u8>,
+    pixels: Arc<Vec<u8>>,
 }
 
 impl Canvas {
@@ -402,7 +402,7 @@ mod tests {
                 serial: 1,
                 width: 2,
                 height: 2,
-                bgra: vec![0, 0, 250, 255, 9, 8, 7, 0, 6, 5, 4, 255, 3, 2, 1, 255],
+                bgra: Arc::new(vec![0, 0, 250, 255, 9, 8, 7, 0, 6, 5, 4, 255, 3, 2, 1, 255]),
                 ..Frame::default()
             };
             SendMessageW(window, WM_SESSION_EVENT, None, None);

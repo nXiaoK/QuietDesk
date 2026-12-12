@@ -1611,27 +1611,22 @@ impl Canvas {
                 self.uploaded_serial = None;
             }
             let Some((target, chrome_brush)) = self.target.clone() else { return };
-            {
-                let frame = self.mailbox.frame.lock().unwrap();
-                if frame.width > 0 && self.uploaded_serial != Some(frame.serial) && frame.bgra.len() == frame.width * frame.height * 4 {
-                    let pixels = frame.bgra.as_ptr().cast();
-                    let stride = (frame.width * 4) as u32;
-                    let copied = if let Some((bitmap, _, _)) = self.bitmap.as_ref().filter(|(_, w, h)| (*w, *h) == (frame.width, frame.height)) {
-                        bitmap.CopyFromMemory(None, pixels, stride).is_ok()
-                    } else {
-                        let properties = D2D1_BITMAP_PROPERTIES { pixelFormat: format, dpiX: 96.0, dpiY: 96.0 };
-                        let size = D2D_SIZE_U { width: frame.width as u32, height: frame.height as u32 };
-                        target
-                            .CreateBitmap(size, Some(pixels), stride, &properties)
-                            .map(|bitmap| self.bitmap = Some((bitmap, frame.width, frame.height)))
-                            .is_ok()
-                    };
-                    if copied {
-                        self.uploaded_serial = Some(frame.serial);
-                        self.uploaded_codec = frame.codec;
-                        self.uploaded_display = frame.display;
-                        self.drawn_stream = frame.stream;
-                    }
+            let upload = self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial);
+            if let Some(frame) = upload {
+                let pixels = frame.bgra.as_ptr().cast();
+                let stride = (frame.width * 4) as u32;
+                let copied = if let Some((bitmap, _, _)) = self.bitmap.as_ref().filter(|(_, w, h)| (*w, *h) == (frame.width, frame.height)) {
+                    bitmap.CopyFromMemory(None, pixels, stride).is_ok()
+                } else {
+                    let properties = D2D1_BITMAP_PROPERTIES { pixelFormat: format, dpiX: 96.0, dpiY: 96.0 };
+                    let size = D2D_SIZE_U { width: frame.width as u32, height: frame.height as u32 };
+                    target.CreateBitmap(size, Some(pixels), stride, &properties).map(|bitmap| self.bitmap = Some((bitmap, frame.width, frame.height))).is_ok()
+                };
+                if copied {
+                    self.uploaded_serial = Some(frame.serial);
+                    self.uploaded_codec = frame.codec;
+                    self.uploaded_display = frame.display;
+                    self.drawn_stream = frame.stream;
                 }
             }
             let current = target.GetPixelSize();

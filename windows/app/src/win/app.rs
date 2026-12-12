@@ -1277,7 +1277,7 @@ fn grant_input(viewers: &mut BTreeMap<Uuid, ActiveViewer>, owner: &mut Option<Uu
 }
 
 /// The latest decoded picture, shared between the decode thread and the window that draws it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Frame {
     pub stream: Option<MediaStreamId>,
     pub codec: Option<quietdesk_core::messages::VideoCodec>,
@@ -1286,7 +1286,7 @@ pub struct Frame {
     pub width: usize,
     pub height: usize,
     /// Rows of `width * 4` bytes, top down.
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<Vec<u8>>,
     /// Counts pictures, so a reader can tell whether it has drawn this one.
     pub serial: u64,
 }
@@ -1317,13 +1317,21 @@ impl Frame {
     fn update(&mut self, picture: Picture<'_>) {
         self.width = picture.width;
         self.height = picture.height;
-        self.bgra.resize(self.width * self.height * 4, 0);
+        if Arc::get_mut(&mut self.bgra).is_none() {
+            self.bgra = Arc::default();
+        }
+        let pixels = Arc::get_mut(&mut self.bgra).unwrap();
+        pixels.resize(self.width * self.height * 4, 0);
         self.tone_mapped_pq = picture.main10_pq;
         if picture.main10_pq {
-            quietdesk_core::pixel::hdr::p010_to_bgra(picture.luma, picture.chroma, self.width, self.height, &mut self.bgra);
+            quietdesk_core::pixel::hdr::p010_to_bgra(picture.luma, picture.chroma, self.width, self.height, pixels);
         } else {
-            nv12_to_bgra(picture.luma, picture.chroma, self.width, self.height, picture.color, &mut self.bgra);
+            nv12_to_bgra(picture.luma, picture.chroma, self.width, self.height, picture.color, pixels);
         }
+    }
+
+    pub(super) fn for_upload(&self, uploaded: Option<u64>) -> Option<Self> {
+        (uploaded != Some(self.serial) && self.width > 0 && self.height > 0 && self.bgra.len() == self.width * self.height * 4).then(|| self.clone())
     }
 
     fn present(&mut self, next: &mut Self) {
@@ -1709,6 +1717,7 @@ fn decode<S: ViewerSink>(
     let mut pending = VecDeque::new();
     let mut candidate = None;
     let mut output = Frame::default();
+    let mut legacy_output = Frame::default();
     while let Some(command) = packets.recv() {
         let (packet, receipt, first, display) = match command {
             DecodeCommand::Packet { packet, receipt, first, display } => (packet, receipt, first, display),
@@ -1743,14 +1752,11 @@ fn decode<S: ViewerSink>(
                     let mut decoded = false;
                     decoder.decode(&packet.decoder_bytes()?, &packet.sps, |picture| {
                         decoded = true;
-                        {
-                            let mut visible = frame.lock().unwrap();
-                            visible.stream = None;
-                            visible.codec = Some(packet.codec);
-                            visible.display = display;
-                            visible.update(picture);
-                            visible.serial += 1;
-                        }
+                        legacy_output.stream = None;
+                        legacy_output.codec = Some(packet.codec);
+                        legacy_output.display = display;
+                        legacy_output.update(picture);
+                        frame.lock().unwrap().present(&mut legacy_output);
                         sink.frame_ready(None);
                     })?;
                     if opening && packet.codec != VideoCodec::H264 && !decoded {
@@ -2136,6 +2142,36 @@ mod display_tests {
     use super::*;
     use quietdesk_core::display::RemoteDisplayInfo;
     use quietdesk_core::video::EncodedFrame;
+
+    #[test]
+    fn an_upload_does_not_lock_publication_or_let_a_later_decode_overwrite_its_pixels() {
+        use quietdesk_core::pixel::{Nv12Color, Plane};
+        let visible = Mutex::new(Frame::default());
+        let mut output = Frame { width: 2, height: 2, bgra: Arc::new(vec![42; 16]), ..Frame::default() };
+        let original = output.bgra.as_ptr();
+        visible.lock().unwrap().present(&mut output);
+        let upload = visible.lock().unwrap().for_upload(None).unwrap();
+        assert_eq!(upload.bgra.as_ptr(), original);
+        assert!(visible.try_lock().unwrap().for_upload(Some(upload.serial)).is_none());
+        let picture = || Picture {
+            sample_time: None,
+            luma: Plane { data: &[16; 4], stride: 2 },
+            chroma: Plane { data: &[128; 2], stride: 2 },
+            width: 2,
+            height: 2,
+            color: Nv12Color::Bt709,
+            main10_pq: false,
+        };
+        output.update(picture());
+        visible.try_lock().unwrap().present(&mut output);
+        output.update(picture());
+        assert_eq!(upload.bgra.as_slice(), &[42; 16]);
+        assert_eq!(&output.bgra[..4], &[0, 0, 0, 255]);
+        let reusable = output.bgra.as_ptr();
+        output.update(picture());
+        assert_eq!(reusable, output.bgra.as_ptr());
+        assert_eq!(visible.lock().unwrap().serial, 2);
+    }
 
     struct Silent;
     impl ViewerSink for Silent {

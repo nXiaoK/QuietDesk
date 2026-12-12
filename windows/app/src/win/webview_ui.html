@@ -1219,7 +1219,7 @@ html, body {
     }
   }
 
-  function render(lanSelection = null) {
+  function render({ lanSelection, idTarget } = {}) {
     const s = ui.state;
     if (!s) return;
     const activeId = document.activeElement?.id || '';
@@ -1231,6 +1231,11 @@ html, body {
       ui.form.address = lanSelection.address;
       ui.form.port = String(lanSelection.port);
       ui.form.code = '';
+    } else if (idTarget) {
+      ui.page = 'devices';
+      ui.connectTab = 'id';
+      ui.form.idTarget = idTarget;
+      ui.form.idSecret = '';
     }
     applyTheme(s.theme);
     updateSidebar();
@@ -1244,6 +1249,8 @@ html, body {
 
     if (lanSelection) {
       document.getElementById('f-code')?.focus();
+    } else if (idTarget) {
+      document.getElementById('f-id-secret')?.focus();
     } else if (activeId) {
       const el = document.getElementById(activeId);
       if (el && el.focus) {
@@ -1347,7 +1354,11 @@ html, body {
       if (data.event === 'lanDiscovery') {
         if (!ui.discovering) return;
         ui.discovering = false;
-        render(data.selected);
+        render({ lanSelection: data.selected });
+        return;
+      }
+      if (data.event === 'idConnectionRequired') {
+        render({ idTarget: data.target });
         return;
       }
       ui.state = data;

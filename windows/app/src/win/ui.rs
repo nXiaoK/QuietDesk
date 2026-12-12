@@ -112,6 +112,10 @@ fn directory_target(state: &Snapshot, uuid: Uuid) -> Option<DeviceId> {
     (state.device.nid != u32::from(nid) && state.devices.iter().filter(|other| other.device.nid == nid).count() == 1).then_some(nid)
 }
 
+fn take_id_prompt(pending: &Cell<Option<DeviceId>>) -> Option<Value> {
+    pending.take().map(|target| json!({"event": "idConnectionRequired", "target": target.grouped()}))
+}
+
 #[derive(serde::Serialize)]
 struct SharedDisplayChoice {
     id: Option<u32>,
@@ -184,6 +188,7 @@ struct Main {
     settings: Settings,
     selected_record: Cell<Option<usize>>,
     webview_records: RefCell<WebViewRecords>,
+    webview_id_prompt: Cell<Option<DeviceId>>,
     adopting_invitation: Cell<bool>,
     draft_tailnet: RefCell<Option<TailnetDraft>>,
     draft_synced_relay: RefCell<Option<RelayReference>>,
@@ -1668,6 +1673,7 @@ impl Main {
             return self.alert("请先登录账号。");
         }
         self.workspace.select(Page::IdConnect);
+        self.webview_id_prompt.set(nid);
         self.set_text(ID_TARGET, &nid.map_or_else(String::new, DeviceId::grouped));
         self.set_text(ID_SECRET, "");
         let _ = unsafe { SetFocus(Some(self.item(if nid.is_some() { ID_SECRET } else { ID_TARGET }))) };
@@ -4688,6 +4694,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             webview_action = true;
         }
         state.sync_webview(&main, webview_action);
+        if let Some(prompt) = take_id_prompt(&main.webview_id_prompt)
+            && let Some(webview) = state.webview.as_ref().filter(|webview| webview.is_visible())
+        {
+            webview.post_json(&prompt);
+        }
 
         LRESULT(0)
     }
@@ -4774,6 +4785,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             active_display: None,
             selected_record: Cell::new(None),
             webview_records: RefCell::default(),
+            webview_id_prompt: Cell::default(),
             adopting_invitation: Cell::new(false),
             draft_tailnet: RefCell::new(None),
             draft_synced_relay: RefCell::new(None),
@@ -4910,6 +4922,17 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn id_connection_prompt_delivers_only_the_target_once_per_request() {
+        let pending = Cell::default();
+        assert_eq!(take_id_prompt(&pending), None);
+        for target in ["123 004 009", "123 004 009", "123 004 010"] {
+            pending.set(Some(DeviceId::parse(target).unwrap()));
+            assert_eq!(take_id_prompt(&pending), Some(json!({"event": "idConnectionRequired", "target": target})));
+            assert_eq!(take_id_prompt(&pending), None);
+        }
+    }
 
     #[test]
     fn native_login_stays_open_for_account_actions_and_ignored_busy_cancellation() {

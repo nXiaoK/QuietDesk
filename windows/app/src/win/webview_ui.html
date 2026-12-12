@@ -703,6 +703,7 @@ html, body {
   const ui = {
     page: 'devices',
     connectTab: 'direct',
+    discovering: false,
     search: '',
     form: { address: '', port: '5908', code: '', idTarget: '', idSecret: '', serverUrl: '', headscaleUrl: '' },
     state: null,
@@ -821,7 +822,7 @@ html, body {
            </div>
          </div>
          <div style="display:flex;justify-content:flex-end;gap:8px;">
-           <button class="btn" data-act="open_lan_discover">局域网发现</button>
+           <button class="btn" data-act="open_lan_discover" ${ui.discovering ? 'disabled' : ''}>局域网发现</button>
            <button class="btn" data-act="open_manual_relay">手动中继</button>
            <button class="btn btn-primary" data-act="submit_connect">立即连接</button>
          </div>`;
@@ -1221,12 +1222,19 @@ html, body {
     }
   }
 
-  function render() {
+  function render(lanSelection = null) {
     const s = ui.state;
     if (!s) return;
     const activeId = document.activeElement?.id || '';
     const selStart = document.activeElement?.selectionStart;
     captureInputs();
+    if (lanSelection) {
+      ui.page = 'devices';
+      ui.connectTab = 'direct';
+      ui.form.address = lanSelection.address;
+      ui.form.port = String(lanSelection.port);
+      ui.form.code = '';
+    }
     applyTheme(s.theme);
     updateSidebar();
 
@@ -1237,7 +1245,9 @@ html, body {
     else if (ui.page === 'account') main.innerHTML = renderAccountPage(s);
     else if (ui.page === 'settings') main.innerHTML = renderSettingsPage(s);
 
-    if (activeId) {
+    if (lanSelection) {
+      document.getElementById('f-code')?.focus();
+    } else if (activeId) {
       const el = document.getElementById(activeId);
       if (el && el.focus) {
         el.focus();
@@ -1249,6 +1259,7 @@ html, body {
   }
 
   document.addEventListener('click', (e) => {
+    if (ui.discovering) return;
     const nav = e.target.closest('[data-page]');
     if (nav) {
       ui.page = nav.dataset.page;
@@ -1273,7 +1284,11 @@ html, body {
     if (!actEl) return;
     captureInputs();
     const act = actEl.dataset.act;
-    if (act === 'submit_connect') {
+    if (act === 'open_lan_discover') {
+      ui.discovering = true;
+      actEl.disabled = true;
+      send({ action: act });
+    } else if (act === 'submit_connect') {
       send({ action: 'connect', mode: ui.connectTab, address: ui.form.address, port: ui.form.port, code: ui.form.code });
     } else if (act === 'submit_id') {
       send({ action: 'connect_id', target: ui.form.idTarget, secret: ui.form.idSecret });
@@ -1311,7 +1326,7 @@ html, body {
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || ui.discovering || e.isComposing || e.repeat) return;
     const id = e.target?.id;
     if (id === 'f-address' || id === 'f-port' || id === 'f-code') {
       captureInputs();
@@ -1329,7 +1344,14 @@ html, body {
 
   if (window.chrome && window.chrome.webview) {
     window.chrome.webview.addEventListener('message', (event) => {
-      ui.state = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+      if (data.event === 'lanDiscovery') {
+        if (!ui.discovering) return;
+        ui.discovering = false;
+        render(data.selected);
+        return;
+      }
+      ui.state = data;
       render();
     });
   }

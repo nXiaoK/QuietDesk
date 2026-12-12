@@ -2209,6 +2209,30 @@ impl Main {
         self.show_connection_form();
     }
 
+    fn discover_lan(&self) -> Option<std::net::SocketAddrV4> {
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = super::lan_tools::discover(self.window);
+        self.modal_prompt_open.store(false, Ordering::Release);
+        match result {
+            Ok(Some(address)) => {
+                self.new_connection();
+                self.set_text(ADDRESS, &address.ip().to_string());
+                self.set_text(PORT, &address.port().to_string());
+                self.set_text(DEVICE_DETAIL, "已填入局域网地址。请核对目标并输入其配对码。");
+                let _ = unsafe { SetFocus(Some(self.item(CODE))) };
+                Some(address)
+            }
+            Ok(None) => {
+                self.set_text(DEVICE_DETAIL, "已取消局域网发现。");
+                None
+            }
+            Err(error) => {
+                self.alert(&error);
+                None
+            }
+        }
+    }
+
     fn select_connection_mode(&self, tailscale: bool) {
         if self.draft_synced_relay.replace(None).is_some() {
             self.set_text(ADDRESS, "");
@@ -3294,20 +3318,7 @@ impl Main {
                 }
             }
             (LAN_DISCOVER, BN_CLICKED) => {
-                self.modal_prompt_open.store(true, Ordering::Release);
-                let result = super::lan_tools::discover(self.window);
-                self.modal_prompt_open.store(false, Ordering::Release);
-                match result {
-                    Ok(Some(address)) => {
-                        self.new_connection();
-                        self.set_text(ADDRESS, &address.ip().to_string());
-                        self.set_text(PORT, &address.port().to_string());
-                        self.set_text(DEVICE_DETAIL, "已填入局域网地址。请核对目标并输入其配对码。");
-                        let _ = unsafe { SetFocus(Some(self.item(CODE))) };
-                    }
-                    Ok(None) => self.set_text(DEVICE_DETAIL, "已取消局域网发现。"),
-                    Err(error) => self.alert(&error),
-                }
+                self.discover_lan();
             }
             (LAN_WAKE, BN_CLICKED) => {
                 self.modal_prompt_open.store(true, Ordering::Release);
@@ -4113,7 +4124,7 @@ impl Main {
         })
     }
 
-    fn handle_webview_action(&mut self, raw: &str) {
+    fn handle_webview_action(&mut self, webview: &WebViewHost, raw: &str) {
         let Ok(payload) = serde_json::from_str::<Value>(raw) else {
             return;
         };
@@ -4127,11 +4138,10 @@ impl Main {
                 let port = payload.get("port").and_then(Value::as_str).unwrap_or("5908").trim();
                 let code = payload.get("code").and_then(Value::as_str).unwrap_or("").trim();
                 let mode = payload.get("mode").and_then(Value::as_str).unwrap_or("direct");
-                if mode == "tailnet" {
-                    self.workspace.set_tailscale_mode(true);
-                } else {
-                    self.workspace.set_tailscale_mode(false);
-                }
+                self.selected_record.set(None);
+                self.draft_synced_relay.replace(None);
+                self.draft_tailnet.replace(None);
+                self.workspace.set_tailscale_mode(mode == "tailnet");
                 self.set_text(ADDRESS, address);
                 self.set_text(PORT, port);
                 self.set_text(CODE, code);
@@ -4161,7 +4171,10 @@ impl Main {
             }
             "open_manual_relay" => self.command(MANUAL_RELAY, BN_CLICKED),
             "open_system_client" => self.command(SYSTEM_CLIENT, BN_CLICKED),
-            "open_lan_discover" => self.command(LAN_DISCOVER, BN_CLICKED),
+            "open_lan_discover" => {
+                let selected = self.discover_lan().map(|address| json!({"address": address.ip(), "port": address.port()}));
+                webview.post_json(&json!({"event": "lanDiscovery", "selected": selected}));
+            }
             "toggle_sharing" => self.toggle_sharing(),
             "copy_code" => self.command(COPY_CODE, BN_CLICKED),
             "new_code" => self.command(NEW_CODE, BN_CLICKED),
@@ -4579,18 +4592,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return LRESULT(0);
             }
-            WM_WEBVIEW_MESSAGE => {
-                if let Some(webview) = &state.webview {
-                    let messages = webview.drain_messages();
-                    if let Ok(mut main) = state.main.try_borrow_mut() {
-                        for msg in messages {
-                            main.handle_webview_action(&msg);
-                        }
-                        state.sync_webview(&main, true);
-                    }
-                }
-                return LRESULT(0);
-            }
             WM_NOTIFY if lparam.0 != 0 => {
                 let header = &*(lparam.0 as *const NMHDR);
                 if header.idFrom == DEVICE_TABLE {
@@ -4626,6 +4627,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return LRESULT(0);
             }
             WM_COMMAND
+            | WM_WEBVIEW_MESSAGE
             | WM_HOST_NOTICE
             | WM_UPDATE_EVENT
             | WM_TIMER
@@ -4645,11 +4647,21 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return LRESULT(0);
         };
         let mut next = Some((message, wparam, lparam));
+        let mut webview_action = false;
         while let Some((message, wparam, lparam)) = next {
-            main.dispatch_event(message, wparam, lparam);
+            if message == WM_WEBVIEW_MESSAGE {
+                if let Some(webview) = &state.webview {
+                    for payload in webview.drain_messages() {
+                        main.handle_webview_action(webview, &payload);
+                        webview_action = true;
+                    }
+                }
+            } else {
+                main.dispatch_event(message, wparam, lparam);
+            }
             next = state.pending.borrow_mut().pop_front();
         }
-        state.sync_webview(&main, false);
+        state.sync_webview(&main, webview_action);
 
         LRESULT(0)
     }

@@ -1,5 +1,22 @@
-#if os(iOS)
+import Foundation
 import QuietDeskCore
+
+extension FileTransferClient {
+    func downloadForMobileAccount(id: UUID, entry: FileBrowserEntry, directory: String,
+                                  progress: @escaping @Sendable (FileTransferProgress) -> Void) async throws -> FileTransferResult {
+        try FileTransferPath.validateName(entry.name)
+        do {
+            return try await download(id: id, sourcePath: entry.path, destinationDirectory: directory,
+                                      relativePath: entry.name, expectedSize: entry.size, expectedModifiedAt: nil,
+                                      resumeIfPartial: false, progress: progress)
+        } catch {
+            try? discardDownload(id: id, directory: directory, relativePath: entry.name)
+            throw error
+        }
+    }
+}
+
+#if os(iOS)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -159,14 +176,11 @@ struct MobileAccountFilesSheet: View {
     private func download(_ entry: FileBrowserEntry) {
         guard let folder else { return }
         run { client in
-            try FileTransferPath.validateName(entry.name)
             let id = UUID()
             active = id
-            let result = try await client.download(id: id, sourcePath: entry.path, destinationDirectory: folder.path,
-                                                   relativePath: entry.name, expectedSize: entry.size, expectedModifiedAt: nil,
-                                                   resumeIfPartial: false, progress: { @Sendable update in
+            let result = try await client.downloadForMobileAccount(id: id, entry: entry, directory: folder.path) { @Sendable update in
                 Task { @MainActor in showProgress(update, total: entry.size, id: id) }
-            })
+            }
             downloaded = URL(fileURLWithPath: result.finalPath)
             message = "已下载 \(result.bytes) 字节。"
         }

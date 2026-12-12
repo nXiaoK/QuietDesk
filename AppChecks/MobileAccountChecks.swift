@@ -1,0 +1,116 @@
+import Foundation
+import Network
+import QuietDeskCore
+
+@main
+struct MobileAccountChecks {
+    static func main() async {
+        do { try await run() }
+        catch { print("FAIL: \(error)"); exit(1) }
+    }
+
+    private static func run() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).resolvingSymlinksInPath()
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try await checkDownloads(in: root)
+    }
+
+    private static func checkDownloads(in root: URL) async throws {
+        let local = root.appendingPathComponent("local", isDirectory: true)
+        let remote = root.appendingPathComponent("remote", isDirectory: true)
+        for directory in [local, remote] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        let payload = Data(repeating: 37, count: 3 * 1024 * 1024)
+        let source = remote.appendingPathComponent("file.bin")
+        try payload.write(to: source)
+        let entry = FileBrowserEntry(name: source.lastPathComponent, path: source.path, kind: .file,
+                                     size: UInt64(payload.count), typeLabel: "File")
+        let traffic = PortMappingTraffic()
+        let host = FileTransferHost(scope: .directoryOnly(remote), hostName: "Synthetic host", traffic: traffic)
+        let key = try PairingKey.generate()
+        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: [.fileTransfer])
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        defer { listener.cancel(); host.stop() }
+        listener.newConnectionHandler = { connection in
+            let peer = Peer(connection: connection)
+            peer.onReady = { host.accept(peer) }
+            peer.start()
+        }
+        let port = try start(listener)
+        func openClient() async throws -> FileTransferClient {
+            let client = try FileTransferClient(host: "127.0.0.1", port: port, key: key, clientName: "Synthetic viewer",
+                                                localScope: .directoryOnly(local))
+            _ = try await client.connect()
+            return client
+        }
+
+        let complete = try await openClient()
+        let result = try await complete.downloadForMobileAccount(id: UUID(), entry: entry, directory: local.path) { _ in }
+        await complete.close()
+        let final = URL(fileURLWithPath: result.finalPath)
+        try require(try Data(contentsOf: final) == payload, "Completed mobile download changed the file")
+        traffic.setDesktopActive(true)
+        enum Interruption { case desktop, cancel, dismiss, disconnect }
+        var preserved: [String] = []
+        for action in [Interruption.desktop, .cancel, .dismiss, .dismiss, .disconnect] {
+            let client = try await openClient()
+            let id = UUID()
+            let partial = local.appendingPathComponent(".\(entry.name).\(id.uuidString.lowercased()).qdpart")
+            let transfer = Task {
+                if action == .desktop {
+                    return try await client.download(id: id, sourcePath: entry.path, destinationDirectory: local.path,
+                                                     relativePath: entry.name, expectedSize: entry.size, expectedModifiedAt: nil)
+                }
+                return try await client.downloadForMobileAccount(id: id, entry: entry, directory: local.path) { _ in }
+            }
+            try await waitUntil("No bytes received before \(action)") {
+                let attributes = try? FileManager.default.attributesOfItem(atPath: partial.path)
+                return (attributes?[.size] as? NSNumber)?.intValue ?? 0 > 0
+            }
+            switch action {
+            case .desktop: await client.close()
+            case .cancel: try await client.stopTransfer(id: id, deletePartial: true)
+            case .dismiss: transfer.cancel(); await client.close()
+            case .disconnect: host.stop()
+            }
+            do {
+                _ = try await transfer.value
+                throw DeskError.invalid("Interrupted download succeeded during \(action)")
+            } catch FileTransferClientError.stopped where action == .cancel {
+            } catch FileTransferClientError.disconnected where action != .cancel {
+            }
+            await client.close()
+            if action == .desktop { preserved = [partial.lastPathComponent, final.lastPathComponent].sorted() }
+            try require(try FileManager.default.contentsOfDirectory(atPath: local.path).sorted() == preserved,
+                        "\(action) left an orphaned file or removed a different transfer")
+            try require(try Data(contentsOf: final) == payload, "\(action) changed the completed download")
+        }
+        print("PASS mobile account download cancellation, repeated dismissal and disconnect preserve completed files and desktop partials")
+    }
+
+    private static func start(_ listener: NWListener) throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.start(queue: DispatchQueue(label: "checks.mobile.account.files"))
+        guard ready.wait(timeout: .now() + 8) == .success, let port = listener.port?.rawValue, port != 0 else {
+            throw DeskError.invalid("File listener did not start")
+        }
+        return port
+    }
+
+    private static func waitUntil(_ failure: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while !condition() {
+            guard ContinuousClock.now < deadline else { throw DeskError.invalid(failure) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private static func require(_ condition: @autoclosure () throws -> Bool, _ reason: String) throws {
+        guard try condition() else { throw DeskError.invalid(reason) }
+    }
+}

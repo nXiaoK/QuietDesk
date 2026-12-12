@@ -42,6 +42,26 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 事件、指标和单位以 [PerformanceDiagnostics.swift](../Sources/QuietDeskCore/PerformanceDiagnostics.swift)、[DiagnosticLog.swift](../Sources/QuietDesk/DiagnosticLog.swift) 和脚本为准。日志使用枚举事件、数值、可选的已校验构建标识与匿名连接/帧标识。性能窗口不记录画面内容、原始输入、剪贴板载荷或配对码。诊断启用会产生计时和写盘开销。
 
+## Windows 主控回显
+
+Mac 实屏已经响应、Windows 窗口稍后才更新时，先看 Windows「设置 → 诊断与关于 → 导出诊断日志」（原生界面为「隐私偏好 → 匿名诊断报告」）。在持续滚动或拖动时复现，结束后先导出再重新连接。`drawP50P95Ms` 是最近完成的一组绘制统计。要看连续变化，在本机 `%LOCALAPPDATA%\QuietDesk\logs` 查 `viewer draw stats` 的 `p50_p95_ms`，无需发送完整日志。以下字段不是 macOS JSONL 脚本的输入。
+
+每次成功绘出新画面后检查窗口是否已经满一秒，静止期不会定时造样本。`windowMs` 是实际跨度，`submitted` 为绘制提交数，`superseded` 为跳过的已发布画面数，不是网络丢包数。仅成功提交的新画面进入计时，未上屏的中间帧不计。每项最多取窗口内前 240 个样本，按最近秩输出 `[P50,P95]` 毫秒；`null` 表示未观测到，尚无完整窗口时不导出该字段。转色、上传和绘制可与别帧重叠，不要累加各段分位数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `matchedFrames` / `queuePeakFrames` | 匹配解码输出时间戳的样本数、这些帧提交时队列内视频帧数峰值（含自身，不含已取出的帧和流切换命令）。旧协议没有匹配时不估算队列与解码耗时。 |
+| `queue` / `decode` | 解码排队至取出、取出至匹配的 Media Foundation 输出。后者含准备、解码器内部缓冲和可能的开流操作。 |
+| `convert` / `publish` | 转为 BGRA、转色结束至交换可见帧。发布含等待交换锁，首帧还可能等待对端提交，并非纯锁耗时。 |
+| `waitForUpload` / `upload` | 发布至界面开始上传、位图创建或更新。前者高时关注 UI 线程、遮挡或最小化。 |
+| `draw` / `endDraw` | 本次绘制准备和命令提交、Direct2D `EndDraw` 调用耗时。 |
+| `queueToSubmit` | 同一帧进入解码队列至 `EndDraw` 返回，不含采集、网络、组帧以及桌面合成和屏幕扫描。不能当作点击到显示的耗时。 |
+| `buttonSamples` / `buttonDispatch` | 转发的鼠标按下与抬起样本数、系统消息生成至派发的粗粒度耗时。不是等待视频帧的时间。 |
+
+`viewer input send stats` 在有可靠输入时按控制链路心跳（默认约五秒）汇总 `count`、排队和写入的平均/峰值毫秒。只统计成功写入，不含 UDP 移动、对端接收或处理。上述计时不记录输入内容、坐标、画面或账号。`decoder low latency unconfirmed` 表示无法确认解码器低延迟选项，不能单凭它确定有缓存。
+
+两端都更新后，Windows 桌面观看 Mac 的普通会话可请求 `decodeWindowV1`。在低 RTT、近期 UDP 应答有效且连续出现重组完成后解码积压时，Mac 暂时把采集在途额度收紧到三帧，恢复流畅或失去进展时放开。它不跳过参考帧，也不提前确认解码；旧端不参与。若本地 `queueToSubmit` 很短但仍能看到延迟，再对照 Mac 的 `captureInterval`、`encode`、`videoOutstanding`、`videoAck` 和媒体 RTT。用同一相机拍两块屏幕的变化核实体验，不直接相减两台机器的时钟。
+
 ## macOS 线路质量实测
 
 对已保存的设备发起线路测速，按 15、30 或 60 秒测量选定候选。它建立测量用的配对连接，收集真实媒体，而已支持 `qualityProbeV1` 的宿主可在测量期间提供动态探针画面。检测记录来自 [RouteQualityBenchmarkRunner.swift](../Sources/QuietDesk/RouteQualityBenchmarkRunner.swift) 与 [RouteQualityBenchmark.swift](../Sources/QuietDeskCore/RouteQualityBenchmark.swift)。

@@ -10,6 +10,7 @@ use super::approved_connections::ApprovedConnections;
 use super::codec::{MediaFoundation, Picture, VideoDecoder};
 use super::desktop_session::DesktopLease;
 pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
+use super::diagnostic_export::{DecodeTiming, FrameTiming};
 use super::pipeline::WindowsHost;
 pub use super::route_history::Reason as DiagnosticRouteSelection;
 use super::session_effects::EndLock;
@@ -36,7 +37,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant as WallInstant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -1289,6 +1290,7 @@ pub struct Frame {
     pub bgra: Arc<Vec<u8>>,
     /// Counts pictures, so a reader can tell whether it has drawn this one.
     pub serial: u64,
+    pub(super) timing: Option<FrameTiming>,
 }
 
 /// Identifies the displayed coordinate space even when two monitors encode to the same video size.
@@ -1322,6 +1324,7 @@ impl DisplayGeometry {
 
 impl Frame {
     fn update(&mut self, picture: Picture<'_>) {
+        let converting = WallInstant::now();
         self.width = picture.width;
         self.height = picture.height;
         if Arc::get_mut(&mut self.bgra).is_none() {
@@ -1335,6 +1338,8 @@ impl Frame {
         } else {
             nv12_to_bgra(picture.luma, picture.chroma, self.width, self.height, picture.color, pixels);
         }
+        let converted = WallInstant::now();
+        self.timing = Some(FrameTiming { decode: None, converting, converted, published: converted });
     }
 
     pub(super) fn for_upload(&self, uploaded: Option<u64>) -> Option<Self> {
@@ -1343,6 +1348,9 @@ impl Frame {
 
     fn present(&mut self, next: &mut Self) {
         next.serial = self.serial + 1;
+        if let Some(timing) = &mut next.timing {
+            timing.published = WallInstant::now();
+        }
         std::mem::swap(self, next);
     }
 }
@@ -1418,7 +1426,7 @@ struct WindowsViewer<S: ViewerSink> {
 }
 
 enum DecodeCommand {
-    Packet { packet: VideoPacket, receipt: DecodeReceipt, first: bool, display: Option<DisplayGeometry> },
+    Packet { packet: VideoPacket, receipt: DecodeReceipt, first: bool, display: Option<DisplayGeometry>, queued: WallInstant, depth: usize },
     Commit(MediaStreamId),
 }
 
@@ -1458,7 +1466,7 @@ impl DecodeQueue {
         }
     }
 
-    fn send(&self, command: DecodeCommand) -> Result<()> {
+    fn send(&self, mut command: DecodeCommand) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err(DeskError::platform("视频解码已停止"));
@@ -1469,6 +1477,9 @@ impl DecodeQueue {
         }
         if state.in_flight_bytes + state.commands.iter().map(DecodeCommand::bytes).sum::<usize>() + command.bytes() > self.byte_limit {
             return Err(DeskError::platform("视频解码字节队列已满"));
+        }
+        if let DecodeCommand::Packet { depth, .. } = &mut command {
+            *depth = 1 + state.commands.iter().filter(|queued| matches!(queued, DecodeCommand::Packet { .. })).count();
         }
         state.commands.push_back(command);
         self.ready.notify_one();
@@ -1602,7 +1613,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     }
     fn video(&mut self, packet: VideoPacket) -> Result<()> {
         let receipt = DecodeReceipt::Legacy(packet.sequence);
-        self.packets.send(DecodeCommand::Packet { packet, receipt, first: false, display: self.display })
+        self.packets.send(DecodeCommand::Packet { packet, receipt, first: false, display: self.display, queued: WallInstant::now(), depth: 0 })
     }
 
     fn media_receiving(&mut self, stream: Option<MediaStreamId>) {
@@ -1616,7 +1627,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
             // Display metadata can arrive after the first packet on the media connection.
             self.media_display = self.display;
         }
-        self.packets.send(DecodeCommand::Packet { packet, receipt, first, display: self.media_display })
+        self.packets.send(DecodeCommand::Packet { packet, receipt, first, display: self.media_display, queued: WallInstant::now(), depth: 0 })
     }
 
     fn media_committed(&mut self, stream: MediaStreamId) -> Result<()> {
@@ -1726,8 +1737,10 @@ fn decode<S: ViewerSink>(
     let mut output = Frame::default();
     let mut legacy_output = Frame::default();
     while let Some(command) = packets.recv() {
-        let (packet, receipt, first, display) = match command {
-            DecodeCommand::Packet { packet, receipt, first, display } => (packet, receipt, first, display),
+        let (packet, receipt, first, display, timing) = match command {
+            DecodeCommand::Packet { packet, receipt, first, display, queued, depth } => {
+                (packet, receipt, first, display, DecodeTiming { queued, started: WallInstant::now(), depth })
+            }
             DecodeCommand::Commit(stream) => {
                 if present_opening(packets, &frame, &mut candidate, &mut output, stream)? {
                     sink.event(ViewerEvent::MediaCommitted(stream));
@@ -1811,15 +1824,18 @@ fn decode<S: ViewerSink>(
                 if packets.while_current(stream, || ()).is_none() {
                     return Ok(());
                 }
-                pending.push_back((decoder.next_sample_time(), receipt));
+                pending.push_back((decoder.next_sample_time(), receipt, timing));
                 decoder.decode(&annex_b, &packet.sps, |picture| {
                     let Some(time) = picture.sample_time else { return };
-                    let Some(position) = pending.iter().position(|(tag, _)| *tag == time) else { return };
-                    let (_, completed) = pending.remove(position).expect("a picture with this sample time is pending");
+                    let Some(position) = pending.iter().position(|(tag, ..)| *tag == time) else { return };
+                    let (_, completed, decoded) = pending.remove(position).expect("a picture with this sample time is pending");
                     output.stream = Some(stream);
                     output.codec = Some(packet.codec);
                     output.display = display;
                     output.update(picture);
+                    if let Some(timing) = &mut output.timing {
+                        timing.decode = Some(decoded);
+                    }
                     if first {
                         packets.while_current(stream, || {
                             candidate = Some(stream);
@@ -2240,8 +2256,8 @@ mod display_tests {
         let retired = *retired;
         assert!(queue.while_current(retired, || unreachable!("retired decodes cannot publish or acknowledge")).is_none());
         drop(in_flight);
-        assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Legacy(2), .. })));
-        assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Media(id, 6), first: true, .. }) if id == next));
+        assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Legacy(2), depth: 1, .. })));
+        assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Media(id, 6), first: true, depth: 2, .. }) if id == next));
 
         let frame = Mutex::new(Frame { stream: Some(stream), serial: 1, ..Frame::default() });
         let mut candidate = Some(next);

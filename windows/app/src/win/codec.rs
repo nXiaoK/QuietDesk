@@ -502,14 +502,13 @@ impl VideoDecoder {
     fn configure(transform: IMFTransform, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         unsafe {
             // Without this the decoder holds frames back for reordering the stream never uses.
-            if let Ok(attributes) = transform.GetAttributes() {
-                let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
-            }
-            if let Ok(control) = transform.cast::<ICodecAPI>() {
+            let attributes = transform.GetAttributes().ok();
+            let attribute_set = attributes.as_ref().is_some_and(|attributes| attributes.SetUINT32(&MF_LOW_LATENCY, 1).is_ok());
+            let control = transform.cast::<ICodecAPI>().ok();
+            let codec_set = control.as_ref().is_some_and(|control| {
                 // The Microsoft H.264 decoder expects VT_UI4 for this option.
-                let enabled = VARIANT::from(1u32);
-                let _ = control.SetValue(&CODECAPI_AVLowLatencyMode, std::ptr::from_ref(&enabled).cast());
-            }
+                codec_option(control, &CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32)) == S_OK
+            });
             let input = video_type(match codec {
                 VideoCodec::H264 => &MFVideoFormat_H264,
                 VideoCodec::Hevc => &MFVideoFormat_HEVC,
@@ -526,6 +525,13 @@ impl VideoDecoder {
             decoder.choose_output().map_err(failed("配置 视频解码输出"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(failed("启动 视频解码器"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(failed("启动 视频解码器"))?;
+            let attribute_value = attributes.and_then(|attributes| attributes.GetUINT32(&MF_LOW_LATENCY).ok());
+            let codec_value = control.and_then(|control| control.GetValue(&CODECAPI_AVLowLatencyMode).ok()).and_then(|value| u32::try_from(&value).ok());
+            if !(attribute_set || codec_set) || codec_value.or(attribute_value) != Some(1) {
+                log::warn!(
+                    "{codec:?} decoder low latency unconfirmed: attribute_set={attribute_set} codec_set={codec_set} attribute={attribute_value:?} codec={codec_value:?}"
+                );
+            }
             Ok(decoder)
         }
     }

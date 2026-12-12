@@ -3,6 +3,7 @@
 use super::account_routes::ViewerToolsRoute;
 use super::app::{DisplayGeometry, Frame, ViewerLaunch, ViewerSink, ViewerTarget};
 use super::clipboard;
+use super::diagnostic_export::{DrawStats, UploadTiming};
 use super::localization::Message as L;
 use super::relative_mouse::RelativeMouse;
 use super::settings::{PROFESSIONAL_QUALITY, SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
@@ -392,26 +393,6 @@ impl SessionMetrics {
     }
 }
 
-#[derive(Default)]
-struct DrawStats {
-    since: Option<Instant>,
-    submitted: u64,
-    superseded: u64,
-}
-
-impl DrawStats {
-    fn record(&mut self, now: Instant, previous: Option<u64>, serial: u64) {
-        let elapsed = now.duration_since(*self.since.get_or_insert(now));
-        self.submitted += 1;
-        self.superseded += previous.map_or(0, |last| serial.saturating_sub(last).saturating_sub(1));
-        if elapsed < Duration::from_secs(1) {
-            return;
-        }
-        log::info!("viewer draw stats window_ms={} submitted={} superseded={}", elapsed.as_millis(), self.submitted, self.superseded,);
-        *self = Self { since: Some(now), ..Self::default() };
-    }
-}
-
 type DisplayGroup = Rc<std::cell::RefCell<std::collections::BTreeMap<isize, (Option<u32>, Option<u32>)>>>;
 
 struct Canvas {
@@ -432,6 +413,7 @@ struct Canvas {
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
     bitmap: Option<(ID2D1Bitmap, usize, usize)>,
     uploaded_serial: Option<u64>,
+    uploaded_timing: Option<UploadTiming>,
     presented_serial: Option<u64>,
     presented_at: Option<Instant>,
     screenshot_pending: bool,
@@ -677,6 +659,7 @@ fn open_window(
             target: None,
             bitmap: None,
             uploaded_serial: None,
+            uploaded_timing: None,
             presented_serial: None,
             presented_at: None,
             screenshot_pending: false,
@@ -1630,10 +1613,12 @@ impl Canvas {
                 }
                 self.bitmap = None;
                 self.uploaded_serial = None;
+                self.uploaded_timing = None;
             }
             let Some((target, chrome_brush)) = self.target.clone() else { return };
             let upload = self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial);
             if let Some(frame) = upload {
+                let started = Instant::now();
                 let pixels = frame.bgra.as_ptr().cast();
                 let stride = (frame.width * 4) as u32;
                 let copied = if let Some((bitmap, _, _)) = self.bitmap.as_ref().filter(|(_, w, h)| (*w, *h) == (frame.width, frame.height)) {
@@ -1644,12 +1629,14 @@ impl Canvas {
                     target.CreateBitmap(size, Some(pixels), stride, &properties).map(|bitmap| self.bitmap = Some((bitmap, frame.width, frame.height))).is_ok()
                 };
                 if copied {
+                    self.uploaded_timing = frame.timing.map(|frame| UploadTiming { frame, started, finished: Instant::now() });
                     self.uploaded_serial = Some(frame.serial);
                     self.uploaded_codec = frame.codec;
                     self.uploaded_display = frame.display;
                     self.drawn_stream = frame.stream;
                 }
             }
+            let drawing = Instant::now();
             let current = target.GetPixelSize();
             if (current.width, current.height) != (size.width, size.height) {
                 let _ = target.Resize(&size);
@@ -1702,6 +1689,7 @@ impl Canvas {
             {
                 log::debug!("could not draw the independent cursor: {error}");
             }
+            let ending = Instant::now();
             if target.EndDraw(None, None).is_err() {
                 self.presented_serial = None;
                 self.presented_at = None;
@@ -1711,13 +1699,14 @@ impl Canvas {
             } else if painted {
                 self.presented_stream = self.drawn_stream;
                 if let Some((_, width, height)) = self.bitmap.as_ref().filter(|_| self.presented_serial != self.uploaded_serial) {
-                    if let Some(serial) = self.uploaded_serial {
-                        self.draw_stats.record(Instant::now(), self.presented_serial, serial);
-                    }
+                    let submitted = Instant::now();
+                    let window = self
+                        .uploaded_serial
+                        .and_then(|serial| self.draw_stats.record(self.presented_serial, serial, self.uploaded_timing.take(), drawing, ending, submitted));
                     self.session_metrics.presented += 1;
                     self.presented_serial = self.uploaded_serial;
-                    self.presented_at = Some(Instant::now());
-                    self.diagnostic.frame(*width, *height, self.uploaded_codec);
+                    self.presented_at = Some(submitted);
+                    self.diagnostic.frame(*width, *height, self.uploaded_codec, window);
                 }
                 let changed_display = self.presented_display != self.uploaded_display;
                 self.presented_display = self.uploaded_display;
@@ -2807,7 +2796,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if canvas.controlling() && !canvas.marking =>
             {
                 let down = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
-                let pressed_at = message_timestamp(GetMessageTime() as u32, GetTickCount64());
+                let dispatched = GetTickCount64();
+                let pressed_at = message_timestamp(GetMessageTime() as u32, dispatched);
                 let (x, y) = point(lparam);
                 let button = match message {
                     WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
@@ -2835,6 +2825,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     }
                 }
                 canvas.flush_move();
+                canvas.draw_stats.button(Duration::from_millis(dispatched).saturating_sub(pressed_at));
                 let input = canvas.translator.button(button, down, position.0, position.1, pressed_at, (x, y));
                 canvas.send(ViewerCommand::Input(input));
                 if down {

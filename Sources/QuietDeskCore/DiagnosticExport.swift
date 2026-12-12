@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public struct DiagnosticExport: Encodable, Sendable {
     public enum Platform: String, Encodable, Sendable { case macOS, iOS }
@@ -57,8 +58,7 @@ public struct DiagnosticExport: Encodable, Sendable {
 }
 
 public final class DiagnosticExportRecorder: @unchecked Sendable {
-    private static let latestLock = NSLock()
-    private static var latest: DiagnosticExportRecorder?
+    private static let latest = OSAllocatedUnfairLock(initialState: Optional<DiagnosticExportRecorder>.none)
     private let lock = NSLock()
     private let startedAt = SessionClock.now
     private var report: DiagnosticExport
@@ -71,12 +71,12 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
 
     public static func begin(platform: DiagnosticExport.Platform, environment: DiagnosticExport.Environment = .unknown) -> DiagnosticExportRecorder {
         let recorder = DiagnosticExportRecorder(platform: platform, environment: environment)
-        latestLock.withLock { latest = recorder }
+        latest.withLock { $0 = recorder }
         return recorder
     }
 
     public static func snapshot(platform: DiagnosticExport.Platform, environment: DiagnosticExport.Environment = .unknown) -> DiagnosticExport {
-        guard let recorder = latestLock.withLock({ latest }) else {
+        guard let recorder = latest.withLock({ $0 }) else {
             return DiagnosticExport(platform: platform, environment: environment)
         }
         return recorder.lock.withLock {

@@ -1,6 +1,7 @@
 import CoreMedia
 import Foundation
 import Network
+import os
 import QuietDeskCore
 
 private enum CheckError: Error { case missingFrame, timedOut, invalidExport }
@@ -9,6 +10,17 @@ private enum CheckError: Error { case missingFrame, timedOut, invalidExport }
 struct DiagnosticExportChecks {
     static func main() throws {
         let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let inconsistent = OSAllocatedUnfairLock(initialState: false)
+        DispatchQueue.concurrentPerform(iterations: 200) { index in
+            let platform: DiagnosticExport.Platform = index.isMultiple(of: 2) ? .macOS : .iOS
+            let session = DiagnosticExportRecorder.begin(platform: platform, environment: .loopback)
+            session.update { $0.width = index; $0.height = index + 1 }
+            let report = DiagnosticExportRecorder.snapshot(platform: platform)
+            if report.platform != platform || report.height != report.width.map({ $0 + 1 }) {
+                inconsistent.withLock { $0 = true }
+            }
+        }
+        guard !inconsistent.withLock({ $0 }) else { throw CheckError.invalidExport }
         let syntheticWindow = PerformanceSummary(metric: .decode, unit: .microseconds,
                                                  count: 1, minimum: 1, maximum: 1, mean: 1, p95UpperBound: 1,
                                                  worstIdentifier: 987654321, windowMilliseconds: 5)

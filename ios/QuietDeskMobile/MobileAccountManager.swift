@@ -503,18 +503,23 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
 
     func validate(_ route: MobileAccountRoute) throws {
         do {
-            try Task.checkCancellation()
-            guard MobileAccountMembership(snapshot) == route.membership else { throw CancellationError() }
-            if let offer = route.offer {
-                guard snapshot?.endedSessions?.contains(offer.id) != true else {
-                    throw AccountKernelError(code: "no_session", message: "连接已过期，请重新发起。")
-                }
-            } else if snapshot?.devices.contains(where: { $0.uuid == route.target.uuid }) != true {
-                throw AccountKernelError(code: "not_found", message: "对端设备已从账号中移除")
-            }
+            try Self.validate(snapshot, membership: route.membership, deviceID: route.target.uuid, offerID: route.offer?.id)
         } catch {
             route.close()
             throw error
+        }
+    }
+
+    static func validate(_ snapshot: AccountStateSnapshot?, membership: MobileAccountMembership,
+                         deviceID: UUID, offerID: String? = nil) throws {
+        try Task.checkCancellation()
+        guard MobileAccountMembership(snapshot) == membership else { throw CancellationError() }
+        if let offerID {
+            guard snapshot?.endedSessions?.contains(offerID) != true else {
+                throw AccountKernelError(code: "no_session", message: "连接已过期，请重新发起。")
+            }
+        } else if snapshot?.devices.contains(where: { $0.uuid == deviceID }) != true {
+            throw AccountKernelError(code: "not_found", message: "对端设备已从账号中移除")
         }
     }
 

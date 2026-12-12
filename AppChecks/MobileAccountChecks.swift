@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Network
 import QuietDeskCore
@@ -14,8 +15,60 @@ struct MobileAccountChecks {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkAccountFileRequest()
         try await checkDownloads(in: root)
         try checkAccountAliases(in: root)
+    }
+
+    @MainActor
+    private static func checkAccountFileRequest() async throws {
+        final class Feed {
+            @Published var snapshot: AccountStateSnapshot?
+        }
+        let local = AccountLocalDeviceState(uuid: UUID(), name: "Viewer")
+        let account = AccountProfileState(id: UUID(), username: "viewer", displayName: "Viewer")
+        let peer = AccountPeerState(uuid: UUID(), nid: 123456789, name: "Desk", platform: "macos",
+                                    online: true, status: .connectable)
+        let original = AccountStateSnapshot(rev: 1, phase: .loggedIn, account: account, device: local,
+                                            devices: [peer], revokedAt: [peer.uuid.uuidString: 7])
+        let revoked = AccountStateSnapshot(rev: 2, phase: .loggedIn, account: account, device: local,
+                                           devices: [peer], revokedAt: [peer.uuid.uuidString: 8])
+        let removed = AccountStateSnapshot(rev: 2, phase: .loggedIn, account: account, device: local)
+        let replaced = AccountStateSnapshot(rev: 2, phase: .loggedIn, account: account,
+                                            device: .init(uuid: UUID(), name: "Other"), devices: [peer])
+        let feed = Feed()
+        for updated in [revoked, removed, replaced, nil] {
+            feed.snapshot = original
+            guard let request = MobileAccountFileRequest(snapshot: original, deviceID: peer.uuid) else {
+                throw DeskError.invalid("Missing file request")
+            }
+            try request.validate(original)
+            var rejectedBeforeAssignment = false
+            let subscription = feed.$snapshot.dropFirst().sink { published in
+                do { try request.validate(published) }
+                catch {
+                    rejectedBeforeAssignment = feed.snapshot == original
+                    request.close()
+                }
+            }
+            feed.snapshot = updated
+            subscription.cancel()
+            try require(rejectedBeforeAssignment, "The file request read stale state during snapshot publication")
+            do {
+                try request.validate(original)
+                throw DeskError.invalid("Closed file request accepted a late result")
+            } catch is CancellationError {}
+        }
+        guard let opening = MobileAccountFileRequest(snapshot: original, deviceID: peer.uuid) else {
+            throw DeskError.invalid("Missing opening request")
+        }
+        let cancelled = Task { @MainActor in try opening.validate(original) }
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            throw DeskError.invalid("Cancelled file request opened a route")
+        } catch is CancellationError {}
+        print("PASS published account snapshot, removed and revoked devices, stale results and cancelled file requests")
     }
 
     private static func checkAccountAliases(in root: URL) throws {

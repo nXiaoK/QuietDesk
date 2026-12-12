@@ -1,6 +1,31 @@
 import Foundation
 import QuietDeskCore
 
+@MainActor
+final class MobileAccountFileRequest {
+    private let membership: MobileAccountMembership
+    private let deviceID: UUID
+    private let revocation: Int64
+    private var closed = false
+
+    init?(snapshot: AccountStateSnapshot?, deviceID: UUID) {
+        guard let membership = MobileAccountMembership(snapshot) else { return nil }
+        self.membership = membership
+        self.deviceID = deviceID
+        revocation = snapshot?.revocationCutoffs[deviceID] ?? 0
+    }
+
+    func validate(_ snapshot: AccountStateSnapshot?) throws {
+        guard !closed else { throw CancellationError() }
+        try MobileAccountManager.validate(snapshot, membership: membership, deviceID: deviceID)
+        guard (snapshot?.revocationCutoffs[deviceID] ?? 0) <= revocation else {
+            throw DeskError.invalid("对端设备已从账号中移除")
+        }
+    }
+
+    func close() { closed = true }
+}
+
 extension FileTransferClient {
     func downloadForMobileAccount(id: UUID, entry: FileBrowserEntry, directory: String,
                                   progress: @escaping @Sendable (FileTransferProgress) -> Void) async throws -> FileTransferResult {
@@ -25,7 +50,7 @@ struct MobileAccountFilesSheet: View {
     let device: AccountPeerState
     @Environment(\.dismiss) private var dismiss
     @State private var route: MobileAccountRoute?
-    @State private var revocations: [UUID: Int64] = [:]
+    @State private var request: MobileAccountFileRequest?
     @State private var client: FileTransferClient?
     @State private var listing: FileDirectoryListing?
     @State private var folder: URL?
@@ -76,7 +101,7 @@ struct MobileAccountFilesSheet: View {
             .navigationTitle(device.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("关闭") { close(); dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     Button("上传") { importing = true }
                         .disabled(listing?.isVirtualRoot != false || work != nil || client == nil)
@@ -98,9 +123,9 @@ struct MobileAccountFilesSheet: View {
             case .failure(let error): message = error.localizedDescription
             }
         }
-        .onReceive(account.$snapshot) { _ in
-            if let route {
-                do { try validate(route) }
+        .onReceive(account.$snapshot) { snapshot in
+            if let request {
+                do { try request.validate(snapshot) }
                 catch { close(); message = "账号线路已失效。" }
             }
         }
@@ -108,31 +133,35 @@ struct MobileAccountFilesSheet: View {
     }
 
     private func open() async {
+        guard !Task.isCancelled, request == nil else { return }
+        guard let request = MobileAccountFileRequest(snapshot: account.snapshot, deviceID: device.uuid) else {
+            message = "账号线路已失效。"
+            return
+        }
+        self.request = request
         do {
+            try request.validate(account.snapshot)
             let base = try FileManager.default.url(for: .documentDirectory, in: .userDomainMask,
                                                    appropriateFor: nil, create: true).resolvingSymlinksInPath()
             let directory = base.appendingPathComponent("QuietDesk Files", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            revocations = account.snapshot?.revocationCutoffs ?? [:]
             let route = try await account.openRoute(to: device.uuid, reuse: false)
+            guard self.request === request else { route.close(); return }
             self.route = route
+            try request.validate(account.snapshot)
             let client = try FileTransferClient(host: route.endpoint.host, port: route.endpoint.port,
                                                 key: route.credential.pairingKey, localScope: .directoryOnly(directory))
             self.client = client
             _ = try await client.connect()
-            try validate(route)
+            try request.validate(account.snapshot)
+            let listing = try await client.listDirectory("")
+            try request.validate(account.snapshot)
             folder = directory
-            listing = try await client.listDirectory("")
+            self.listing = listing
         } catch {
+            guard self.request === request else { return }
             close()
             if !Task.isCancelled { message = error.localizedDescription }
-        }
-    }
-
-    private func validate(_ route: MobileAccountRoute) throws {
-        try account.validate(route)
-        guard account.snapshot?.revocations(newerThan: revocations).contains(device.uuid) != true else {
-            throw DeskError.invalid("对端设备已从账号中移除")
         }
     }
 
@@ -201,6 +230,8 @@ struct MobileAccountFilesSheet: View {
     }
 
     private func close() {
+        request?.close()
+        request = nil
         work?.cancel()
         if let client { Task { await client.close() } }
         client = nil

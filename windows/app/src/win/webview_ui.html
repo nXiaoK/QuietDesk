@@ -905,9 +905,10 @@ html, body {
     const pr = s.privilege || {};
     const bannerClass = pr.elevated ? 'emerald' : (pr.uipiBlockedCount > 0 ? 'coral' : 'amber');
     const codeText = sh.code ? (sh.codeVisible ? sh.code : '••••••') : '未生成';
-    const displays = (sh.displays || ['主显示器']).map((label, idx) =>
-      `<option value="${idx}" ${idx === sh.sharedDisplayIndex ? 'selected' : ''}>${esc(label)}</option>`
-    ).join('');
+    const choices = sh.displays || [];
+    const prompt = !choices.length ? '暂无可用显示器' : '请选择共享显示器';
+    const displays = (choices.some(choice => choice.selected) ? '' : `<option value="" selected disabled>${prompt}</option>`) +
+      choices.map(choice => `<option value="${choice.id === null ? 'primary' : esc(choice.id)}" ${choice.selected ? 'selected' : ''}>${esc(choice.label)}</option>`).join('');
     const limits = (sh.qualityLimits || []).map((label, idx) =>
       `<option value="${idx}" ${idx === sh.qualityLimit ? 'selected' : ''}>${esc(label)}</option>`
     ).join('');
@@ -981,9 +982,9 @@ html, body {
           <div class="row">
             <div class="row-info">
               <div class="row-title">共享显示器</div>
-              <div class="row-sub">选择被远程查看和控制的本机屏幕</div>
+              <div class="row-sub">${sh.missingDisplay ? '上次选择的显示器已不可用，请重新选择' : '选择被远程查看和控制的本机屏幕'}</div>
             </div>
-            <select class="select" data-select="set_shared_display">${displays}</select>
+            <select class="select" data-select="set_shared_display" ${choices.length ? '' : 'disabled'}>${displays}</select>
           </div>
           <div class="row">
             <div class="row-info">
@@ -1297,7 +1298,13 @@ html, body {
     }
     const sel = e.target.closest('[data-select]');
     if (sel) {
-      send({ action: sel.dataset.select, index: Number(sel.value) });
+      const action = sel.dataset.select;
+      if (action === 'set_shared_display') {
+        const choice = ui.state.sharing.displays.find(item => (item.id === null ? 'primary' : String(item.id)) === sel.value);
+        if (choice) send({ action, displayId: choice.id });
+      } else {
+        send({ action, index: Number(sel.value) });
+      }
     }
   });
 

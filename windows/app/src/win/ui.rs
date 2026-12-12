@@ -112,6 +112,27 @@ fn directory_target(state: &Snapshot, uuid: Uuid) -> Option<DeviceId> {
     (state.device.nid != u32::from(nid) && state.devices.iter().filter(|other| other.device.nid == nid).count() == 1).then_some(nid)
 }
 
+#[derive(serde::Serialize)]
+struct SharedDisplayChoice {
+    id: Option<u32>,
+    label: String,
+    selected: bool,
+}
+
+fn shared_display_choices(displays: &[RemoteDisplayInfo], active: Option<u32>, preference: Option<u32>) -> Vec<SharedDisplayChoice> {
+    if displays.is_empty() {
+        return Vec::new();
+    }
+    let follow = preference.is_none() && active.is_none_or(|id| displays.iter().any(|display| display.id == id && display.is_main));
+    let mut choices = vec![SharedDisplayChoice { id: None, label: "跟随主显示器".into(), selected: follow }];
+    choices.extend(displays.iter().map(|display| SharedDisplayChoice {
+        id: Some(display.id),
+        label: display_label(display),
+        selected: !follow && active.or(preference) == Some(display.id),
+    }));
+    choices
+}
+
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
     first.port == second.port
         && first.address.eq_ignore_ascii_case(&second.address)
@@ -613,20 +634,17 @@ impl Main {
     fn show_displays(&mut self, displays: Vec<RemoteDisplayInfo>, selected: Option<u32>) {
         self.displays = displays;
         self.active_display = selected;
+        self.refresh_display_choices();
+    }
+
+    fn refresh_display_choices(&self) {
         self.message(SHARED_DISPLAY, CB_RESETCONTENT, 0, 0);
-        if self.displays.is_empty() {
-            return;
+        for (index, choice) in shared_display_choices(&self.displays, self.active_display, self.settings.shared_display).iter().enumerate() {
+            self.message(SHARED_DISPLAY, CB_ADDSTRING, 0, wide(&choice.label).as_ptr() as isize);
+            if choice.selected {
+                self.message(SHARED_DISPLAY, CB_SETCURSEL, index, 0);
+            }
         }
-        self.message(SHARED_DISPLAY, CB_ADDSTRING, 0, wide("跟随主显示器").as_ptr() as isize);
-        let mut choice = selected.or(self.settings.shared_display);
-        if self.settings.shared_display.is_none() && selected.is_some_and(|id| self.displays.iter().any(|d| d.id == id && d.is_main)) {
-            choice = None;
-        }
-        for display in &self.displays {
-            self.message(SHARED_DISPLAY, CB_ADDSTRING, 0, wide(&display_label(display)).as_ptr() as isize);
-        }
-        let index = self.displays.iter().position(|display| Some(display.id) == choice).map_or(0, |index| index + 1);
-        self.message(SHARED_DISPLAY, CB_SETCURSEL, index, 0);
     }
 
     fn refresh_displays(&mut self) {
@@ -636,6 +654,22 @@ impl Main {
                 self.show_displays(Vec::new(), None);
                 self.set_text(HOST_STATUS, &format!("无法读取显示器：{error}"));
             }
+        }
+    }
+
+    fn select_shared_display(&mut self, selected: Option<u32>) {
+        self.refresh_displays();
+        if self.displays.is_empty() || selected.is_some_and(|id| !self.displays.iter().any(|display| display.id == id)) {
+            return self.alert("所选显示器当前不可用，请重新选择共享显示器。");
+        }
+        if let Some(sharing) = &self.sharing {
+            if sharing.send(HostCommand::SelectDisplay(selected)).is_err() {
+                self.alert("共享已结束，无法切换显示器。");
+            }
+        } else {
+            self.settings.shared_display = selected;
+            self.save();
+            self.refresh_display_choices();
         }
     }
 
@@ -2566,6 +2600,12 @@ impl Main {
             return self.alert("请在当前会话结束后，再为下一次会话选择结束锁屏。");
         }
         let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert(L::port_invalid.text()) };
+        if let Some(id) = self.settings.shared_display {
+            self.refresh_displays();
+            if !self.displays.iter().any(|display| display.id == id) {
+                return self.alert("上次选择的显示器已不可用，请重新选择后再开启共享。");
+            }
+        }
         let account_only =
             self.settings.host_code.is_none() && self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn);
         let key = if account_only {
@@ -2776,6 +2816,9 @@ impl Main {
             }
             HostNotice::Session(HostEvent::LocalDisplaySelected(preference)) => {
                 self.settings.shared_display = preference;
+                if self.participants.is_empty() {
+                    self.active_display = None;
+                }
                 self.save();
                 self.refresh_displays();
             }
@@ -3349,21 +3392,11 @@ impl Main {
                 self.refresh_tailnet_controls();
             }
             (SHARED_DISPLAY, CBN_SELCHANGE) => {
-                let choice = self.message(id, CB_GETCURSEL, 0, 0);
-                let selected = match choice {
-                    0 => None,
-                    index if index > 0 => {
-                        let Some(display) = self.displays.get(index as usize - 1) else { return };
-                        Some(display.id)
-                    }
-                    _ => return,
-                };
-                if let Some(sharing) = &self.sharing {
-                    let _ = sharing.send(HostCommand::SelectDisplay(selected));
-                    self.refresh_displays();
-                } else {
-                    self.settings.shared_display = selected;
-                    self.save();
+                let choices = shared_display_choices(&self.displays, self.active_display, self.settings.shared_display);
+                if let Ok(index) = usize::try_from(self.message(id, CB_GETCURSEL, 0, 0))
+                    && let Some(choice) = choices.get(index)
+                {
+                    self.select_shared_display(choice.id);
                 }
             }
             (AUTO_RECONNECT | DRAFT_RECONNECT, BN_CLICKED) => {
@@ -3911,8 +3944,7 @@ impl Main {
             })
             .collect();
 
-        let display_labels: Vec<String> =
-            if self.displays.is_empty() { vec!["主显示器".to_owned()] } else { self.displays.iter().map(display_label).collect() };
+        let display_choices = shared_display_choices(&self.displays, self.active_display, self.settings.shared_display);
 
         let account_snapshot = self.account.get().and_then(|account| account.snapshot());
         let directory_id = self.webview_directory.borrow_mut().update(account_snapshot.as_deref());
@@ -4004,8 +4036,8 @@ impl Main {
                 "codeVisible": self.host_code_visible,
                 "allowControl": self.settings.allow_control,
                 "allowClipboard": self.settings.clipboard,
-                "sharedDisplayIndex": self.message(SHARED_DISPLAY, CB_GETCURSEL, 0, 0).max(0),
-                "displays": display_labels,
+                "displays": display_choices,
+                "missingDisplay": self.settings.shared_display.is_some_and(|id| !self.displays.iter().any(|display| display.id == id)),
                 "qualityLimit": self.settings.quality_limit,
                 "qualityLimits": QUALITY_LIMITS.map(|(label, _)| label),
                 "macModifiers": usize::from(self.settings.mac_modifiers != MacModifierMapping::CommandAsControl),
@@ -4120,9 +4152,11 @@ impl Main {
                 self.command(ALLOW_CLIPBOARD, BN_CLICKED);
             }
             "set_shared_display" => {
-                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
-                    self.message(SHARED_DISPLAY, CB_SETCURSEL, index, 0);
-                    self.command(SHARED_DISPLAY, CBN_SELCHANGE);
+                if let Some(value) = payload.get("displayId")
+                    && let Ok(selected) = serde_json::from_value::<Option<u32>>(value.clone())
+                    && selected != Some(0)
+                {
+                    self.select_shared_display(selected);
                 }
             }
             "set_quality_limit" => {
@@ -4799,6 +4833,26 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn sharing_choices_distinguish_following_from_pinning_and_missing_displays() {
+        let mut displays = [RemoteDisplayInfo::new(41, "A", 1920, 1080, true), RemoteDisplayInfo::new(92, "B", 1920, 1080, false)];
+        let selected = |displays: &[RemoteDisplayInfo], active, preference| {
+            shared_display_choices(displays, active, preference).iter().filter(|choice| choice.selected).map(|choice| choice.id).collect::<Vec<_>>()
+        };
+        let choices = shared_display_choices(&displays, None, None);
+        assert_eq!(choices.iter().map(|choice| choice.id).collect::<Vec<_>>(), [None, Some(41), Some(92)]);
+        assert_eq!(selected(&displays, Some(41), None), [None]);
+        assert_eq!(selected(&displays, Some(41), Some(41)), [Some(41)]);
+        displays[0].is_main = false;
+        displays[1].is_main = true;
+        displays.reverse();
+        assert_eq!(selected(&displays, Some(92), None), [None]);
+        assert_eq!(selected(&displays, None, Some(41)), [Some(41)]);
+        assert_eq!(selected(&displays, Some(92), Some(41)), [Some(92)]);
+        assert!(selected(&displays[..1], None, Some(41)).is_empty());
+        assert!(shared_display_choices(&[], None, None).is_empty());
+    }
 
     #[test]
     fn directory_identity_is_scoped_to_the_signed_in_generation() {

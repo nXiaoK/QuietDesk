@@ -4,6 +4,8 @@
 //! coefficients and additionally maps its RGB primaries to the viewer's sRGB output.
 
 pub mod hdr;
+#[cfg(windows)]
+mod windows_pool;
 
 use std::sync::OnceLock;
 use std::thread;
@@ -242,29 +244,43 @@ pub fn nv12_to_bgra(luma_plane: Plane, chroma_plane: Plane, width: usize, height
     }
 }
 
-fn convert_nv12(luma_plane: Plane, chroma_plane: Plane, width: usize, height: usize, bgra: &mut [u8], map_rgb: impl Fn([u8; 3]) -> [u8; 3] + Sync) {
-    let band_rows = (height / worker_count(height)).div_ceil(2) * 2;
-    let map_rgb = &map_rgb;
-    thread::scope(|scope| {
-        for (band, output) in bgra.chunks_mut(band_rows * width * 4).enumerate() {
-            scope.spawn(move || {
-                for (offset, line) in output.chunks_exact_mut(width * 4).enumerate() {
-                    let row = band * band_rows + offset;
-                    let luma_row = &luma_plane.data[row * luma_plane.stride..][..width];
-                    let chroma_row = &chroma_plane.data[row / 2 * chroma_plane.stride..][..width];
-                    for ((pixels, luma_pair), chroma_pair) in
-                        line.as_chunks_mut::<8>().0.iter_mut().zip(luma_row.as_chunks::<2>().0).zip(chroma_row.as_chunks::<2>().0)
-                    {
-                        let (d, e) = (i32::from(chroma_pair[0]) - 128, i32::from(chroma_pair[1]) - 128);
-                        let (red, green, blue) = (459 * e + 128, -55 * d - 136 * e + 128, 541 * d + 128);
-                        for (pixel, value) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(luma_pair) {
-                            let c = 298 * (i32::from(*value) - 16);
-                            let [b, g, r] = map_rgb([blue, green, red].map(|component| ((c + component) >> 8).clamp(0, 255) as u8));
-                            *pixel = [b, g, r, 255];
-                        }
-                    }
+fn convert_nv12(
+    luma_plane: Plane,
+    chroma_plane: Plane,
+    width: usize,
+    height: usize,
+    bgra: &mut [u8],
+    map_rgb: impl Fn([u8; 3]) -> [u8; 3] + Sync + std::panic::RefUnwindSafe,
+) {
+    let band_rows = height.div_ceil(2 * worker_count(height)) * 2;
+    let bands = bgra.chunks_mut(band_rows * width * 4).enumerate();
+    let convert = |(band, output): (usize, &mut [u8])| {
+        for (offset, line) in output.chunks_exact_mut(width * 4).enumerate() {
+            let row = band * band_rows + offset;
+            let luma_row = &luma_plane.data[row * luma_plane.stride..][..width];
+            let chroma_row = &chroma_plane.data[row / 2 * chroma_plane.stride..][..width];
+            for ((pixels, luma_pair), chroma_pair) in line.as_chunks_mut::<8>().0.iter_mut().zip(luma_row.as_chunks::<2>().0).zip(chroma_row.as_chunks::<2>().0)
+            {
+                let (cb, cr) = (i32::from(chroma_pair[0]) - 128, i32::from(chroma_pair[1]) - 128);
+                let (red, green, blue) = (459 * cr + 128, -55 * cb - 136 * cr + 128, 541 * cb + 128);
+                for (pixel, value) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(luma_pair) {
+                    let luma = 298 * (i32::from(*value) - 16);
+                    let [blue, green, red] = map_rgb([blue, green, red].map(|component| ((luma + component) >> 8).clamp(0, 255) as u8));
+                    *pixel = [blue, green, red, 255];
                 }
-            });
+            }
+        }
+    };
+    if bands.len() == 1 {
+        return bands.for_each(convert);
+    }
+    #[cfg(windows)]
+    windows_pool::for_each(bands, convert);
+    #[cfg(not(windows))]
+    thread::scope(|scope| {
+        let convert = &convert;
+        for band in bands {
+            scope.spawn(move || convert(band));
         }
     });
 }
@@ -514,6 +530,32 @@ mod tests {
         for (index, pixel) in frame.as_chunks::<4>().0.iter().enumerate() {
             assert!(largest_difference(pixel, &expected[index % 6 / 2]) <= 2, "pixel {index}: {pixel:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_decoded_frames_match_serial_row_pairs_with_different_strides() {
+        thread::scope(|scope| {
+            for (width, height, color) in [(36, 1050, Nv12Color::Bt709), (38, 1038, Nv12Color::DisplayP3)] {
+                scope.spawn(move || {
+                    let (y_stride, uv_stride) = (width + 7, width + 13);
+                    let luma: Vec<_> = (0..y_stride * (height - 1) + width).map(|index| (index * 37) as u8).collect();
+                    let chroma: Vec<_> = (0..uv_stride * (height / 2 - 1) + width).map(|index| (index * 19) as u8).collect();
+                    let mut expected = vec![0; width * height * 4];
+                    for (pair, output) in expected.chunks_exact_mut(width * 8).enumerate() {
+                        let upper = Plane { data: &luma[pair * 2 * y_stride..], stride: y_stride };
+                        let shared = Plane { data: &chroma[pair * uv_stride..], stride: uv_stride };
+                        nv12_to_bgra(upper, shared, width, 2, color, output);
+                    }
+                    let luma = Plane { data: &luma, stride: y_stride };
+                    let chroma = Plane { data: &chroma, stride: uv_stride };
+                    for _ in 0..3 {
+                        let mut actual = vec![0; expected.len()];
+                        nv12_to_bgra(luma, chroma, width, height, color, &mut actual);
+                        assert!(actual == expected, "incorrect worker output for {color:?}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

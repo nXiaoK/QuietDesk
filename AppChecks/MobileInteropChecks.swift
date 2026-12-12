@@ -95,17 +95,24 @@ private func encodeSyntheticOpusPayloads(count: Int = 12) throws -> (magicCookie
 @MainActor
 final class MacToolsLoopback {
     let extensions = AppleSessionExtensions()
+    var holdOffer = false
+    var heldOffer: Message?
+    var initialPermissions: SessionPermission = [.view, .input, .chat, .systemSummary, .recording]
     let tools = MacHostSessionTools(binding: .init(actorID: "fixture-mobile", targetID: "fixture-mac")) {
         .init(osVersion: "Synthetic Mac", logicalProcessors: 4)
     }
 
     func begin(peer: Peer) {
         tools.register(in: extensions) { [weak peer] in peer?.send($0) }
-        tools.setPermissions([.view, .input, .chat, .systemSummary, .recording])
+        tools.setPermissions(initialPermissions)
         extensions.beginHost(advertised: true)
     }
 
     func receive(_ message: Message, peer: Peer) throws {
+        if holdOffer, message.kind == .capabilityOffer {
+            heldOffer = message
+            return
+        }
         _ = try extensions.receive(message, reply: { peer.send($0) })
         if message.kind == .capabilityOffer { try tools.negotiated() }
     }
@@ -1416,6 +1423,50 @@ private func checkMobileTyping() throws {
 }
 
 @MainActor
+private func checkFirstTypingPermission() throws {
+    let fixture = MacToolsLoopback()
+    fixture.holdOffer = true
+    fixture.initialPermissions = [.view]
+    let key = try PairingKey.generate()
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    defer { host.stop(); fixture.extensions.end() }
+    host.state.update { $0.holdTyping = true }
+    let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
+    defer { viewer.disconnect() }
+    viewer.start(.init(displayTitle: "Synthetic Mac", host: "127.0.0.1", port: host.port, key: key, udpEnabled: false))
+    try waitUntil("held permission negotiation") { fixture.heldOffer != nil && viewer.phase == .connected && viewer.hasDecodedVideo }
+    try require(!viewer.effectiveCanControl, "Input was enabled before the advertised negotiation completed")
+    viewer.sendCommittedText("未授权", composed: true)
+    guard let offer = fixture.heldOffer, let peer = host.state.get().peer else {
+        throw MobileCheckFailure("Missing permission fixture state")
+    }
+    fixture.holdOffer = false
+    try fixture.receive(offer, peer: peer)
+    try waitUntil("first view-only permissions") { viewer.sessionTools.snapshot?.permissions == [.view] && !viewer.effectiveCanControl }
+    fixture.tools.setPermissions([.view, .input])
+    try waitUntil("granted typing permissions") { viewer.effectiveCanControl }
+    viewer.sendCommittedText("甲", composed: true)
+    viewer.sendCommittedText("乙", composed: true)
+    try waitUntil("pending authorized text") { !host.state.get().typingRequests.isEmpty }
+    guard let request = host.state.get().typingRequests.first else {
+        throw MobileCheckFailure("Missing typing request")
+    }
+    fixture.tools.setPermissions([.view])
+    try waitUntil("revoked typing permissions") { !viewer.effectiveCanControl }
+    peer.send(try Wire.json(.typeTextResult, TypeTextResult(id: request, typedCount: 1)))
+    peer.send(try Wire.json(.inputStatus, InputFeedback(message: "first permissions barrier", capsLocked: false)))
+    try waitUntil("late text reply after first permissions") { viewer.lastInputFeedback == "first permissions barrier" }
+    try waitUntil("permission change reached the host") {
+        let state = host.state.get()
+        return !state.typingCancellations.isEmpty || state.typingRequests.count > 1
+    }
+    let state = host.state.get()
+    try require(state.typingCancellations == [request] && state.typingRequests == [request] && viewer.lastTypeTextResult == nil &&
+                state.receivedTypeTexts.map(\.text) == ["甲"], "View-only permissions allowed a queued text commit")
+    print("PASS iOS waits for advertised permissions and discards pending text and late replies on revocation")
+}
+
+@MainActor
 private func checkMacToolsFromMobileViewer() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-mac-tools-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1497,6 +1548,7 @@ private struct MobileInteropChecks {
                 try checkMacToolsFromMobileViewer()
                 try checkSceneRecovery()
                 try checkMobileTyping()
+                try checkFirstTypingPermission()
             }
             return
         }

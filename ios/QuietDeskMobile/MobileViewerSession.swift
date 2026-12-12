@@ -316,6 +316,7 @@ public final class MobileViewerSession: ObservableObject {
     private var newestCanvas: UInt32 = 0
     private var newestCanvasBinding: CursorStreamBinding?
     let sessionTools = ViewerSessionTools()
+    @Published private var awaitingCapabilityOffer = false
     private var toolsObservation: AnyCancellable?
     private var queuedQualityPresetID: String?
     private var mediaSession: MediaSession?
@@ -420,6 +421,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
+        guard !awaitingCapabilityOffer else { return false }
         if extensions?.capabilities?.negotiated.contains(.sessionPermissions) == true {
             return sessionTools.allows(permission)
         }
@@ -1765,6 +1767,7 @@ public final class MobileViewerSession: ObservableObject {
         do {
             if try extensions?.receive(message, reply: { peer.send($0) }) == true {
                 if message.kind == .capabilityOffer, let capabilities = extensions?.capabilities {
+                    awaitingCapabilityOffer = false
                     collaboration.connect(capabilities) { [weak peer] in peer?.send($0) }
                     #if os(iOS)
                     if !capabilities.negotiated.isDisjoint(with: [.talkToHost, .talkToViewer]) {
@@ -1811,7 +1814,10 @@ public final class MobileViewerSession: ObservableObject {
                 outboundTools.insert(.talkToHost)
                 #endif
                 if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
-                                                        outbound: outboundTools) { peer.send(offer) }
+                                                        outbound: outboundTools) {
+                    awaitingCapabilityOffer = true
+                    peer.send(offer)
+                }
                 activeAccountRoute?.desktop?.record(.connected)
                 connectedAtUptime = SessionClock.uptime
                 if teamDevice == nil && activeAccountRoute?.offer == nil && activeAccountRoute != nil {
@@ -2289,6 +2295,7 @@ public final class MobileViewerSession: ObservableObject {
 
             case .typeTextResult:
                 guard supportsTypeText else { return }
+                guard effectiveCanControl else { textTransmission.cancel(); return }
                 let result = try Wire.readJSON(TypeTextResult.self, message.payload)
                 if textTransmission.receive(result, peer: peer, hostPlatform: hostPlatform) { lastTypeTextResult = result }
 
@@ -2628,6 +2635,7 @@ public final class MobileViewerSession: ObservableObject {
         mailbox.retireConnection()
         let oldExtensions = extensions
         extensions = nil
+        awaitingCapabilityOffer = false
         oldExtensions?.end()
         accountTask?.cancel()
         accountTask = nil

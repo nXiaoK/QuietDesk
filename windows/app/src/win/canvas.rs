@@ -37,7 +37,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{HDC, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{HDC, InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -61,7 +61,6 @@ mod unattended_pin;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
 const WM_SESSION_EVENT: u32 = WM_APP + 1;
-const WM_SESSION_FRAME: u32 = WM_APP + 2;
 const WM_SESSION_ENDED: u32 = WM_APP + 3;
 /// The owner can now consume saved-record updates in session order.
 pub const WM_CANVAS_RECORDS: u32 = WM_APP + 20;
@@ -105,7 +104,6 @@ struct Mailbox {
     frame: Arc<Mutex<Frame>>,
     generation: AtomicU64,
     ended: Mutex<Option<ViewerEnd>>,
-    frame_posted: AtomicBool,
     clipboard_enabled: AtomicBool,
     quality: Option<Mutex<QualityPreference>>,
 }
@@ -299,11 +297,26 @@ impl ViewerSink for Mailbox {
     }
 
     fn frame_ready(&self, _stream: Option<quietdesk_core::media::MediaStreamId>) {
-        // One pending message is enough: the window always draws the latest picture.
-        if !self.frame_posted.swap(true, Ordering::AcqRel) {
-            self.post(WM_SESSION_FRAME);
-        }
+        request_paint(HWND(self.window as _));
     }
+}
+
+fn request_paint(window: HWND) {
+    if !window.is_invalid() {
+        let _ = unsafe { InvalidateRect(Some(window), None, false) };
+    }
+}
+
+fn cursor_needs_paint(local_pointer: bool, shown: Option<&CursorPresentationState>, next: &CursorPresentationState) -> bool {
+    let Some(shown) = shown.filter(|state| local_pointer && state.enabled && next.enabled) else { return true };
+    shown.cursor_id != next.cursor_id
+        || shown.epoch != next.epoch
+        || shown.committed_stream() != next.committed_stream()
+        || match (&shown.image, &next.image) {
+            (Some(before), Some(after)) => !Arc::ptr_eq(before, after),
+            (None, None) => false,
+            _ => true,
+        }
 }
 
 #[derive(Clone, Copy)]
@@ -635,7 +648,6 @@ fn open_window(
             frame: frame.clone(),
             generation: AtomicU64::new(0),
             ended: Mutex::new(None),
-            frame_posted: AtomicBool::new(false),
             clipboard_enabled: AtomicBool::new(settings.clipboard),
             quality: professional_quality.then(|| Mutex::new(QualityPreference { saved: saved_scenario, peer: None, selection: None })),
         });
@@ -2138,8 +2150,11 @@ impl Canvas {
                 }
             }
             ViewerEvent::Cursor(state) => {
+                let redraw = cursor_needs_paint(self.local_pointer, self.shown_cursor.as_deref(), &state);
                 self.latest_cursor = state;
-                unsafe { self.draw() };
+                if redraw {
+                    request_paint(self.window);
+                }
             }
             ViewerEvent::InputStatus(feedback) => {
                 if self.uses_caps_actions() {
@@ -2454,8 +2469,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         let canvas = &mut *canvas;
         match message {
             WM_PAINT => {
-                canvas.draw();
                 let _ = ValidateRect(Some(window), None);
+                canvas.draw();
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_DRAWITEM if lparam.0 != 0 => {
@@ -2498,10 +2513,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_ID_SECRET_PROMPT if !canvas.closing => {
                 let _ = PostMessageW(Some(canvas.owner), WM_ID_SECRET_REQUIRED, WPARAM(window.0 as usize), LPARAM(0));
-            }
-            WM_SESSION_FRAME => {
-                canvas.mailbox.frame_posted.store(false, Ordering::Release);
-                canvas.draw();
             }
             WM_SESSION_EVENT => {
                 let events = std::mem::take(&mut *canvas.mailbox.events.lock().unwrap());
@@ -2998,6 +3009,30 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_local_cursor_position_updates_can_skip_painting() {
+        use quietdesk_core::cursor::{CursorImage, CursorPosition};
+        let id = uuid::Uuid::new_v4();
+        let mut shown = CursorPresentationState::default();
+        shown.cursor_id = Some(id);
+        shown.enabled = true;
+        shown.epoch = 1;
+        let mut next = shown.clone();
+        next.position = Some(CursorPosition { cursor_id: id, epoch: 1, sequence: 1, inside_display: true, x: 0.25, y: 0.5 });
+        assert!(!cursor_needs_paint(true, Some(&shown), &next));
+        assert!(cursor_needs_paint(false, Some(&shown), &next));
+        assert!(cursor_needs_paint(true, None, &next));
+        next.epoch = 2;
+        assert!(cursor_needs_paint(true, Some(&shown), &next));
+        next.epoch = 1;
+        next.image = Some(Arc::new(CursorImage::from_rgba(1, 1, 1.0, 1.0, 0.0, 0.0, &[0, 0, 0, 255]).unwrap()));
+        assert!(cursor_needs_paint(true, Some(&shown), &next));
+        shown.image = next.image.clone();
+        assert!(!cursor_needs_paint(true, Some(&shown), &next));
+        next.enabled = false;
+        assert!(cursor_needs_paint(true, Some(&shown), &next));
+    }
 
     #[test]
     fn session_metrics_report_presented_frames_per_second_and_time_connected() {

@@ -777,7 +777,7 @@ html, body {
     });
     (s.devices || []).forEach(d => {
       if (q && !d.name.toLowerCase().includes(q) && !d.address.toLowerCase().includes(q)) return;
-      list.push(`<button class="mini-device" data-act="connect_saved" data-index="${d.index}" title="${esc(d.address)}:${d.port}">
+      list.push(`<button class="mini-device" data-act="connect_saved" data-record-id="${esc(d.recordId)}" title="${esc(d.address)}:${d.port}">
         <span class="dot"></span>
         <span class="name">${esc(d.name)}</span>
       </button>`);
@@ -893,8 +893,8 @@ html, body {
               </div>
               <div class="device-ep">${esc(d.address)}:${d.port}</div>
             </div>
-            <button class="btn btn-primary" data-act="connect_saved" data-index="${d.index}">连接</button>
-            <button class="btn btn-ghost" data-act="forget_saved" data-index="${d.index}">移除</button>
+            <button class="btn btn-primary" data-act="connect_saved" data-record-id="${esc(d.recordId)}">连接</button>
+            <button class="btn btn-ghost" data-act="forget_saved" data-record-id="${esc(d.recordId)}">移除</button>
           </div>`).join('') : `<div class="empty">还没有保存的设备记录，可在上方输入地址、Tailnet 或设备 ID 发起连接。</div>`}
       </section>
     </div>`;
@@ -1280,7 +1280,9 @@ html, body {
     } else if (act === 'account_connect_device') {
       send({ action: act, deviceId: actEl.dataset.deviceId, directoryId: actEl.dataset.directoryId });
     } else if (act === 'connect_saved' || act === 'forget_saved') {
-      send({ action: act, index: Number(actEl.dataset.index) });
+      if (!actEl.dataset.recordId || actEl.disabled) return;
+      if (act === 'forget_saved') actEl.disabled = true;
+      send({ action: act, recordId: actEl.dataset.recordId });
     } else if (act === 'headscale_save') {
       send({ action: 'headscale_save', url: ui.form.headscaleUrl });
     } else if (act === 'account_probe' || act === 'account_login') {

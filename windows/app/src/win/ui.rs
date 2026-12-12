@@ -37,7 +37,7 @@ use quietdesk_core::messages::{DeviceIdentity, device_display_name};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::qr::QrMatrix;
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -133,6 +133,36 @@ fn shared_display_choices(displays: &[RemoteDisplayInfo], active: Option<u32>, p
     choices
 }
 
+fn record_fingerprint(record: &Connection) -> Option<[u8; 32]> {
+    serde_json::to_vec(record).ok().map(|encoded| openssl::sha::sha256(&encoded))
+}
+
+#[derive(Default)]
+struct WebViewRecords(HashMap<[u8; 32], Uuid>);
+
+impl WebViewRecords {
+    fn refresh(&mut self, records: &[Connection]) -> Vec<Option<Uuid>> {
+        let mut previous = std::mem::take(&mut self.0);
+        records
+            .iter()
+            .map(|record| {
+                let key = record_fingerprint(record)?;
+                Some(*self.0.entry(key).or_insert_with(|| previous.remove(&key).unwrap_or_else(Uuid::new_v4)))
+            })
+            .collect()
+    }
+
+    fn resolve(&mut self, records: &[Connection], id: Uuid, consume: bool) -> Option<usize> {
+        let key = self.0.iter().find_map(|(key, stored)| (*stored == id).then_some(*key))?;
+        if consume {
+            self.0.remove(&key);
+        }
+        let mut matches = records.iter().enumerate().filter(|(_, record)| record_fingerprint(record) == Some(key));
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
+    }
+}
+
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
     first.port == second.port
         && first.address.eq_ignore_ascii_case(&second.address)
@@ -153,6 +183,7 @@ struct Main {
     workspace: Rc<Workspace>,
     settings: Settings,
     selected_record: Cell<Option<usize>>,
+    webview_records: RefCell<WebViewRecords>,
     adopting_invitation: Cell<bool>,
     draft_tailnet: RefCell<Option<TailnetDraft>>,
     draft_synced_relay: RefCell<Option<RelayReference>>,
@@ -2325,6 +2356,30 @@ impl Main {
         self.selected_record.get().filter(|index| *index < self.settings.connections.len())
     }
 
+    fn forget_record(&mut self, index: usize) {
+        let Some(record) = self.settings.connections.get(index) else { return };
+        let Some(key) = record_fingerprint(record) else { return self.alert("无法核对连接记录，未移除。") };
+        let name = device_display_name(&record.name);
+        let endpoint = device_display_name(&record.endpoint_label());
+        let prompt = format!("移除「{name}」的连接记录和本机保存的配对码？\n\n{} · {endpoint}", record.route_label());
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let decision =
+            unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&prompt).as_ptr()), w!("移除连接记录"), MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        if decision != IDOK {
+            return;
+        }
+        if self.settings.connections.get(index).and_then(record_fingerprint) != Some(key) {
+            return self.alert("连接记录已变化，未移除。请重新选择。");
+        }
+        let removed = self.settings.connections.remove(index);
+        if let Err(error) = self.settings.save() {
+            self.settings.connections.insert(index, removed);
+            return self.alert(&error.to_string());
+        }
+        self.refresh_recent(None);
+    }
+
     fn refresh_host_code(&mut self) {
         let code = self.settings.host_code.as_deref().and_then(unprotect);
         let mask = if code.is_some() && !self.host_code_visible { '●' as usize } else { 0 };
@@ -3425,16 +3480,8 @@ impl Main {
             }
             (FORGET, BN_CLICKED) => {
                 let index = if self.workspace.page() == Page::ManageRecords { self.table_selection() } else { self.selected() };
-                let Some(index) = index else { return };
-                self.modal_prompt_open.store(true, Ordering::Release);
-                let confirm = unsafe {
-                    MessageBoxW(Some(self.window), w!("移除此连接记录和本机保存的配对码？"), w!("移除连接记录"), MB_OKCANCEL | MB_ICONWARNING)
-                };
-                self.modal_prompt_open.store(false, Ordering::Release);
-                if confirm == IDOK {
-                    self.settings.connections.remove(index);
-                    self.save();
-                    self.refresh_recent(None);
+                if let Some(index) = index {
+                    self.forget_record(index);
                 }
             }
             (SHARE, BN_CLICKED) => self.toggle_sharing(),
@@ -3919,26 +3966,20 @@ impl Main {
             L::privilege_standard_hint.text()
         };
 
+        let record_ids = self.webview_records.borrow_mut().refresh(&self.settings.connections);
         let saved_devices: Vec<Value> = self
             .settings
             .connections
             .iter()
-            .enumerate()
-            .map(|(index, record)| {
-                let route = if record.synced_relay.is_some() {
-                    "同步中继"
-                } else if record.tailnet_source.is_some() {
-                    "Tailnet"
-                } else {
-                    "直连"
-                };
+            .zip(record_ids)
+            .map(|(record, id)| {
                 let label = if record.name.is_empty() { record.address.clone() } else { record.name.clone() };
                 json!({
-                    "index": index,
+                    "recordId": id,
                     "name": label,
                     "address": record.address,
                     "port": record.port,
-                    "route": route,
+                    "route": record.route_label(),
                     "hasCode": !record.code.is_empty(),
                 })
             })
@@ -4103,22 +4144,19 @@ impl Main {
                 self.set_text(ID_SECRET, secret);
                 self.connect_by_id();
             }
-            "connect_saved" => {
-                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize)
-                    && index < self.settings.connections.len()
+            "connect_saved" | "forget_saved" => {
+                let remove = action == "forget_saved";
+                if let Some(id) = payload["recordId"].as_str().and_then(|value| value.parse().ok())
+                    && let Some(index) = self.webview_records.get_mut().resolve(&self.settings.connections, id, remove)
                 {
-                    self.selected_record.set(Some(index));
-                    self.connect_selected();
-                }
-            }
-            "forget_saved" => {
-                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize)
-                    && index < self.settings.connections.len()
-                {
-                    self.settings.connections.remove(index);
-                    self.selected_record.set(None);
-                    self.save();
-                    self.refresh_recent(None);
+                    if remove {
+                        self.forget_record(index);
+                    } else {
+                        self.selected_record.set(Some(index));
+                        self.connect_selected();
+                    }
+                } else if !remove {
+                    self.alert("连接记录已变化，请重新选择。");
                 }
             }
             "open_manual_relay" => self.command(MANUAL_RELAY, BN_CLICKED),
@@ -4697,6 +4735,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             displays: Vec::new(),
             active_display: None,
             selected_record: Cell::new(None),
+            webview_records: RefCell::default(),
             adopting_invitation: Cell::new(false),
             draft_tailnet: RefCell::new(None),
             draft_synced_relay: RefCell::new(None),
@@ -4833,6 +4872,32 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn saved_record_actions_follow_reordering_and_consume_only_the_removal_request() {
+        let mut records: Vec<Connection> = serde_json::from_value(json!([
+            {"address":"example.invalid", "port":5908, "name":"Mac", "code":"synthetic-a"},
+            {"address":"example.invalid", "port":5908, "name":"Mac", "code":"synthetic-b"},
+        ]))
+        .unwrap();
+        let mut view = WebViewRecords::default();
+        let initial = view.refresh(&records);
+        let first = initial[0].unwrap();
+        let second = initial[1].unwrap();
+        assert_ne!(first, second);
+        records.reverse();
+        assert_eq!(view.resolve(&records, first, false), Some(1));
+        assert_eq!(view.refresh(&records), [Some(second), Some(first)]);
+        assert_eq!(view.resolve(&records, first, true), Some(1));
+        assert_eq!(view.resolve(&records, first, true), None);
+        let after_cancel = view.refresh(&records);
+        assert_eq!(after_cancel[0], Some(second));
+        assert_ne!(after_cancel[1], Some(first));
+        records[1].device_id = Some(Uuid::new_v4());
+        assert_eq!(view.resolve(&records, after_cancel[1].unwrap(), true), None);
+        records[1] = records[0].clone();
+        assert_eq!(view.resolve(&records, second, true), None);
+    }
 
     #[test]
     fn sharing_choices_distinguish_following_from_pinning_and_missing_displays() {

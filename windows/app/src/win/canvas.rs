@@ -1529,6 +1529,10 @@ impl Canvas {
         (0.0..1.0).contains(&position.0) && (0.0..1.0).contains(&position.1)
     }
 
+    fn accepts_pointer(position: (f64, f64), on_toolbar: bool, finishing_drag: bool) -> bool {
+        finishing_drag || (!on_toolbar && Self::inside_picture(position))
+    }
+
     fn pointer_in_client(&self) -> Option<(i32, i32)> {
         unsafe {
             let mut point = POINT::default();
@@ -2781,7 +2785,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     return LRESULT(0);
                 }
                 if let Some(position) = canvas.fraction(x, y) {
-                    if canvas.independent() && !Canvas::inside_picture(position) && GetCapture() != window {
+                    if !Canvas::inside_picture(position) && GetCapture() != window {
                         return LRESULT(0);
                     }
                     canvas.pace_move(PendingMove::Absolute(position.0, position.1));
@@ -2800,7 +2804,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             {
                 let down = matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN);
                 let (x, y) = point(lparam);
-                if canvas.chrome.point_in_full_screen_dock(x, y) {
+                let button = match message {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => 1,
+                    WM_MBUTTONDOWN | WM_MBUTTONUP => 2,
+                    _ => 2 + ((wparam.0 >> 16) & 0xFFFF) as i64,
+                };
+                if !down && !canvas.translator.pressed_buttons().contains(&button) {
                     return LRESULT(0);
                 }
                 let Some(position) = canvas.fraction(x, y) else {
@@ -2809,23 +2819,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     }
                     return LRESULT(0);
                 };
-                if canvas.independent() && down && !Canvas::inside_picture(position) {
+                if !Canvas::accepts_pointer(position, canvas.chrome.point_in_full_screen_dock(x, y), !down) {
                     return LRESULT(0);
                 }
-                let button = match message {
-                    WM_LBUTTONDOWN | WM_LBUTTONUP => 0,
-                    WM_RBUTTONDOWN | WM_RBUTTONUP => 1,
-                    WM_MBUTTONDOWN | WM_MBUTTONUP => 2,
-                    _ => 2 + ((wparam.0 >> 16) & 0xFFFF) as i64,
-                };
                 if down {
                     let _ = SetFocus(Some(window));
                     canvas.capture_keyboard();
                     if !canvas.owns_input() {
                         return LRESULT(0);
                     }
-                } else if !canvas.translator.pressed_buttons().contains(&button) {
-                    return LRESULT(0);
                 }
                 canvas.flush_move();
                 let input = canvas.translator.button(button, down, position.0, position.1, canvas.started.elapsed(), (x, y));
@@ -2840,9 +2842,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let notches = f64::from(((wparam.0 >> 16) & 0xFFFF) as i16) / 120.0;
                 let (x, y) = point(lparam);
                 let mut position = POINT { x, y };
-                let _ = ScreenToClient(window, &mut position);
+                if !ScreenToClient(window, &mut position).as_bool() {
+                    return LRESULT(0);
+                }
                 if let Some((fraction_x, fraction_y)) = canvas.fraction(position.x, position.y) {
-                    if canvas.independent() && !Canvas::inside_picture((fraction_x, fraction_y)) {
+                    if !Canvas::accepts_pointer((fraction_x, fraction_y), canvas.chrome.point_in_full_screen_dock(position.x, position.y), false) {
                         return LRESULT(0);
                     }
                     canvas.flush_move();
@@ -3009,6 +3013,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_and_bars_reject_new_input_but_allow_a_matching_release() {
+        assert!(Canvas::accepts_pointer((0.0, 0.0), false, false));
+        for (point, toolbar) in [((0.5, 0.02), true), ((-0.05, 0.5), false), ((0.5, 1.0), false), ((1.2, 0.1), true)] {
+            assert!(!Canvas::accepts_pointer(point, toolbar, false));
+            assert!(Canvas::accepts_pointer(point, toolbar, true));
+        }
+    }
 
     #[test]
     fn only_local_cursor_position_updates_can_skip_painting() {

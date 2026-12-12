@@ -4994,7 +4994,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard mode == .viewer else { throw DeskError.invalid("请在连接设备页面保存目标") }
         let destination = try formTarget()
         if case .account(let account) = destination, let peer = account.peer {
-            return try saveAccountRecord(account, name: peer.name, uuid: peer.uuid).id
+            return try saveAccountRecord(account, name: peer.name, uuid: peer.uuid, connectedAt: nil).id
         }
         guard case .legacy(let target) = destination else { throw DeskError.invalid("连接目标不可用") }
         let candidate = target.tailnetHost.flatMap { _ in
@@ -7336,7 +7336,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 savedTarget = true
                 if let cache = attempt.cache, attempt.destination.savesRecord || attempt.destination.recordID != nil {
                     do {
-                        let id = try saveAccountRecord(attempt.destination, name: cache.host.name, uuid: cache.host.uuid).id
+                        let id = try saveAccountRecord(attempt.destination, name: cache.host.name, uuid: cache.host.uuid,
+                                                       connectedAt: connectedSince).id
                         viewerSession.mappingRecordID = id
                         if cache.credential.persistent, let owner = AccountInstallationBinding(snapshot: services.account.snapshot),
                            attempt.destination.matches(services.account.snapshot) {
@@ -7439,12 +7440,27 @@ final class DeskModel: ObservableObject, Identifiable {
         } catch { self.error = "已连接，但快捷连接保存失败：\(error.localizedDescription)" }
     }
 
-    private func saveAccountRecord(_ destination: AccountLaunchTarget, name: String, uuid: UUID) throws -> ConnectionRecord {
-        if let existing = connections.first(where: { $0.address == destination.address }) { return existing }
-        let record = ConnectionRecord(address: destination.address, port: 5908, name: name, deviceID: uuid)
+    func saveAccountRecord(_ destination: AccountLaunchTarget, name: String, uuid: UUID,
+                           connectedAt: Date?) throws -> ConnectionRecord {
+        guard destination.matches(services.account.snapshot), destination.peer == nil || destination.peer?.uuid == uuid else {
+            throw DeskError.invalid("账号或设备已变化，请重新选择设备")
+        }
         var updated = ConnectionStore.load()
-        if let existing = updated.first(where: { $0.address == destination.address }) { return existing }
-        updated.insert(record, at: 0)
+        let selected = updated.firstIndex { $0.id == destination.recordID && $0.address == destination.address }
+        let record: ConnectionRecord
+        if let index = selected ?? updated.firstIndex(where: { $0.address == destination.address }) {
+            guard updated[index].deviceID == nil || updated[index].deviceID == uuid else {
+                throw DeskError.invalid("此设备 ID 对应的设备与已保存记录不一致")
+            }
+            guard let connectedAt else { return updated[index] }
+            updated[index].lastConnected = connectedAt
+            record = updated[index]
+        } else {
+            record = ConnectionRecord(address: destination.address, port: 5908, name: name,
+                                      lastConnected: connectedAt ?? .distantPast, deviceID: uuid)
+            updated.append(record)
+        }
+        updated.sort { $0.lastConnected > $1.lastConnected }
         try ConnectionStore.save(updated)
         connections = updated
         services.notifyConnectionsChanged(excluding: self)

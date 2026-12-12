@@ -35,6 +35,7 @@ private struct MacViewerLifecycleChecks {
         try checkDisplayRetry(models, peer: peer)
         try checkTransportPreferences(models, peer: peer, endpoint: node.endpoint())
         try checkFileReview(models, peer: peer)
+        try checkAccountRecordRecency(models, peer: peer)
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {
@@ -186,5 +187,39 @@ private struct MacViewerLifecycleChecks {
                     && session.tasks.first?.state == .interrupted && models.reviewFileTransfer(entry) == nil,
                     "Review changed the target, started a transfer or consumed the entry twice")
         print("PASS directory-only transfer review, account/server/installation/device mismatch and explicit resume gate")
+    }
+
+    private static func checkAccountRecordRecency(_ models: DeskModels, peer: AccountPeerState) throws {
+        let hub = models.viewer
+        let session = DeskModel(mode: .viewer, services: models.services)
+        hub.address = try AccountAddress(nid: peer.nid).canonicalAddress
+        let mappingID = try hub.savePortMappingDevice()
+        guard let mapped = session.connections.first, mapped.id == mappingID, mapped.lastConnected == .distantPast else {
+            throw DeskError.invalid("Mapping import was counted as a desktop connection")
+        }
+        let other = ConnectionRecord(address: "other.invalid", port: 5908, name: "Synthetic B",
+                                     lastConnected: Date(timeIntervalSinceReferenceDate: 10))
+        try ConnectionStore.save([mapped, other])
+        models.services.notifyConnectionsChanged(excluding: nil)
+        let destination = try session.accountDestination(for: peer)
+        try hub.renameConnection(id: mappingID, to: "Synthetic alias")
+        hub.setFavorite(mappingID, enabled: true)
+        guard var expected = hub.connections.last, expected.id == mappingID,
+              hub.prepareQuickConnectLaunch(expected) != nil else { throw DeskError.invalid("Missing saved account target") }
+        let removed = AccountPeerState(uuid: UUID(), nid: peer.nid, name: "Removed", platform: "macos",
+                                       online: true, status: .connectable)
+        try require(hub.prepareAccountLaunch(removed) == nil && ConnectionStore.load() == [other, expected],
+                    "Aborted launch or failed lookup changed recency")
+        expected.lastConnected = Date(timeIntervalSinceReferenceDate: 20)
+        let saved = try session.saveAccountRecord(destination, name: peer.name, uuid: peer.uuid, connectedAt: expected.lastConnected)
+        try require(saved == expected && session.connections == [expected, other] && models.arrangedConnections == session.connections
+                    && ConnectionStore.load() == session.connections, "Reconnect lost metadata or failed to refresh another window")
+        models.moveDevices(from: IndexSet(integer: 0), to: 2)
+        expected.lastConnected = Date(timeIntervalSinceReferenceDate: 30)
+        _ = try session.saveAccountRecord(destination, name: peer.name, uuid: peer.uuid, connectedAt: expected.lastConnected)
+        let repeatedID = try hub.savePortMappingDevice()
+        try require(repeatedID == mappingID && models.arrangedConnections == [other, expected]
+                    && ConnectionStore.load() == [expected, other], "Reconnect replaced manual order or mapping changed recency")
+        print("PASS account desktop recency, alias and favorite, other windows, manual order, mapping, abort and failed lookup")
     }
 }

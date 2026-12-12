@@ -1302,6 +1302,13 @@ pub struct DisplayGeometry {
 }
 
 impl DisplayGeometry {
+    pub(super) fn pointer_size(display: Option<Self>, video: (usize, usize)) -> (f64, f64) {
+        match display.and_then(|geometry| geometry.bounds) {
+            Some(bounds) if bounds.width > 0 && bounds.height > 0 => (f64::from(bounds.width), f64::from(bounds.height)),
+            _ => (video.0 as f64, video.1 as f64),
+        }
+    }
+
     pub fn selected(displays: &[quietdesk_core::display::RemoteDisplayInfo], selected: Option<u32>, revision: u64) -> Option<Self> {
         displays.iter().find(|display| Some(display.id) == selected).map(|display| Self {
             id: display.id,
@@ -2142,6 +2149,19 @@ mod display_tests {
     use super::*;
     use quietdesk_core::display::RemoteDisplayInfo;
     use quietdesk_core::video::EncodedFrame;
+
+    #[test]
+    fn pointer_scale_follows_desktop_coordinates_not_the_current_stream_resolution() {
+        let mut screen = RemoteDisplayInfo::new(7, "Retina", 3840, 2160, true);
+        let legacy = DisplayGeometry::selected(&[screen.clone()], Some(7), 1);
+        screen.bounds = Some(quietdesk_core::display::RemoteDisplayBounds { x: -1920, y: 0, width: 1920, height: 1080 });
+        let desktop = DisplayGeometry::selected(&[screen], Some(7), 2);
+        for video in [(1280, 720), (2560, 1440), (3840, 2160)] {
+            assert_eq!(DisplayGeometry::pointer_size(desktop, video), (1920.0, 1080.0));
+            assert_eq!(DisplayGeometry::pointer_size(legacy, video), (video.0 as f64, video.1 as f64));
+        }
+        assert_eq!(DisplayGeometry::pointer_size(None, (800, 600)), (800.0, 600.0));
+    }
 
     #[test]
     fn an_upload_does_not_lock_publication_or_let_a_later_decode_overwrite_its_pixels() {

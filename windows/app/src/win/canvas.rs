@@ -2719,10 +2719,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     && let Some((_, _, width, height)) = canvas.picture()
                     && let Some((_, video_w, video_h)) = &canvas.bitmap
                 {
-                    canvas.pace_move(PendingMove::relative(
-                        f64::from(dx) * *video_w as f64 / f64::from(width),
-                        f64::from(dy) * *video_h as f64 / f64::from(height),
-                    ));
+                    let (desktop_width, desktop_height) = DisplayGeometry::pointer_size(canvas.presented_display, (*video_w, *video_h));
+                    canvas
+                        .pace_move(PendingMove::relative(f64::from(dx) * desktop_width / f64::from(width), f64::from(dy) * desktop_height / f64::from(height)));
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }

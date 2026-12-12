@@ -38,6 +38,10 @@ export CFLAGS_aarch64_pc_windows_gnullvm="-DOPUS_ARM_MAY_HAVE_NEON_INTR -DOPUS_A
 export CARGO_TARGET_DIR="${QUIETDESK_WINDOWS_TARGET_DIR:-$PWD/work/windows-build/target}"
 mkdir -p "$CARGO_TARGET_DIR"
 rust_channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+rust_compiler="$(rustup which --toolchain "$rust_channel" rustc)" || return 1
+export PATH="${rust_compiler%/*}:$PATH"
+rustc --version
+cargo --version
 installed_targets="$(rustup target list --installed --toolchain "$rust_channel" 2>/dev/null || true)"
 for rust_target in x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm; do
     if ! grep -qx "$rust_target" <<< "$installed_targets"; then

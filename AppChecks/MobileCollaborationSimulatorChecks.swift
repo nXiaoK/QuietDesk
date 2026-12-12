@@ -201,7 +201,10 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         } else if message.kind == .input {
             inputs.append(try Wire.readJSON(RemoteInput.self, message.payload))
         } else if message.kind == .typeTextRequest {
-            textRequests.append(try Wire.readJSON(TypeTextRequest.self, message.payload).text)
+            let request = try Wire.readJSON(TypeTextRequest.self, message.payload)
+            if !request.cancel { textRequests.append(request.text) }
+            let result = try TypeTextResult(id: request.id, typedCount: request.text.count, cancelled: request.cancel)
+            hostPeer?.send(try Wire.json(.typeTextResult, result))
         } else if message.kind == .releaseInput {
             inputReleases += 1
         } else if [.annotationUpdate, .penUpdate, .touchUpdate, .talkControl, .talkFrame].contains(message.kind) {

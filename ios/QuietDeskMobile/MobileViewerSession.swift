@@ -150,6 +150,11 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var supportsInputActions: Bool = false
     @Published public private(set) var lastInputFeedback: String?
     @Published public private(set) var lastTypeTextResult: TypeTextResult?
+    @Published private(set) var typingNotice: String?
+    private lazy var textTransmission = MobileTextTransmission(
+        report: { [weak self] message in self?.typingNotice = message },
+        tapKey: { [weak self] code in self?.tapKey(code) }
+    )
 
     // M-WP4 audio, displays, quality, effects, unlock, desktop actions & on-demand clipboard/files
     @Published public private(set) var supportsRemoteAudio: Bool = false
@@ -495,6 +500,8 @@ public final class MobileViewerSession: ObservableObject {
         autoUnlockOffered = false
         self.hostName = target.displayTitle
         self.backoff.reset()
+        lastTypeTextResult = nil
+        typingNotice = nil
         self.decodedFrameCount = 0
         if hasDecodedVideo { hasDecodedVideo = false }
         diagnosticVideo = nil
@@ -578,6 +585,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func releaseAllInputs() {
+        textTransmission.cancel()
         collaboration.releaseContact()
         stickyModifiers.clearAll()
         physicalModifierFlags = 0
@@ -739,6 +747,11 @@ public final class MobileViewerSession: ObservableObject {
         tapKey(quickKey.keyCode, extraFlags: quickKey.extraFlags)
     }
 
+    func sendEditingKey(_ keyCode: UInt16) {
+        guard effectiveCanControl, keyCode == 0x24 || keyCode == 0x33 else { return }
+        textTransmission.enqueueEditingKey(keyCode)
+    }
+
     func tapKey(_ keyCode: UInt16, extraFlags: UInt64 = 0) {
         guard effectiveCanControl, let peer = inputPeer else { return }
         if let flags = MobileKeyMap.modifierBits(for: keyCode) {
@@ -793,6 +806,10 @@ public final class MobileViewerSession: ObservableObject {
 
         if !composed, text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
             if stickyModifiers.hasNonShiftActive || !supportsTypeText {
+                guard !textTransmission.busy else {
+                    typingNotice = "正在键入，快捷键未发送"
+                    return
+                }
                 let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
                 tapKey(code, extraFlags: shiftFlag)
                 if submitReturn {
@@ -802,14 +819,18 @@ public final class MobileViewerSession: ObservableObject {
             }
         }
 
-        if supportsTypeText, let req = try? TypeTextRequest(text: text, submitReturn: submitReturn),
-           let msg = try? Wire.json(.typeTextRequest, req) {
-            peer.send(msg)
-            stickyModifiers.consumeOneShot()
+        if supportsTypeText {
+            do {
+                try textTransmission.enqueue(text, submitReturn: submitReturn, peer: peer, hostPlatform: hostPlatform)
+                stickyModifiers.consumeOneShot()
+            } catch { typingNotice = error.localizedDescription }
             return
         }
 
-        // Legacy hosts can receive the ASCII subset as physical keys.
+        guard text.allSatisfy({ MobileKeyMap.asciiKey(for: $0) != nil }) else {
+            typingNotice = "远端旧版本仅支持 ASCII 键入，本次文字未发送"
+            return
+        }
         func sendAsciiKey(_ code: UInt16, flags: UInt64 = 0) {
             if composed {
                 sendKeyEdge(code, down: true, flags: flags, peer: peer)
@@ -832,7 +853,7 @@ public final class MobileViewerSession: ObservableObject {
         }
         if supportsTypeText {
             let req = try TypeTextRequest(text: password, submitReturn: submitReturn)
-            peer.send(try Wire.json(.typeTextRequest, req))
+            try textTransmission.sendSecure(req, peer: peer, hostPlatform: hostPlatform)
             return
         }
         for ch in password {
@@ -1580,6 +1601,7 @@ public final class MobileViewerSession: ObservableObject {
                         self.lockedScreenshotStream = self.collaborationGeometry?.canvasBinding?.stream ?? self.presentedFrame?.stream
                     }
                 }
+                if self.canControl && !status.canControl { self.releaseAllInputs() }
                 self.canControl = status.canControl
                 self.refreshCollaboration()
             }
@@ -2251,7 +2273,8 @@ public final class MobileViewerSession: ObservableObject {
 
             case .typeTextResult:
                 guard supportsTypeText else { return }
-                lastTypeTextResult = try Wire.readJSON(TypeTextResult.self, message.payload)
+                let result = try Wire.readJSON(TypeTextResult.self, message.payload)
+                if textTransmission.receive(result, peer: peer, hostPlatform: hostPlatform) { lastTypeTextResult = result }
 
             case .sessionPauseResult:
                 receiveScenePause(try Wire.readJSON(SessionPauseResult.self, message.payload), peer: peer)
@@ -2567,6 +2590,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func teardownActiveTransport(result: String = "ok", reason: String = "") {
+        textTransmission.cancel()
         if phase == .connected && (isBackgrounded || pauseTransmission.inputSuspended) { needsReconnectFrame = true }
         pauseDeadline?.cancel()
         pauseDeadline = nil

@@ -164,6 +164,9 @@ struct MobileSessionContainerView: View {
         .onChange(of: session.lastDesktopActionError) { _, error in
             if let error { showMessage("操作失败：\(error)", seconds: 5) }
         }
+        .onReceive(session.$typingNotice) { notice in
+            if let notice { showMessage(notice, seconds: 6) }
+        }
         .onChange(of: session.lastUnlockResult) { _, result in
             if let result {
                 let fallback = result.outcome == .unlocked ? "远端已成功解锁" :

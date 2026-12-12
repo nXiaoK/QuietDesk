@@ -147,6 +147,10 @@ final class SyntheticMacHost {
         var receivedDeviceID: UUID?
         var receivedInputs: [RemoteInput] = []
         var receivedTypeTexts: [(text: String, submitReturn: Bool)] = []
+        var holdTyping = false
+        var typingRequests: [UUID] = []
+        var typingCancellations: [UUID] = []
+        var advertiseTyping = true
         var failures: [String] = []
     }
 
@@ -396,7 +400,7 @@ final class SyntheticMacHost {
                     remoteAudioV1: true,
                     relativeMouseV1: true,
                     trackpadGesturesV1: true,
-                    typeTextV1: true,
+                    typeTextV1: self.state.get().advertiseTyping ? true : nil,
                     showDesktopV1: true,
                     lockScreenActionV1: true,
                     restartSystemV1: true,
@@ -588,9 +592,16 @@ final class SyntheticMacHost {
                     }
                 case .typeTextRequest:
                     let req = try Wire.readJSON(TypeTextRequest.self, message.payload)
-                    if !req.cancel {
-                        self.state.update { $0.receivedTypeTexts.append((req.text, req.submitReturn)) }
+                    let held = self.state.update { state in
+                        if req.cancel {
+                            state.typingCancellations.append(req.id)
+                        } else {
+                            state.typingRequests.append(req.id)
+                            state.receivedTypeTexts.append((req.text, req.submitReturn))
+                        }
+                        return state.holdTyping
                     }
+                    if held { return }
                     let res = try TypeTextResult(id: req.id, typedCount: req.text.count, cancelled: req.cancel, error: nil)
                     peer.send(try Wire.json(.typeTextResult, res))
                 case .acknowledgement:
@@ -1313,6 +1324,87 @@ private func checkSceneRecovery() throws {
 }
 
 @MainActor
+private func checkMobileTyping() throws {
+    let key = try PairingKey.generate()
+    let packets = try encodeSyntheticFrames()
+    let host = try SyntheticMacHost(key: key, packets: packets)
+    defer { host.stop() }
+    host.state.update { $0.holdTyping = true }
+    let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
+    defer { viewer.disconnect() }
+    viewer.start(.init(displayTitle: "Synthetic Mac", host: "127.0.0.1", port: host.port, key: key, udpEnabled: false))
+    try waitUntil("typing connection") { viewer.effectiveCanControl && viewer.supportsTypeText }
+    guard let peer = host.state.get().peer else { throw MobileCheckFailure("Missing typing peer") }
+    func reply(_ id: UUID, _ count: Int, error: String? = nil) throws {
+        peer.send(try Wire.json(.typeTextResult, TypeTextResult(id: id, typedCount: count, error: error)))
+    }
+    func barrier(_ name: String) throws {
+        peer.send(try Wire.json(.inputStatus, InputFeedback(message: name, capsLocked: false)))
+        try waitUntil(name) { viewer.lastInputFeedback == name }
+    }
+    let first = String(repeating: "甲", count: 100)
+    let longText = String(repeating: "文", count: 513)
+    viewer.sendCommittedText(first, composed: true)
+    viewer.sendCommittedText("乙", composed: true)
+    viewer.sendCommittedText(longText, submitReturn: true, composed: true)
+    viewer.sendEditingKey(0x33)
+    try waitUntil("first pending text") { !host.state.get().typingRequests.isEmpty }
+    let firstID = host.state.get().typingRequests[0]
+    try reply(UUID(), 100)
+    try barrier("stale typing result")
+    try require(host.state.get().typingRequests.count == 1 && viewer.lastTypeTextResult == nil && host.state.get().receivedInputs.isEmpty,
+                "IME overlapped a held request or accepted a stale result")
+    host.state.update { $0.holdTyping = false }
+    try reply(firstID, 100)
+    try waitUntil("ordered IME and trailing editing key") { host.state.get().receivedInputs.count == 2 }
+    let completed = host.state.get()
+    try require(completed.receivedTypeTexts.map(\.text) == [first, "乙", String(longText.prefix(512)), "文"] &&
+                completed.receivedTypeTexts.map(\.submitReturn) == [false, false, false, true] &&
+                completed.receivedInputs.map(\.keyCode) == [0x33, 0x33], "Unexpected IME chunk, order or Return")
+    let emoji = String(repeating: "🙂", count: 512) + "e\u{301}"
+    viewer.sendCommittedText(emoji, composed: true)
+    try waitUntil("UTF-8 boundary and combining marks") { host.state.get().typingRequests.count == 6 && viewer.lastTypeTextResult?.id == host.state.get().typingRequests.last }
+    let chunks = host.state.get().receivedTypeTexts.suffix(2)
+    try require(chunks.map(\.text).joined() == emoji && chunks.first?.text.utf8.count == 2048, "Unicode chunk boundary changed the text")
+    viewer.sendCommittedText(longText + "\u{0}", submitReturn: true, composed: true)
+    try require(viewer.typingNotice != nil, "Invalid batch was not reported")
+    host.state.update { $0.holdTyping = true }
+    viewer.sendCommittedText("中断", composed: true)
+    viewer.sendCommittedText("后续", composed: true)
+    viewer.sendEditingKey(0x24)
+    try waitUntil("partial request") { host.state.get().typingRequests.count >= 7 }
+    let partialID = host.state.get().typingRequests[6]
+    try reply(partialID, 1, error: "Interrupted")
+    try barrier("partial result")
+    try require(viewer.lastTypeTextResult?.id == partialID && viewer.typingNotice?.contains("1/2") == true,
+                "Partial result was not reported")
+    viewer.sendCommittedText("取消", composed: true)
+    viewer.sendCommittedText("未发送", composed: true)
+    try waitUntil("cancel request") { host.state.get().typingRequests.count >= 8 }
+    let cancelling = host.state.get().typingRequests[7]
+    viewer.releaseAllInputs()
+    try waitUntil("typing cancellation") { host.state.get().typingCancellations == [cancelling] }
+    try reply(cancelling, 2)
+    try barrier("late cancelled result")
+    try require(host.state.get().receivedTypeTexts.suffix(2).map(\.text) == ["中断", "取消"] &&
+                host.state.get().typingRequests.count == 8 && host.state.get().receivedInputs.count == 2,
+                "Invalid, cancelled or partially typed batch leaked into a later request")
+    viewer.disconnect()
+    let legacy = try SyntheticMacHost(key: key, packets: packets)
+    defer { legacy.stop() }
+    legacy.state.update { $0.advertiseTyping = false }
+    viewer.start(.init(displayTitle: "Legacy", host: "127.0.0.1", port: legacy.port, key: key, udpEnabled: false))
+    try waitUntil("legacy typing connection") { viewer.effectiveCanControl && !viewer.supportsTypeText }
+    viewer.sendCommittedText("a中", submitReturn: true, composed: true)
+    try require(viewer.typingNotice != nil, "Unsupported legacy text was silently discarded")
+    viewer.sendCommittedText("a", composed: true)
+    try waitUntil("legacy ASCII") { legacy.state.get().receivedInputs.count >= 2 }
+    try require(legacy.state.get().receivedInputs.map(\.keyCode) == [0, 0] && legacy.state.get().typingRequests.isEmpty,
+                "Legacy fallback submitted a partial mixed string or Return")
+    print("PASS serial IME, Unicode limits, trailing Return, stale replies, cancellation, partial results and legacy ASCII")
+}
+
+@MainActor
 private func checkMacToolsFromMobileViewer() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-mac-tools-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1393,6 +1485,7 @@ private struct MobileInteropChecks {
             try MainActor.assumeIsolated {
                 try checkMacToolsFromMobileViewer()
                 try checkSceneRecovery()
+                try checkMobileTyping()
             }
             return
         }

@@ -43,6 +43,7 @@ swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         ios/QuietDeskMobile/MobilePortMappingManager.swift \
         ios/QuietDeskMobile/MobileRelayStore.swift \
         ios/QuietDeskMobile/MobileTailnetManager.swift \
+        ios/QuietDeskMobile/MobileTextTransmission.swift \
         ios/QuietDeskMobile/MobileUpdateManager.swift \
         ios/QuietDeskMobile/MobileVideoCanvasView.swift \
                 ios/QuietDeskMobile/MobileViewerSession.swift \

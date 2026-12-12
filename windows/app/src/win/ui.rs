@@ -85,6 +85,33 @@ struct ViewerHistory {
     account: Option<(Membership, DeviceId, bool)>,
 }
 
+#[derive(Default)]
+struct WebViewDirectory {
+    scope: Option<(Membership, u64, u64)>,
+    id: Uuid,
+}
+
+impl WebViewDirectory {
+    fn update(&mut self, state: Option<&Snapshot>) -> Option<Uuid> {
+        let scope = state.and_then(|state| Some((state.membership()?, state.directory_epoch, state.helper_generation)));
+        if scope != self.scope {
+            self.scope = scope;
+            self.id = Uuid::new_v4();
+        }
+        self.scope.as_ref().map(|_| self.id)
+    }
+}
+
+fn directory_target(state: &Snapshot, uuid: Uuid) -> Option<DeviceId> {
+    let mut matches = state.devices.iter().filter(|peer| peer.device.uuid == uuid);
+    let peer = matches.next()?;
+    let nid = peer.device.nid;
+    if uuid.is_nil() || uuid == state.device.uuid || peer.local || peer.status != DeviceStatus::Connectable || matches.next().is_some() {
+        return None;
+    }
+    (state.device.nid != u32::from(nid) && state.devices.iter().filter(|other| other.device.nid == nid).count() == 1).then_some(nid)
+}
+
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
     first.port == second.port
         && first.address.eq_ignore_ascii_case(&second.address)
@@ -141,6 +168,7 @@ struct Main {
     account_ui: super::account_ui::Ui,
     directory: super::device_directory::Directory,
     directory_member: Option<(super::account::Membership, u64)>,
+    webview_directory: RefCell<WebViewDirectory>,
     account_share: ShareState,
 }
 
@@ -1601,6 +1629,10 @@ impl Main {
             return self.alert("请先登录账号");
         };
         let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试") };
+        self.open_id_snapshot(account, &state, nid, remember, secret);
+    }
+
+    fn open_id_snapshot(&mut self, account: Account, state: &Snapshot, nid: DeviceId, remember: bool, secret: Option<String>) {
         let Some(scope) = state.membership() else { return self.alert("请先登录账号") };
         if state.device.nid == u32::from(nid) {
             return self.alert("无法连接本机的设备 ID。");
@@ -1621,11 +1653,13 @@ impl Main {
         if peer.is_none() && secret.is_none() && trusted.is_none() {
             return self.show_id_connection(Some(nid));
         }
-        if let Some((viewer, _)) = self
-            .viewers
-            .iter()
-            .find(|(_, history)| history.as_ref().and_then(|history| history.account.as_ref()).is_some_and(|(member, id, _)| member == &scope && *id == nid))
-            && secret.is_none()
+        let expected = peer.map(|peer| peer.device.uuid).or_else(|| trusted.as_ref().and_then(|_| saved.and_then(|record| record.device_id)));
+        if let Some((viewer, _)) = self.viewers.iter().find(|(_, history)| {
+            history.as_ref().is_some_and(|history| {
+                history.account.as_ref().is_some_and(|(member, id, _)| member == &scope && *id == nid)
+                    && (expected.is_none() || history.connection.device_id == expected)
+            })
+        }) && secret.is_none()
         {
             unsafe {
                 let _ = ShowWindow(viewer.window, SW_RESTORE);
@@ -1633,7 +1667,6 @@ impl Main {
             }
             return;
         }
-        let expected = peer.map(|peer| peer.device.uuid).or_else(|| trusted.as_ref().and_then(|_| saved.and_then(|record| record.device_id)));
         let name = peer.map(|peer| peer.device.name.clone()).or_else(|| saved.map(|record| record.name.clone())).unwrap_or_else(|| address.clone());
         let connection = Connection {
             video_preset_id: saved
@@ -1844,11 +1877,12 @@ impl Main {
         }
         if id == ACCOUNT_CONNECT {
             if let Some(uuid) = self.account_selected(ACCOUNT_MINE)
-                && let Some(state) = self.account.get().and_then(|account| account.snapshot())
+                && let Some(account) = self.account.get()
+                && let Some(state) = account.snapshot()
                 && state.membership().map(|member| (member, state.directory_epoch)) == self.directory_member
-                && let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid && peer.status == DeviceStatus::Connectable)
+                && let Some(nid) = directory_target(&state, uuid)
             {
-                self.open_account_device(device.device.nid, false);
+                self.open_id_snapshot(account, &state, nid, false, None);
             }
             return;
         }
@@ -3881,15 +3915,16 @@ impl Main {
             if self.displays.is_empty() { vec!["主显示器".to_owned()] } else { self.displays.iter().map(display_label).collect() };
 
         let account_snapshot = self.account.get().and_then(|account| account.snapshot());
+        let directory_id = self.webview_directory.borrow_mut().update(account_snapshot.as_deref());
         let account_devices: Vec<Value> = account_snapshot
             .as_ref()
+            .filter(|_| directory_id.is_some())
             .map(|snap| {
                 snap.devices
                     .iter()
-                    .enumerate()
-                    .map(|(index, item)| {
+                    .map(|item| {
                         json!({
-                            "index": index,
+                            "uuid": item.device.uuid,
                             "name": item.device.name,
                             "nid": item.device.nid,
                             "online": matches!(item.status, DeviceStatus::Connectable),
@@ -3944,6 +3979,7 @@ impl Main {
             "nid": account_snapshot.as_ref().map(|s| s.device.nid).unwrap_or(0),
             "status": self.text(ACCOUNT_STATUS),
             "idConnect": id_connect_json,
+            "directoryId": directory_id,
             "devices": account_devices,
             "lines": account_lines_json,
         });
@@ -4167,10 +4203,16 @@ impl Main {
             "account_logout" => self.command(ACCOUNT_LOGOUT, BN_CLICKED),
             "account_web" => self.command(ACCOUNT_WEB, BN_CLICKED),
             "account_connect_device" => {
-                if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
-                    self.message(ACCOUNT_MINE, LB_SETCURSEL, index, 0);
-                    self.refresh_account_connect();
-                    self.command(ACCOUNT_CONNECT, BN_CLICKED);
+                if let Some(account) = self.account.get()
+                    && let Some(state) = account.snapshot()
+                    && let Some(directory_id) = self.webview_directory.get_mut().update(Some(&state))
+                    && payload["directoryId"].as_str().and_then(|value| value.parse::<Uuid>().ok()) == Some(directory_id)
+                    && let Some(uuid) = payload["deviceId"].as_str().and_then(|value| value.parse().ok())
+                    && let Some(nid) = directory_target(&state, uuid)
+                {
+                    self.open_id_snapshot(account, &state, nid, false, None);
+                } else {
+                    self.alert("账号或设备状态已变化，请核对刷新后的设备列表再连接。");
                 }
             }
             "id_copy_nid" => self.command(ID_COPY_NID, BN_CLICKED),
@@ -4644,6 +4686,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             account_ui: super::account_ui::Ui::default(),
             directory: Default::default(),
             directory_member: None,
+            webview_directory: RefCell::default(),
             account_share: ShareState::default(),
         };
         main.initialize_controls();
@@ -4751,6 +4794,62 @@ fn validate_direct_endpoint(address: &str, port: u16) -> Result<(), L> {
 fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
     let port = if share.sharing { share.port } else { configured.parse().ok()? };
     (port != 0).then_some(port)
+}
+
+#[cfg(test)]
+mod webview_tests {
+    use super::*;
+
+    #[test]
+    fn directory_identity_is_scoped_to_the_signed_in_generation() {
+        let mut state = Snapshot::default();
+        let mut directory = WebViewDirectory::default();
+        assert_eq!(directory.update(Some(&state)), None);
+        state.phase = Phase::LoggedIn;
+        state.account = Some(super::super::account::Profile { id: Uuid::new_v4(), username: "user".into(), name: "User".into() });
+        let first = directory.update(Some(&state)).unwrap();
+        state.rev += 1;
+        assert_eq!(directory.update(Some(&state)), Some(first));
+        state.directory_epoch += 1;
+        let second = directory.update(Some(&state)).unwrap();
+        assert_ne!(first, second);
+        state.helper_generation += 1;
+        let third = directory.update(Some(&state)).unwrap();
+        assert_ne!(second, third);
+        state.account.as_mut().unwrap().id = Uuid::new_v4();
+        assert_ne!(directory.update(Some(&state)), Some(third));
+        state.phase = Phase::LoggedOut;
+        assert_eq!(directory.update(Some(&state)), None);
+    }
+
+    #[test]
+    fn directory_click_resolves_by_uuid_and_rejects_ambiguous_or_unavailable_targets() {
+        let mut state = Snapshot::default();
+        for index in 0..3 {
+            state.devices.push(
+                serde_json::from_value(json!({
+                    "uuid": Uuid::new_v4(), "nid": 123456789 + index, "name": "Mac", "platform": "macOS",
+                    "self": index == 0, "status": "connectable", "lastSeen": 0,
+                }))
+                .unwrap(),
+            );
+        }
+        let local = state.devices[0].device.uuid;
+        let uuid = state.devices[1].device.uuid;
+        let nid = state.devices[1].device.nid;
+        for _ in 0..3 {
+            state.devices.rotate_left(1);
+            assert_eq!(directory_target(&state, uuid), Some(nid));
+            assert_eq!(directory_target(&state, local), None);
+        }
+        state.devices[1].status = DeviceStatus::Offline;
+        assert_eq!(directory_target(&state, uuid), None);
+        state.devices[1].status = DeviceStatus::Connectable;
+        state.devices[2].device.nid = nid;
+        assert_eq!(directory_target(&state, uuid), None);
+        state.devices.remove(1);
+        assert_eq!(directory_target(&state, uuid), None);
+    }
 }
 
 #[cfg(test)]

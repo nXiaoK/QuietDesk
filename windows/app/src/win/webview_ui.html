@@ -722,6 +722,11 @@ html, body {
     document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
   }
 
+  function accountDeviceAction(account, device) {
+    const enabled = account.directoryId && device.uuid && device.online && !device.local;
+    return `data-act="account_connect_device" data-device-id="${esc(device.uuid)}" data-directory-id="${esc(account.directoryId)}" ${enabled ? '' : 'disabled'}`;
+  }
+
   function updateSidebar() {
     const s = ui.state;
     if (!s) return;
@@ -765,7 +770,7 @@ html, body {
     (s.account?.devices || []).forEach(d => {
       if (d.local) return;
       if (q && !d.name.toLowerCase().includes(q) && !String(d.nid).includes(q)) return;
-      list.push(`<button class="mini-device" data-act="account_connect_device" data-index="${d.index}" title="${esc(d.status)}">
+      list.push(`<button class="mini-device" ${accountDeviceAction(s.account, d)} title="${esc(d.status)}">
         <span class="dot ${d.online ? 'online' : ''}"></span>
         <span class="name">${esc(d.name)}</span>
       </button>`);
@@ -842,7 +847,7 @@ html, body {
               </div>
               <div class="device-ep">ID ${d.nid || '—'}</div>
             </div>
-            <button class="btn btn-primary" data-act="account_connect_device" data-index="${d.index}">连接</button>
+            <button class="btn btn-primary" ${accountDeviceAction(s.account, d)}>连接</button>
           </div>`).join('') : `<div class="empty">当前账号下没有其他设备</div>`}
       </section>` : '';
 
@@ -1271,7 +1276,9 @@ html, body {
       send({ action: 'connect', mode: ui.connectTab, address: ui.form.address, port: ui.form.port, code: ui.form.code });
     } else if (act === 'submit_id') {
       send({ action: 'connect_id', target: ui.form.idTarget, secret: ui.form.idSecret });
-    } else if (act === 'connect_saved' || act === 'forget_saved' || act === 'account_connect_device') {
+    } else if (act === 'account_connect_device') {
+      send({ action: act, deviceId: actEl.dataset.deviceId, directoryId: actEl.dataset.directoryId });
+    } else if (act === 'connect_saved' || act === 'forget_saved') {
       send({ action: act, index: Number(actEl.dataset.index) });
     } else if (act === 'headscale_save') {
       send({ action: 'headscale_save', url: ui.form.headscaleUrl });

@@ -50,6 +50,9 @@ serve() { # state directory, port, cookie file; leaves the device's UUID in the 
         exit 1
     fi
     sign_in host "$1" account >&2
+    if [[ "$1" == "$work/right" ]]; then
+        host "$1" account telemetry connections on "$QUIETDESK_MOBILE_ACCOUNT_URL"
+    fi
     if printf '12345\n' | host "$1" password >/dev/null 2>&1; then
         echo "A five-digit password was accepted" >&2
         exit 1
@@ -117,4 +120,16 @@ grep -q '无法连接当前 X11 显示' "$work/wrong/log" || {
     echo "The viewer never reached the display without its cookie" >&2
     exit 1
 }
+python3 - "$fixture_root/data/quietdesk.db" "$right" <<'REPORTS_PY'
+import json, sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    reports = db.execute("SELECT device_uuid, payload FROM connection_reports").fetchall()
+assert len(reports) == 2, len(reports)
+for device, payload in reports:
+    report = json.loads(payload)
+    assert device == sys.argv[2] and report["role"] == "host" and report["entry"] == "unattended"
+    assert report["result"] not in ("connecting", "connected") and report["controlRoute"] == "direct"
+print("PASS Linux unattended reporting only from the opted-in host")
+REPORTS_PY
 echo "Linux unattended checks passed: $hello"

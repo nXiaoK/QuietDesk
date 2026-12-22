@@ -125,6 +125,15 @@ impl Target {
         }))
     }
 
+    pub async fn report(&self) -> quietdesk_core::connection_report::ConnectionAttempt {
+        use quietdesk_core::connection_report::{Entry, Role};
+        let entry = match self.destination {
+            Destination::Account(_) => Entry::Account,
+            Destination::Paired { .. } => Entry::Manual,
+        };
+        crate::telemetry::begin(self.bridge.clone(), Role::Viewer, entry).await
+    }
+
     pub async fn connect(&self) -> Result<Connection> {
         match &self.destination {
             Destination::Paired { host, port, key } => Ok(Connection {

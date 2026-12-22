@@ -10,6 +10,7 @@ use crate::session_microphone::{
 };
 use quietdesk_core::PairingKey;
 use quietdesk_core::account::AccountBridge;
+use quietdesk_core::connection_report::{Control, Reason};
 use quietdesk_core::error::{DeskError, Result as CoreResult};
 use quietdesk_core::input::{DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::keymap::PcModifierMapping;
@@ -180,6 +181,7 @@ async fn session(
     microphone_source: Option<CString>,
 ) -> CoreResult<ViewerEnd> {
     let target = Target::open(destination).await?;
+    let report = target.report().await;
     let hardware = Arc::new(AtomicBool::new(
         std::env::var_os("QUIETDESK_SOFTWARE_DECODE").is_none(),
     ));
@@ -198,6 +200,12 @@ async fn session(
             async move { target.connect().await }
         },
         |connection, attempt| {
+            let control = if connection._line.is_some() {
+                Control::Tailnet
+            } else {
+                Control::Direct
+            };
+            let attempt = attempt.with_report(report.select(control));
             generation += 1;
             state.lock().unwrap().generation = generation;
             let commands = commands.clone();
@@ -229,6 +237,7 @@ async fn session(
         },
     )
     .await;
+    report.finish(Reason::viewer(&end)).await;
     Ok(end)
 }
 

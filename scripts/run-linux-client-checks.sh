@@ -41,7 +41,27 @@ assert status["phase"] == "loggedIn", status
 assert status["account"]["username"] == os.environ["QUIETDESK_MOBILE_ACCOUNT_USERNAME"], status
 assert 100_000_000 <= status["device"]["nid"] <= 999_999_999, status
 '
+observe_reports() {
+    "$client" account telemetry "$@" status | python3 -c '
+import json, sys
+state = json.loads(sys.stdin.readline())
+assert state["supported"] is True
+print("on" if state["enabled"] else "off")
+'
+}
+[[ "$(observe_reports connections)" == off ]]
+if "$client" account telemetry connections on https://wrong.example; then
+    echo "Accepted consent for a different origin" >&2
+    exit 1
+fi
+"$client" account telemetry connections on "$QUIETDESK_MOBILE_ACCOUNT_URL"
+[[ "$(observe_reports connections)" == on && "$(observe_reports)" == off ]]
+[[ -f "$XDG_STATE_HOME/quietdesk/connection-reports.enabled" ]]
+"$client" account telemetry connections off
+[[ "$(observe_reports connections)" == off && ! -e "$XDG_STATE_HOME/quietdesk/connection-reports.enabled" ]]
+"$client" account telemetry connections on "$QUIETDESK_MOBILE_ACCOUNT_URL"
 "$client" account logout
+[[ ! -e "$XDG_STATE_HOME/quietdesk/connection-reports.enabled" ]]
 "$client" account status | python3 -c '
 import json, sys
 status = json.load(sys.stdin)

@@ -13,6 +13,7 @@ use std::sync::Mutex;
 pub struct Bridge {
     channel: Mutex<Channel>,
     _state_lock: File,
+    directory: PathBuf,
 }
 
 struct Channel {
@@ -66,6 +67,36 @@ impl Bridge {
         Self::open_at(state_directory()?, "QuietDesk Linux", &[])
     }
 
+    // A non-secret hint avoids starting a signed-in account helper during a
+    // manual LAN session by default. It cannot authorize any collection.
+    pub fn set_reporting_hint(&self, enabled: bool) -> Result<()> {
+        let path = self.directory.join("connection-reports.enabled");
+        if enabled {
+            if !path.is_file() {
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(path)?;
+            }
+        } else if let Err(error) = fs::remove_file(path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn for_manual_report() -> Option<Self> {
+        let dir = state_directory().ok()?;
+        (dir.join("connection-reports.enabled").is_file()
+            && dir.join("kernel").is_dir()
+            && dir.join("account.key").is_file())
+        .then(|| Self::open_at(dir, "QuietDesk Linux", &[]).ok())
+        .flatten()
+    }
+
     /// Opens the account kept in `dir`, which only one process can use at a time.
     pub fn open_at(dir: PathBuf, name: &str, caps: &[&str]) -> Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
@@ -102,6 +133,7 @@ impl Bridge {
         let bridge = Self {
             channel: Mutex::new(channel),
             _state_lock: lock,
+            directory: dir,
         };
         bridge.request(
             "account.start",

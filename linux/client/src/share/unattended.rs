@@ -11,7 +11,8 @@ use quietdesk_core::{
     PairingKey,
     account::{AccountBridge, AccountCredential, ExchangeDecision, ExchangeMode},
     account_exchange::{self, HostExchangeResult, UnattendedAnswer},
-    host::{self, HostCommand, HostOptions},
+    connection_report::{Control, Entry, Reason, Role},
+    host::{self, HostCommand, HostConnections, HostOptions},
     messages::{DesktopWait, StreamSettings},
     pairing_approval::{self, Incoming},
     peer,
@@ -57,6 +58,7 @@ pub const USAGE: &str = "\
   sudo quietdesk unattended account login USERNAME
   sudo quietdesk unattended account status
   sudo quietdesk unattended account telemetry [status|on SERVER_URL|off]
+  sudo quietdesk unattended account telemetry connections [status|on SERVER_URL|off]
   sudo quietdesk unattended account logout
   sudo quietdesk unattended enable [--x11] [IP:PORT]
   sudo quietdesk unattended password
@@ -128,7 +130,7 @@ struct Grant {
 
 /// What the service shares with its connection handlers.
 struct Host {
-    bridge: Bridge,
+    bridge: Arc<Bridge>,
     /// The password of the signed-in account; `None` while signed out or without one.
     policy: Mutex<Option<Policy>>,
     grants: Mutex<HashMap<Uuid, Grant>>,
@@ -235,14 +237,15 @@ impl Host {
             return;
         }
         let issued = Mutex::new(None);
-        let result = account_exchange::serve_unattended(tcp, &self.bridge, |decision| async {
-            let answer = self.decide(decision).await;
-            if let UnattendedAnswer::Allow(credential) = &answer {
-                *issued.lock().unwrap() = Some(credential.id);
-            }
-            answer
-        })
-        .await;
+        let result =
+            account_exchange::serve_unattended(tcp, self.bridge.as_ref(), |decision| async {
+                let answer = self.decide(decision).await;
+                if let UnattendedAnswer::Allow(credential) = &answer {
+                    *issued.lock().unwrap() = Some(credential.id);
+                }
+                answer
+            })
+            .await;
         if !matches!(result, Ok(HostExchangeResult::Approved))
             && let Some(id) = issued.into_inner().unwrap()
         {
@@ -560,6 +563,8 @@ async fn session(
     host: &Host,
     grant: Uuid,
 ) -> Result<()> {
+    let report =
+        crate::telemetry::begin(Some(host.bridge.clone()), Role::Host, Entry::Unattended).await;
     // A login in progress briefly leaves the seat without a usable display.
     let deadline = time::Instant::now() + SEAT_TIMEOUT;
     let (shown, screen) = loop {
@@ -625,13 +630,19 @@ async fn session(
         }
         std::future::pending::<&str>().await
     };
-    let reason = tokio::select! {
+    let connections = HostConnections {
+        report: report.select(Control::Direct),
+        ..Default::default()
+    };
+    let (reason, outcome) = tokio::select! {
         biased;
         reason = monitor => {
             retiring_peer.abort();
-            reason.into()
+            (reason.to_owned(), if host.live(grant) { Reason::Unavailable } else { Reason::Permission })
         }
-        reason = host::run(peer, incoming, &mut platform, options, command_queue, |_| {}) => reason.to_string(),
+        reason = host::run_with_auxiliary(peer, incoming, &mut platform, options, command_queue, |_| {}, connections) => {
+            (reason.to_string(), Reason::error(&reason))
+        },
     };
     drop(platform);
     if time::timeout(Duration::from_millis(250), retiring_peer.finished())
@@ -640,6 +651,7 @@ async fn session(
     {
         retiring_peer.abort();
     }
+    report.finish(outcome).await;
     eprintln!("QuietDesk 无人值守：{} 的会话已结束：{reason}", viewer.ip());
     Ok(())
 }
@@ -695,7 +707,7 @@ fn serve() -> Result<()> {
             let bound = listener.local_addr()?;
             eprintln!("QuietDesk 无人值守：正在监听 {}", listener.local_addr()?);
             let host = Arc::new(Host {
-                bridge,
+                bridge: Arc::new(bridge),
                 policy: Mutex::default(),
                 grants: Mutex::default(),
                 attempts: Mutex::default(),

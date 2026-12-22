@@ -27,13 +27,14 @@ QuietDesk for Linux
   quietdesk account login USERNAME
   quietdesk account status
   quietdesk account telemetry [status|on SERVER_URL|off]
+  quietdesk account telemetry connections [status|on SERVER_URL|off]
   quietdesk account logout
   quietdesk account probe UUID
 
 LAN probe reads a pairing code from stdin and checks the host handshake.
 Account login reads a password and an optional second line with the TOTP.
 Account probe reads the host's unattended password and checks the handshake with that device.
-Telemetry is off by default. Run account telemetry to review its destination and scope.
+Both diagnostics are off by default. Run each telemetry command with status to review its scope.
 Pipe secrets on stdin to keep them out of process arguments and terminal echo.";
 
 #[derive(Deserialize)]
@@ -207,7 +208,11 @@ const INVALID: &str = "无效命令。请参阅 quietdesk --help。";
 /// The account commands, on the account `bridge` holds open.
 fn account_command(args: &[&str], bridge: &account::Bridge) -> Result<()> {
     match args {
-        ["telemetry", rest @ ..] => telemetry::command(rest, bridge)?,
+        ["telemetry", rest @ ..] => {
+            if let Some(enabled) = telemetry::command(rest, bridge)? {
+                bridge.set_reporting_hint(enabled)?;
+            }
+        }
         ["server", url] | ["server", url, _] => {
             let fingerprint = args.get(2).unwrap_or(&"");
             let response = bridge.request(
@@ -245,6 +250,7 @@ fn account_command(args: &[&str], bridge: &account::Bridge) -> Result<()> {
         }
         ["logout"] => {
             bridge.request("account.logout", json!({}))?;
+            let _ = bridge.set_reporting_hint(false);
             println!("已退出账号");
         }
         _ => return Err(INVALID.into()),

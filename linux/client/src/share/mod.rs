@@ -10,7 +10,8 @@ use native::*;
 use platform::{Platform, Portal, Screen, Source};
 use quietdesk_core::{
     PairingKey,
-    host::{self, HostCommand, HostEvent, HostOptions},
+    connection_report::{Control, Entry, Reason, Role},
+    host::{self, HostCommand, HostConnections, HostEvent, HostOptions},
     messages::{DesktopWait, StreamSettings},
     peer, tls,
 };
@@ -284,6 +285,7 @@ async fn session(
     microphone: Option<MicPanel>,
     status: &impl Fn() -> Option<DesktopWait>,
 ) -> Result<Option<&'static str>> {
+    let report = crate::telemetry::begin(None, Role::Host, Entry::Incoming).await;
     let can_control = match &source {
         Source::X11(screen) => screen.supports_control(),
         Source::Wayland(portal) => portal.supports_control(),
@@ -297,13 +299,22 @@ async fn session(
     let decision = tokio::select! {
         biased;
         decision = action(panel, status) => decision?,
-        () = viewer_left(&stream) => return Ok(Some(VIEWER_LEFT)),
-        () = time::sleep(Duration::from_secs(60)) => return Ok(Some(APPROVAL_EXPIRED)),
+        () = viewer_left(&stream) => {
+            report.finish(Reason::Remote).await;
+            return Ok(Some(VIEWER_LEFT));
+        }
+        () = time::sleep(Duration::from_secs(60)) => {
+            report.finish(Reason::Permission).await;
+            return Ok(Some(APPROVAL_EXPIRED));
+        }
     };
     let allow_control = match decision {
         2 => false,
         3 if can_control => true,
-        _ => return Ok(None),
+        _ => {
+            report.finish(Reason::Permission).await;
+            return Ok(None);
+        }
     };
     if status().is_some() {
         return Err("当前本地图形会话已不可用".into());
@@ -333,6 +344,7 @@ async fn session(
         .await
         .map_err(|_| "选择屏幕或启动 PipeWire 超时")??;
         if !ready {
+            report.finish(Reason::Local).await;
             return Ok(None);
         }
         portal.input_enabled()
@@ -445,12 +457,16 @@ async fn session(
         }
         std::future::pending::<()>().await;
     };
+    let connections = HostConnections {
+        report: report.select(Control::Direct),
+        ..Default::default()
+    };
     let reason = tokio::select! {
         biased;
         () = monitor => unreachable!("monitor remains alive while the host cleans up"),
-        reason = host::run(peer, incoming, &mut platform, options, command_queue, |event| {
+        reason = host::run_with_auxiliary(peer, incoming, &mut platform, options, command_queue, |event| {
             if event == HostEvent::ControlPermission(false) { panel.show(3, &detail, false); }
-        }) => reason,
+        }, connections) => reason,
     };
     drop(platform);
     panel.microphone(MicStatus::Unavailable);
@@ -464,6 +480,13 @@ async fn session(
     {
         retiring_peer.abort();
     }
+    let outcome = if matches!(&reason, quietdesk_core::error::DeskError::Network(text) if text == quietdesk_core::messages::HOST_ENDED_REASON)
+    {
+        Reason::Local
+    } else {
+        Reason::error(&reason)
+    };
+    report.finish(outcome).await;
     eprintln!("QuietDesk 共享会话已结束：{reason}");
     if panel.poll() == 5 || status().is_some() {
         return Ok(None);

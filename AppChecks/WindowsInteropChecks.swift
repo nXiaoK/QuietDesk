@@ -200,38 +200,61 @@ private enum CheckFEC: String, CaseIterable {
     case legacy, xor, block
 }
 
-// A port assigned to a TCP listener may already be occupied on UDP. Pick a
-// number available to both and hold the UDP socket until its listener starts.
+// Let the real TCP listener claim its port first. A successful test bind
+// followed by close() leaves a gap in which another connection can take it.
 private final class InteropMediaPort {
-    let port: NWEndpoint.Port
     private let descriptor: Shared<Int32?>
 
-    init() throws {
-        for _ in 0..<20 {
-            let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-            guard udp >= 0 else { throw Failure("Could not reserve the fixture's UDP socket") }
-            let tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-            guard tcp >= 0 else { close(udp); throw Failure("Could not check the fixture's TCP port") }
-            defer { close(tcp) }
-            var address = sockaddr_in()
-            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            address.sin_family = sa_family_t(AF_INET)
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let reserved = withUnsafeMutablePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
-                    bind(udp, raw, length) == 0 && getsockname(udp, raw, &length) == 0 && bind(tcp, raw, length) == 0
-                }
-            }
-            if reserved, let port = NWEndpoint.Port(rawValue: UInt16(bigEndian: address.sin_port)) {
-                self.port = port
-                descriptor = Shared(udp)
-                return
-            }
+    private init?(reserving port: UInt16) throws {
+        let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard udp >= 0 else { throw Failure("Could not reserve the fixture's UDP socket") }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        let result = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(udp, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        if result != 0 {
             let error = errno
             close(udp)
-            guard error == EADDRINUSE else { throw Failure("Could not reserve a TCP/UDP port (\(error))") }
+            if error == EADDRINUSE { return nil }
+            throw Failure("Could not reserve UDP port \(port) (\(error))")
+        }
+        descriptor = Shared(udp)
+    }
+
+    static func open<T>(reserveUDP: Bool = true, start: () throws -> (T, UInt16), stop: (T) -> Void) throws -> (T, UInt16, InteropMediaPort?) {
+        for _ in 0..<20 {
+            let (tcp, port) = try start()
+            guard reserveUDP else { return (tcp, port, nil) }
+            do {
+                if let udp = try InteropMediaPort(reserving: port) { return (tcp, port, udp) }
+            } catch {
+                stop(tcp)
+                throw error
+            }
+            stop(tcp)
         }
         throw Failure("No paired TCP/UDP fixture port available")
+    }
+
+    static func start(_ listener: NWListener, on queue: DispatchQueue, timeout: DispatchTimeInterval) throws -> UInt16 {
+        let ready = DispatchSemaphore(value: 0)
+        let failed = Shared<NWError?>(nil)
+        listener.stateUpdateHandler = { state in
+            switch state {
+            case .ready: ready.signal()
+            case .failed(let error): failed.update { $0 = error }; ready.signal()
+            default: break
+            }
+        }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + timeout) == .success, failed.get() == nil, let actual = listener.port?.rawValue else {
+            listener.cancel()
+            throw Failure("The loopback listener did not start: \(failed.get()?.localizedDescription ?? "timeout")")
+        }
+        return actual
     }
 
     func releaseUDP() {
@@ -267,18 +290,25 @@ private final class InteropMediaRoute: @unchecked Sendable {
     init(target: UInt16, forwardUDP: Bool, pongDelay: Double = 0) throws {
         self.pongDelay = pongDelay
         forwarding = forwardUDP
-        let reservation = try InteropMediaPort()
-        tcp = try RelayOpaqueProxy(target: target, listenPort: reservation.port)
-        let ready = DispatchSemaphore(value: 0)
-        tcp.onReady = { ready.signal() }
-        tcp.start()
-        guard ready.wait(timeout: .now() + 5) == .success, let port = tcp.port, let listen = NWEndpoint.Port(rawValue: port),
-              let upstream = NWEndpoint.Port(rawValue: target) else { throw Failure("The loopback TCP route did not start") }
+        guard let upstream = NWEndpoint.Port(rawValue: target) else { throw Failure("Invalid fixture port") }
+        let (proxy, port, reservation) = try InteropMediaPort.open {
+            let proxy = try RelayOpaqueProxy(target: target)
+            let ready = DispatchSemaphore(value: 0)
+            proxy.onReady = { ready.signal() }
+            proxy.start()
+            guard ready.wait(timeout: .now() + 5) == .success, let port = proxy.port else {
+                proxy.stop()
+                throw Failure("The loopback TCP route did not start")
+            }
+            return (proxy, port)
+        } stop: { $0.stop() }
+        tcp = proxy
         self.port = port
+        guard let listen = NWEndpoint.Port(rawValue: port) else { proxy.stop(); throw Failure("Invalid loopback port") }
         let parameters = NWParameters.udp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: listen)
-        udp = try NWListener(using: parameters)
-        udp.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        do { udp = try NWListener(using: parameters) }
+        catch { proxy.stop(); throw error }
         udp.newConnectionHandler = { [weak self] incoming in
             guard let self else { incoming.cancel(); return }
             let outgoing = NWConnection(host: "127.0.0.1", port: upstream, using: .udp)
@@ -288,9 +318,9 @@ private final class InteropMediaRoute: @unchecked Sendable {
             self.receive(from: incoming, to: outgoing, video: false)
             self.receive(from: outgoing, to: incoming, video: true)
         }
-        reservation.releaseUDP()
-        udp.start(queue: queue)
-        guard ready.wait(timeout: .now() + 5) == .success else { stop(); throw Failure("The loopback UDP route did not start") }
+        reservation?.releaseUDP()
+        do { _ = try InteropMediaPort.start(udp, on: queue, timeout: .seconds(5)) }
+        catch { stop(); throw error }
     }
 
     // The negotiated AES-GCM record adds its explicit nonce and tag after the 13-byte DTLS header.
@@ -1460,20 +1490,23 @@ private final class MacHost: @unchecked Sendable {
                 }
             },
             inputSources: sources, capsLockState: { false }, pointerLocation: { state.get().pointer })
-        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
-        parameters.allowLocalEndpointReuse = true
-        // Explicit ports are used to check reconnecting to the same listener.
-        mediaPort = advertiseMedia && port == .any ? try InteropMediaPort() : nil
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: mediaPort?.port ?? port)
-        listener = try NWListener(using: parameters)
-        let ready = DispatchSemaphore(value: 0)
-        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-        var accept: ((NWConnection) -> Void)?
-        listener.newConnectionHandler = { accept?($0) }
-        listener.start(queue: DispatchQueue(label: "interop.listener"))
-        guard ready.wait(timeout: .now() + 10) == .success, let port = listener.port?.rawValue else { throw Failure("The loopback listener did not start") }
-        self.port = port
-        accept = { [weak self] connection in self?.accept(connection) }
+        // Reconnect cases must retain their explicit port, even on failure.
+        let accept = Shared<((NWConnection) -> Void)?>(nil)
+        let (server, boundPort, reservation) = try InteropMediaPort.open(reserveUDP: advertiseMedia && port == .any) {
+            let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
+            parameters.allowLocalEndpointReuse = true
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+            let listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { connection in
+                guard let receive = accept.get() else { connection.cancel(); return }
+                receive(connection)
+            }
+            return (listener, try InteropMediaPort.start(listener, on: DispatchQueue(label: "interop.listener"), timeout: .seconds(10)))
+        } stop: { $0.cancel() }
+        listener = server
+        mediaPort = reservation
+        self.port = boundPort
+        accept.update { $0 = { [weak self] connection in self?.accept(connection) } }
     }
 
     private func accept(_ connection: NWConnection) {

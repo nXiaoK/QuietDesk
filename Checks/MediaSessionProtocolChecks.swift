@@ -2,6 +2,48 @@ import Foundation
 import QuietDeskCore
 
 func runMediaSessionProtocolChecks() {
+    run("Media transactions bind every step to both epochs, the transaction and the selected path") {
+        let id = UUID(), session = UUID()
+        let stream = MediaStreamID(sessionID: session, transportEpoch: 3, codecEpoch: 2)
+        var pending = MediaSession.Transaction(id: id, stream: stream, path: .udp, started: 4)
+        try check(pending.matches(id: id, stream: stream, path: .udp), "Current route rejected")
+        for other in [MediaStreamID(sessionID: UUID(), transportEpoch: 3, codecEpoch: 2),
+                      MediaStreamID(sessionID: session, transportEpoch: 2, codecEpoch: 2),
+                      MediaStreamID(sessionID: session, transportEpoch: 3, codecEpoch: 1)] {
+            try check(!pending.matches(id: id, stream: other, path: .udp), "Another stream confirmed the switch")
+        }
+        try check(!pending.matches(id: UUID(), stream: stream, path: .udp)
+                  && !pending.matches(id: id, stream: stream, path: .tcp), "Wrong transaction or transport")
+        pending.stage = .ready
+        try check(pending.acceptsViewerReady && !pending.acceptsDecodedReady, "Normal ready state")
+        pending.fast = true
+        pending.livenessFrom = 4
+        try check(!pending.acceptsViewerReady && !pending.beginFastFrame(lastAnsweredAt: 3.99), "Bypassed fresh echo")
+        try check(pending.beginFastFrame(lastAnsweredAt: 4) && !pending.beginFastFrame(lastAnsweredAt: 5),
+                  "Duplicate recovery frame")
+        pending.frameSubmitted = true
+        try check(!pending.acceptsDecodedReady, "Fast transaction entered a normal commit")
+        pending.fast = false
+        try check(pending.acceptsDecodedReady, "Ordinary decode confirmation rejected")
+    }
+    run("Media fast recovery repeats at bounded intervals only until an answer or first pending frame") {
+        let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 2, codecEpoch: 2)
+        var pending = MediaSession.Transaction(id: UUID(), stream: stream, path: .udp, started: 1)
+        pending.fast = true
+        pending.stage = .ready
+        pending.sentRequest(at: 2)
+        try check(!pending.shouldRepeat(at: 2.049, pendingFrames: 0) && pending.shouldRepeat(at: 2.051, pendingFrames: 0)
+                  && !pending.shouldRepeat(at: 2.2, pendingFrames: 1)
+                  && !pending.shouldRepeat(at: 2.2, pendingFrames: nil), "Retry gate changed")
+        pending.hostReady = true
+        try check(!pending.shouldRepeat(at: 3, pendingFrames: 0), "Repeated after host answer")
+        pending.hostReady = false
+        for i in 2...20 {
+            try check(pending.shouldRepeat(at: Double(i + 1), pendingFrames: 0), "Stopped before the request cap")
+            pending.sentRequest(at: Double(i + 1))
+        }
+        try check(!pending.shouldRepeat(at: 30, pendingFrames: 0), "Exceeded request cap")
+    }
     run("Media switch diagnostic codes are optional, bounded and confined to prepare") {
         let id = UUID(uuidString: "12345678-1234-5678-9abc-def012345678")!
         try check(MediaPathDiagnostic.connectionID(for: id) == 829710127, "Cross-platform session trace changed")

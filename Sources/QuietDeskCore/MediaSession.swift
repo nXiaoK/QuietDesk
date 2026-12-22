@@ -157,38 +157,6 @@ public final class MediaSession: @unchecked Sendable {
             }
         }
     }
-    private enum Stage { case preparing, ready, producing, decoded, committed }
-    private struct Transaction {
-        let id: UUID
-        let stream: MediaStreamID
-        let path: Path
-        let started: TimeInterval
-        var stage: Stage = .preparing
-        var cause: MediaSwitchCause?
-        var packet: VideoPacket?
-        var diagnostic: PerformanceDiagnostics.Token?
-        var frameSubmitted = false
-        var localNetwork = false
-        var awaitingUDPVerification = false
-        // A recovery on the path already in use: the host produces the keyframe without waiting for the
-        // viewer's ready, and each side commits once the viewer decoded it.
-        var fast = false
-        // Viewer, fast only: the host's ready arrived, so every control message sent before it has too.
-        var hostReady = false
-        // Host, fast on UDP only: the keyframe waits for the pong of a ping sent after this transaction
-        // began. That ping crossed the path behind everything the old stream had sent, so its answer shows
-        // the path is up and its queue no longer holds the old stream's datagrams.
-        var awaitingLiveness = false
-        var livenessFrom: TimeInterval = 0
-        // Viewer, fast only: when the datagram copy of the prepare last left, and how often.
-        var requestSentAt: TimeInterval = 0
-        var requestSends = 0
-        // Viewer, fast only: the keyframe arrived before the host's ready. Control messages the host sent
-        // while preparing this stream (its cursor binding) precede that ready, so decoding waits for it.
-        var heldFrame: MediaFrame?
-    }
-    private static let fastRequestInterval: TimeInterval = 0.05
-    private static let maximumFastRequests = 20
     private struct Datagram {
         let header: MediaFrameHeader
         let fragmentIndex: UInt16?
@@ -1048,6 +1016,7 @@ public final class MediaSession: @unchecked Sendable {
             throw DeskError.invalid("媒体切换身份缺失")
         }
         let stream = MediaStreamID(sessionID: identifier, transportEpoch: transport, codecEpoch: codec)
+        let matching = transaction.flatMap { $0.matches(id: id, stream: stream, path: path) ? $0 : nil }
         switch value.operation {
         case .prepare:
             guard side == .host else { throw DeskError.invalid("媒体切换请求方向无效") }
@@ -1079,7 +1048,7 @@ public final class MediaSession: @unchecked Sendable {
             pending.fast = fastRecoveryNegotiated && value.fast == true
             pending.awaitingUDPVerification = canAwaitUDP
             if pending.fast, path == .udp, !canAwaitUDP {
-                pending.awaitingLiveness = true; pending.livenessFrom = mediaTime
+                pending.livenessFrom = mediaTime
                 sendPing()
             }
             transaction = pending
@@ -1090,7 +1059,7 @@ public final class MediaSession: @unchecked Sendable {
             }
             startHostPreparation(id: id, stream: stream)
         case .ready:
-            guard var pending = transaction, pending.id == id, pending.stream == stream, pending.path == path else { return }
+            guard var pending = matching else { return }
             if side == .viewer {
                 if pending.fast {
                     let held = pending.heldFrame
@@ -1104,14 +1073,12 @@ public final class MediaSession: @unchecked Sendable {
                 pending.stage = .ready; transaction = pending
                 sendTransaction(.ready, pending)
             } else {
-                guard pending.stage == .ready else { return }
+                guard pending.acceptsViewerReady else { return }
                 pending.stage = .producing; transaction = pending
                 onProduceRecoveryFrame?()
             }
         case .decodedReady:
-            guard side == .host, var pending = transaction, pending.id == id,
-                  pending.stream == stream, pending.path == path,
-                  pending.frameSubmitted, pending.stage == .producing || pending.stage == .decoded else { return }
+            guard side == .host, var pending = matching, pending.acceptsDecodedReady else { return }
             if pending.stage == .producing {
                 let header = MediaFrameHeader(stream: stream, frameID: 1, isIDR: true)
                 // This reliable, transaction-bound confirmation may precede the UDP ACK.
@@ -1123,26 +1090,16 @@ public final class MediaSession: @unchecked Sendable {
             pending.stage = .decoded; transaction = pending
             sendTransaction(.commit, pending)
         case .commit:
-            guard side == .viewer, let pending = transaction, pending.id == id, pending.stream == stream,
-                  pending.path == path, !pending.fast else { return }
+            guard side == .viewer, let pending = matching, !pending.fast else { return }
             commitViewerTransaction()
         case .committed:
-            if side == .host, let pending = transaction, pending.id == id, pending.stream == stream, pending.fast {
-                commitFastHostTransaction()
-                return
-            }
-            guard side == .host, let pending = transaction, pending.id == id,
-                  pending.stream == stream, pending.path == path, pending.stage == .decoded else { return }
-            active = (stream, path, pending.localNetwork); transaction = nil; recoveryHold = false
-            retryRelayKeyframeAtTargetRate = false
-            refreshInteractiveDatagramAvailability()
-            recordTransport(pending)
-            if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
-            onState?(stateLabel(path)); onResumeFrames?()
+            guard side == .host, let pending = matching else { return }
+            if pending.fast { commitFastHostTransaction() }
+            else if pending.stage == .decoded { completeHostTransaction(pending) }
         case .abort:
-            guard transaction?.id == id, transaction?.stream == stream else { return }
-            let udp = transaction?.path == .udp
-            abortTransaction(retry: true, notify: false, mediaFailure: value.mediaFailure == true && (udp || hasDeliveryFailureEvidence))
+            guard let pending = matching else { return }
+            abortTransaction(retry: true, notify: false,
+                             mediaFailure: value.mediaFailure == true && (pending.path == .udp || hasDeliveryFailureEvidence))
         default: throw DeskError.invalid("控制通道不接受媒体绑定消息")
         }
     }
@@ -1189,17 +1146,17 @@ public final class MediaSession: @unchecked Sendable {
     // lost. It leaves once the stream is prepared and the transaction's own ping was answered; pings go
     // out faster meanwhile.
     private func produceFastKeyFrame() {
-        guard side == .host, var pending = transaction, pending.fast, pending.stage == .ready else { return }
-        if pending.awaitingLiveness, challenges.lastAnsweredChallengeAt < pending.livenessFrom { return }
-        pending.awaitingLiveness = false; pending.stage = .producing; transaction = pending
+        guard side == .host, var pending = transaction,
+              pending.beginFastFrame(lastAnsweredAt: challenges.lastAnsweredChallengeAt) else { return }
+        transaction = pending
         onProduceRecoveryFrame?()
     }
 
     // Viewer: the datagram copy of a fast prepare, repeated until the host answers on either path.
     private func sendFastRequest() {
         guard side == .viewer, var pending = transaction, pending.fast, pending.path == .udp,
-              let request = try? transactionControl(.prepare, pending).message() else { return }
-        pending.requestSentAt = SessionClock.uptime; pending.requestSends += 1
+              let request = try? pending.control(.prepare).message() else { return }
+        pending.sentRequest(at: SessionClock.uptime)
         transaction = pending
         var datagram = Data([Self.recoveryRequestDatagramKind]); datagram.append(request.payload)
         sendDatagram(datagram)
@@ -1214,6 +1171,11 @@ public final class MediaSession: @unchecked Sendable {
         handleSendEvents(cache?.handle(decoded, estimatedRoundTrip: roundTrip) ?? [])
         guard transaction?.id == pending.id else { return }
         diagnostics?.record(.mediaSwitch, since: pending.diagnostic, kind: .mediaFrame, identifier: 1)
+        completeHostTransaction(pending)
+    }
+
+    private func completeHostTransaction(_ pending: Transaction) {
+        if !pending.fast { retryRelayKeyframeAtTargetRate = false }
         active = (pending.stream, pending.path, pending.localNetwork); transaction = nil; recoveryHold = false
         refreshInteractiveDatagramAvailability()
         recordTransport(pending)
@@ -2668,14 +2630,14 @@ public final class MediaSession: @unchecked Sendable {
         }
         let pongAge = mediaTime - max(challenges.lastPongAt, livenessResumedAt)
         if udpPeer != nil {
-            let interval = transaction?.awaitingLiveness == true ? Self.fastRequestInterval
+            let interval = transaction?.awaitingLiveness == true ? Transaction.fastRequestInterval
                 : MediaDatagramChallenges.keepaliveInterval(activeUDP: udpVerified && active?.path == .udp,
                                                              pongAge: pongAge, roundTrip: roundTrip)
             if uptime - lastPingAt >= interval { sendPing() }
         }
-        if side == .viewer, let pending = transaction, pending.fast, pending.path == .udp, !pending.hostReady,
-           pending.stage == .ready, receiver?.pendingFrameCount == 0, pending.requestSends < Self.maximumFastRequests,
-           uptime - pending.requestSentAt >= Self.fastRequestInterval { sendFastRequest() }
+        if side == .viewer, transaction?.shouldRepeat(at: uptime, pendingFrames: receiver?.pendingFrameCount) == true {
+            sendFastRequest()
+        }
         if side == .host, udpVerified, pongAge >= 1 {
             udpVerified = false
             refreshInteractiveDatagramAvailability()
@@ -2895,15 +2857,8 @@ public final class MediaSession: @unchecked Sendable {
         catch { control.close("媒体控制参数无效") }
     }
 
-    private func transactionControl(_ operation: MediaControl.Operation, _ value: Transaction, mediaFailure: Bool? = nil) -> MediaControl {
-        MediaControl(operation, sessionID: value.stream.sessionID, transactionID: value.id,
-            transportEpoch: value.stream.transportEpoch, codecEpoch: value.stream.codecEpoch, path: value.path.rawValue,
-            mediaFailure: mediaFailure, fast: operation == .prepare && value.fast ? true : nil,
-            switchCause: operation == .prepare ? value.cause?.diagnosticCode : nil)
-    }
-
     private func sendTransaction(_ operation: MediaControl.Operation, _ value: Transaction, mediaFailure: Bool? = nil) {
-        sendControl(transactionControl(operation, value, mediaFailure: mediaFailure))
+        sendControl(value.control(operation, mediaFailure: mediaFailure))
     }
 
     // Counts of a reassembler that is about to be replaced still belong to the current window.

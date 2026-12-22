@@ -1240,9 +1240,9 @@ func runMediaPathPolicyChecks() {
     run("Media path switch causes keep unique, stable diagnostic codes") {
         let reasons: [MediaPathReason] = [.initialProbe, .recoveryProbe, .probeTimeout, .probeFailed,
                                           .noPong, .mediaTimeout, .networkDegraded, .epochExhausted]
-        let causes: [MediaSwitchCause] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout]
+        let causes: [MediaSwitchCause] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout, .invalidDatagram]
             + reasons.map { .policy($0) }
-        try check(causes.map(\.diagnosticCode) == [1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17],
+        try check(causes.map(\.diagnosticCode) == [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 16, 17],
                   "Logged path switch codes changed meaning")
     }
 

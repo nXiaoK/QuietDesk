@@ -10,6 +10,7 @@ const STABLE: Duration = Duration::from_secs(300);
 pub(super) enum Failure {
     Liveness,
     Interrupted,
+    InvalidRecord,
     Other,
 }
 
@@ -91,7 +92,7 @@ impl Recovery {
             let seconds = match cause {
                 Failure::Liveness => [5, 10, 20, 30][step],
                 Failure::Interrupted => [15, 30, 60, 120][step],
-                Failure::Other => return,
+                Failure::Other | Failure::InvalidRecord => return,
             };
             self.regular = self.next;
             self.next = Some(now + Duration::from_secs(seconds));

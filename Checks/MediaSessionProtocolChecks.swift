@@ -11,7 +11,7 @@ func runMediaSessionProtocolChecks() {
             return try MediaControl.read(message.payload)
         }
         try check(prepare(nil).switchCause == nil, "Legacy preparation gained a reason")
-        let causes: [MediaSwitchCause] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout]
+        let causes: [MediaSwitchCause] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout, .invalidDatagram]
         for cause in causes + MediaPathReason.allCases.map(MediaSwitchCause.policy) {
             let observed = try prepare(cause.diagnosticCode)
             try check(observed.switchCause.flatMap(MediaSwitchCause.init(diagnosticCode:)) == cause, "Lost switch cause")

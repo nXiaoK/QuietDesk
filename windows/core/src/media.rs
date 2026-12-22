@@ -4,6 +4,10 @@
 //!
 //! A stream stays on its negotiated connection until a new keyframe transaction commits.
 
+mod diagnostics;
+pub use diagnostics::MediaPathObservation;
+use diagnostics::{Progress, failure, phase};
+pub(crate) use diagnostics::{age, cause, connection_id};
 pub mod fragment;
 mod path_policy;
 use path_policy::UdpTrials;
@@ -64,12 +68,17 @@ impl MediaPath {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RoutedStream {
     stream: MediaStreamId,
+    cause: Option<u8>,
     path: MediaPath,
 }
 
 impl RoutedStream {
     fn transaction(self, operation: MediaOperation, id: Uuid) -> MediaControl {
-        MediaControl::transaction(operation, id, self.stream, self.path.name())
+        let mut message = MediaControl::transaction(operation, id, self.stream, self.path.name());
+        if operation == MediaOperation::Prepare {
+            message.switch_cause = self.cause;
+        }
+        message
     }
 }
 
@@ -388,6 +397,9 @@ pub struct MediaControl {
     pub peer_candidates: Option<Vec<crate::relay::RelayCandidate>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    /// Optional diagnostic only on Prepare. Unknown future codes are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_cause: Option<u8>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -466,6 +478,7 @@ impl MediaControl {
             peer_datagram_id: None,
             peer_candidates: None,
             fast: None,
+            switch_cause: None,
         }
     }
 
@@ -539,6 +552,7 @@ impl MediaControl {
             && (self.interleaved_fec_v1.is_none() || self.block_fec == Some(true))
             && (self.marked_repairs.is_none() || operation == Request)
             && (self.fast.is_none() || operation == Prepare)
+            && self.switch_cause.is_none_or(|code| operation == Prepare && code > 0)
             && (operation == Stats || (self.encode_milliseconds.is_none() && self.encode_idle.is_none() && self.mapped_transfer.is_none()))
             && self.mapped_transfer.as_deref().is_none_or(|state| matches!(state, "transferring" | "waitingForVideoCredit"))
             && self.role.as_deref().is_none_or(|role| matches!(role, "control" | "video" | "bulk" | "portMapping"))
@@ -659,6 +673,7 @@ pub enum HostFrame {
 /// The host's side of the session.
 #[derive(Default)]
 pub struct HostMedia {
+    progress: Progress,
     session: Option<Uuid>,
     credentials: Option<(Vec<u8>, Vec<u8>)>,
     datagram_interactive: bool,
@@ -706,7 +721,11 @@ impl HostMedia {
     pub fn set_video_bound(&mut self, bound: bool) -> (usize, Vec<MediaControl>) {
         let interrupted = self.video_bound && !bound && self.frame_path() == MediaPath::Tcp;
         self.video_bound = bound;
-        if interrupted { self.interrupted() } else { (0, Vec::new()) }
+        if interrupted { self.interrupted_by(failure::UNAVAILABLE) } else { (0, Vec::new()) }
+    }
+
+    pub(crate) fn note_pong(&mut self, at: Option<Instant>) {
+        self.progress.pong = at.or(self.progress.pong);
     }
 
     /// Set before answering the first request, once the datagram listener can serve this session.
@@ -720,12 +739,12 @@ impl HostMedia {
         if let Some(transaction) = self.transaction.as_mut().filter(|tx| tx.stage == HostStage::AwaitingUdpVerification) {
             let now = Instant::now();
             if !self.udp_verified || now >= transaction.deadline {
-                return self.interrupted();
+                return self.interrupted_by(failure::TIMEOUT);
             }
             transaction.stage = HostStage::Preparing;
             transaction.deadline = now + TRANSACTION_TIMEOUT;
         }
-        if interrupted { self.interrupted() } else { (0, Vec::new()) }
+        if interrupted { self.interrupted_by(failure::UNAVAILABLE) } else { (0, Vec::new()) }
     }
 
     pub fn gate(&self) -> Gate {
@@ -821,15 +840,17 @@ impl HostMedia {
                     self.epochs = (stream.transport_epoch, stream.codec_epoch);
                     self.interrupted_commit = None;
                     self.hold = true;
-                    self.transaction = Some(HostTransaction {
+                    let tx = HostTransaction {
                         id,
-                        route: RoutedStream { stream, path },
+                        route: RoutedStream { stream, path, cause: control.switch_cause.filter(cause::known) },
                         stage: if awaiting_udp { HostStage::AwaitingUdpVerification } else { HostStage::Preparing },
                         key_frame_sent: false,
                         fast,
                         needs_fresh_pong: fast && path == MediaPath::Udp,
                         deadline: Instant::now() + if awaiting_udp { UDP_VERIFICATION_GRACE } else { TRANSACTION_TIMEOUT },
-                    });
+                    };
+                    self.progress.host(tx.route, phase::REQUESTED, None);
+                    self.transaction = Some(tx);
                     self.next_frame = 1;
                     let settled = std::mem::take(&mut self.unsettled).len();
                     let mut events = vec![HostMediaEvent::Settled(settled)];
@@ -849,6 +870,7 @@ impl HostMedia {
             DecodedReady => match current {
                 Some(transaction) if !transaction.fast && transaction.key_frame_sent => {
                     transaction.stage = HostStage::Decoded;
+                    self.progress.feedback = Some(Instant::now());
                     // This confirmation stands for the keyframe's own feedback, which may still be on its way.
                     let settled = self.unsettled.iter().take_while(|frame| frame.header.frame_id == 1).count();
                     self.unsettled.drain(..settled);
@@ -864,6 +886,7 @@ impl HostMedia {
                     vec![HostMediaEvent::Settled(std::mem::take(&mut self.unsettled).len())]
                 }
                 Some(transaction) if transaction.stage == HostStage::Decoded => {
+                    self.progress.host(transaction.route, phase::COMMITTED, None);
                     self.active = Some(transaction.route);
                     self.transaction = None;
                     self.hold = false;
@@ -872,13 +895,17 @@ impl HostMedia {
                 }
                 None if self.interrupted_commit.is_some_and(|(pending, route)| pending == id && route.stream == stream && route.path.name() == path) => {
                     self.active = self.interrupted_commit.take().map(|(_, route)| route);
+                    if let Some(route) = self.active {
+                        self.progress.host(route, phase::COMMITTED, None);
+                    }
                     if paused { Vec::new() } else { self.recovery().map(|recover| HostMediaEvent::Send(Box::new(recover))).into_iter().collect() }
                 }
                 _ => Vec::new(),
             },
             // The viewer tries again by itself; frames stay held until it does.
             _ => {
-                if current.is_some() {
+                if let Some(tx) = current {
+                    self.progress.host(tx.route, phase::ABORTED, Some(failure::REMOTE));
                     self.transaction = None;
                     return Ok(vec![HostMediaEvent::Settled(std::mem::take(&mut self.unsettled).len())]);
                 }
@@ -941,6 +968,8 @@ impl HostMedia {
 
     fn commit_fast(&mut self) {
         let tx = self.transaction.take().expect("confirmed fast recovery");
+        self.progress.feedback = Some(Instant::now());
+        self.progress.host(tx.route, phase::COMMITTED, None);
         self.active = Some(tx.route);
         self.hold = false;
         log::info!("host committed fast {} media stream (transport epoch {})", tx.route.path.name(), tx.route.stream.transport_epoch);
@@ -983,7 +1012,7 @@ impl HostMedia {
     /// calls for a new stream.
     pub fn feedback(&mut self, feedback: &MediaFeedback) -> (usize, Vec<MediaControl>) {
         if self.deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-            return self.interrupted();
+            return self.interrupted_by(failure::TIMEOUT);
         }
         let Some(index) =
             self.unsettled.iter().position(|frame| frame.header.stream == feedback.header.stream && frame.header.frame_id == feedback.header.frame_id)
@@ -991,6 +1020,15 @@ impl HostMedia {
             return (0, Vec::new());
         };
         let frame = &mut self.unsettled[index];
+        if feedback.header == frame.header {
+            self.progress.feedback = Some(Instant::now());
+            if feedback.kind == FeedbackKind::Nack {
+                self.progress.repair = self.progress.feedback;
+            }
+            if feedback.kind == FeedbackKind::Expired {
+                self.progress.expired = self.progress.feedback;
+            }
+        }
         match feedback.kind {
             FeedbackKind::Decoded if feedback.header == frame.header => {
                 self.unsettled.drain(..=index);
@@ -999,7 +1037,7 @@ impl HostMedia {
                 }
                 (index + 1, Vec::new())
             }
-            FeedbackKind::Expired => self.interrupted(),
+            FeedbackKind::Expired => self.interrupted_by(failure::DELIVERY),
             FeedbackKind::Reassembled if feedback.header == frame.header && !frame.reassembled => {
                 frame.reassembled = true;
                 frame.deadline = Instant::now() + FRAME_TIMEOUT;
@@ -1014,14 +1052,18 @@ impl HostMedia {
     }
 
     pub fn expire(&mut self, now: Instant) -> (usize, Vec<MediaControl>) {
-        if self.deadline().is_some_and(|deadline| now >= deadline) { self.interrupted() } else { (0, Vec::new()) }
+        if self.deadline().is_some_and(|deadline| now >= deadline) { self.interrupted_by(failure::TIMEOUT) } else { (0, Vec::new()) }
     }
 
     /// The encoder started over, or frames resume after a pause: what the viewer holds cannot continue.
     /// Returns how many frames stop counting against the frame window and what to tell the viewer;
     /// frames are held until it has opened a new stream.
     pub fn interrupted(&mut self) -> (usize, Vec<MediaControl>) {
-        let aborted = self.abort_transaction();
+        self.interrupted_by(failure::CANCELLED)
+    }
+
+    fn interrupted_by(&mut self, reason: u8) -> (usize, Vec<MediaControl>) {
+        let aborted = self.abort_transaction(reason);
         self.hold = self.hold || self.active.is_some() || aborted.is_some();
         let settled = std::mem::take(&mut self.unsettled).len();
         (settled, aborted.into_iter().chain(self.recovery()).collect())
@@ -1029,11 +1071,12 @@ impl HostMedia {
 
     /// Stops the exchange in progress; a paused host opens no stream.
     pub fn paused(&mut self) -> Option<MediaControl> {
-        self.abort_transaction()
+        self.abort_transaction(failure::CANCELLED)
     }
 
-    fn abort_transaction(&mut self) -> Option<MediaControl> {
+    fn abort_transaction(&mut self, reason: u8) -> Option<MediaControl> {
         let transaction = self.transaction.take()?;
+        self.progress.host(transaction.route, phase::ABORTED, Some(reason));
         if transaction.stage == HostStage::Decoded || (transaction.fast && transaction.key_frame_sent) {
             self.interrupted_commit = Some((transaction.id, transaction.route));
         }
@@ -1123,6 +1166,8 @@ impl ViewerMediaEvent {
 /// The viewer's side of the session. The viewer decides when a stream is opened.
 #[derive(Default)]
 pub struct ViewerMedia {
+    progress: Progress,
+    relay_probe: bool,
     udp_trials: UdpTrials,
     datagram_interactive: bool,
     session: Option<Uuid>,
@@ -1144,7 +1189,8 @@ pub struct ViewerMedia {
 }
 
 impl ViewerMedia {
-    const RETRY_DELAY: Duration = Duration::from_millis(500);
+    const RETRY_MS: u32 = 500;
+    const RETRY_DELAY: Duration = Duration::from_millis(Self::RETRY_MS as u64);
 
     /// Asks the host for a session. No optional capability is named, so the host uses none.
     pub fn request() -> MediaControl {
@@ -1212,12 +1258,40 @@ impl ViewerMedia {
         (!self.paused && self.transaction.is_none() && self.receiving_stream() == Some(active.stream)).then_some((active.stream, active.path))
     }
 
+    pub(crate) fn note_pong(&mut self, at: Option<Instant>) {
+        self.progress.pong = at.or(self.progress.pong);
+    }
+
     /// Set before consuming the offer, once the endpoint and the local transport are available.
     pub fn set_udp_available(&mut self, available: bool) {
         self.udp_available = available;
     }
 
+    pub(crate) fn observe_repair(&mut self, kind: FeedbackKind, now: Instant) {
+        match kind {
+            FeedbackKind::Nack => self.progress.repair = Some(now),
+            FeedbackKind::Expired => self.progress.expired = Some(now),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn record_retry(&mut self, code: u8, failed_probe: bool, delay: u32) {
+        if let Some(session_id) = self.session {
+            let stream = MediaStreamId { session_id, transport_epoch: self.epochs.0, codec_epoch: self.epochs.1 };
+            let route = RoutedStream { stream, path: MediaPath::Udp, cause: Some(code) };
+            self.progress.viewer(route, if failed_probe { phase::PROBE_FAILED } else { phase::RETRY_SCHEDULED }, None, Some(delay));
+        }
+    }
+
+    pub(crate) fn observations(&mut self) -> impl Iterator<Item = MediaPathObservation> + '_ {
+        self.progress.pending.drain(..)
+    }
+
     pub fn set_udp_verified(&mut self, verified: bool, now: Instant) -> Result<Vec<ViewerMediaEvent>> {
+        self.update_udp(verified, now, cause::NO_PONG)
+    }
+
+    pub(crate) fn update_udp(&mut self, verified: bool, now: Instant, loss_cause: u8) -> Result<Vec<ViewerMediaEvent>> {
         if !self.udp_available || self.udp_verified == verified {
             return Ok(Vec::new());
         }
@@ -1226,9 +1300,9 @@ impl ViewerMedia {
             self.udp_trials = UdpTrials::default();
         }
         if !verified && self.frame_path() == MediaPath::Udp {
-            self.restart(now)
+            self.restart(now, loss_cause)
         } else if verified && self.transaction.is_none() && self.frame_path() != MediaPath::Udp {
-            self.begin(now)
+            self.begin(now, if self.active.is_some() { cause::RECOVERY_PROBE } else { cause::INITIAL_PROBE })
         } else {
             if !verified && self.receiving.is_some() && self.transaction.is_none() {
                 self.retry_at = None;
@@ -1266,9 +1340,10 @@ impl ViewerMedia {
         }
         let retry = if self.transaction.is_some() { self.udp_trials.retry_opener() } else { self.udp_trials.retry_playback(now) };
         if !retry {
-            return self.set_udp_verified(false, now);
+            let reason = if self.udp_trials.playback_failed() { cause::DEGRADED } else { cause::MEDIA_TIMEOUT };
+            return self.update_udp(false, now, reason);
         }
-        let abort = self.abandon().map(|control| control.message().map(ViewerMediaEvent::Send)).transpose()?;
+        let abort = self.abandon(failure::DELIVERY, Some(1000)).map(|control| control.message().map(ViewerMediaEvent::Send)).transpose()?;
         self.retry_at = Some(now + Duration::from_secs(1));
         Ok(abort.into_iter().collect())
     }
@@ -1279,21 +1354,27 @@ impl ViewerMedia {
         }
         self.video_bound = bound;
         if !bound && self.frame_path() == MediaPath::Tcp {
-            self.restart(now)
+            self.restart(now, cause::CLOSED)
         } else if bound && !self.udp_available && self.active.is_none() && self.transaction.is_none() {
-            self.begin(now)
+            self.begin(now, cause::INITIAL)
         } else {
             Ok(Vec::new())
         }
     }
 
-    fn restart(&mut self, now: Instant) -> Result<Vec<ViewerMediaEvent>> {
-        let mut events: Vec<_> = self.abandon().map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?.into_iter().collect();
-        events.extend(self.begin(now)?);
+    fn restart(&mut self, now: Instant, reason: u8) -> Result<Vec<ViewerMediaEvent>> {
+        let failure = match reason {
+            cause::NO_PONG | cause::MEDIA_TIMEOUT => failure::TIMEOUT,
+            cause::CLOSED => failure::UNAVAILABLE,
+            cause::RECOVERY => failure::DECODER,
+            _ => failure::DELIVERY,
+        };
+        let mut events: Vec<_> = self.abandon(failure, None).map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?.into_iter().collect();
+        events.extend(self.begin(now, reason)?);
         Ok(events)
     }
 
-    fn begin(&mut self, now: Instant) -> Result<Vec<ViewerMediaEvent>> {
+    fn begin(&mut self, now: Instant, reason: u8) -> Result<Vec<ViewerMediaEvent>> {
         let Some(session_id) = self.session.filter(|_| !self.paused && self.transaction.is_none()) else { return Ok(Vec::new()) };
         if self.epochs.0 == u32::MAX || self.epochs.1 == u32::MAX {
             return Err(DeskError::Network("媒体会话代次已耗尽，需要重新连接".to_string()));
@@ -1310,11 +1391,12 @@ impl ViewerMedia {
         let fast = self.fast_recovery && self.active.is_some_and(|active| active.path == path);
         let transaction = ViewerTransaction {
             id: Uuid::new_v4(),
-            route: RoutedStream { stream, path },
+            route: RoutedStream { stream, path, cause: Some(reason) },
             stage: if fast { ViewerStage::Ready } else { ViewerStage::Preparing },
             fast: fast.then_some(FastReceive { host_ready: false, held: None, sends: 0, repeat_at: (path == MediaPath::Udp).then_some(now) }),
             started: now,
         };
+        self.progress.viewer(transaction.route, phase::REQUESTED, None, None);
         let mut prepare = transaction.route.transaction(MediaOperation::Prepare, transaction.id);
         prepare.fast = fast.then_some(true);
         self.receiving = fast.then(|| ReceivingStream::new(stream));
@@ -1338,9 +1420,10 @@ impl ViewerMedia {
     }
 
     /// Retires every pending decode of the abandoned transaction.
-    fn abandon(&mut self) -> Option<MediaControl> {
+    fn abandon(&mut self, reason: u8, retry_ms: Option<u32>) -> Option<MediaControl> {
         self.receiving = None;
         let transaction = self.transaction.take()?;
+        self.progress.viewer(transaction.route, phase::ABORTED, Some(reason), retry_ms);
         Some(transaction.route.transaction(MediaOperation::Abort, transaction.id))
     }
 
@@ -1354,6 +1437,7 @@ impl ViewerMedia {
                     return Ok(Vec::new());
                 }
                 self.session = control.session_id;
+                self.relay_probe = control.media_probe_v1 == Some(true);
                 self.fragments = FragmentFeatures::from_peer(control);
                 self.fast_recovery &= control.fast_recovery == Some(true);
                 self.datagram_interactive &= control.datagram_interactive == Some(true);
@@ -1367,7 +1451,7 @@ impl ViewerMedia {
                     }
                     return Ok(Vec::new());
                 }
-                return self.begin(now);
+                return self.begin(now, if self.udp_verified { cause::INITIAL_PROBE } else { cause::INITIAL });
             }
             _ => {}
         }
@@ -1377,7 +1461,7 @@ impl ViewerMedia {
             Recover => {
                 let named = (control.transport_epoch, control.codec_epoch);
                 let current = self.active().map(|stream| (Some(stream.transport_epoch), Some(stream.codec_epoch)));
-                return if current == Some(named) && self.retry_at.is_none() { self.begin(now) } else { Ok(Vec::new()) };
+                return if current == Some(named) && self.retry_at.is_none() { self.begin(now, cause::RECOVERY) } else { Ok(Vec::new()) };
             }
             _ => {}
         }
@@ -1407,7 +1491,7 @@ impl ViewerMedia {
                 if transaction.route.path == MediaPath::Udp {
                     self.udp_verified = false;
                 }
-                self.abandon();
+                self.abandon(failure::REMOTE, Some(Self::RETRY_MS));
                 self.retry_at = Some(now + Self::RETRY_DELAY);
                 Vec::new()
             }
@@ -1421,6 +1505,7 @@ impl ViewerMedia {
         if route.path == MediaPath::Udp {
             self.udp_trials.opened();
         }
+        self.progress.viewer(route, phase::COMMITTED, None, None);
         self.active = Some(route);
         if self.udp_verified && route.path != MediaPath::Udp {
             self.retry_at = Some(now + Self::RETRY_DELAY);
@@ -1464,9 +1549,9 @@ impl ViewerMedia {
         }
         // Frames of a stream arrive in order on this path, and a stream begins with a keyframe.
         if frame.header.frame_id > expected || expected == u64::MAX || (expected == 1 && !frame.header.is_idr) {
-            let aborted = self.abandon();
+            let aborted = self.abandon(failure::DELIVERY, None);
             let mut events: Vec<ViewerMediaEvent> = aborted.map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?.into_iter().collect();
-            events.extend(self.begin(now)?);
+            events.extend(self.begin(now, cause::RECOVERY)?);
             return Ok(events);
         }
         if expected > 1 && self.transaction.is_some() {
@@ -1477,6 +1562,7 @@ impl ViewerMedia {
         }
         let bytes = frame.packet.encoded_len();
         self.check_decode_capacity(bytes)?;
+        self.progress.video = Some(now);
         let receiver = self.receiving.as_mut().expect("the frame belongs to this receiver");
         receiver.pending.push_back(PendingMediaDecode {
             sequence: frame.packet.sequence,
@@ -1531,11 +1617,11 @@ impl ViewerMedia {
         // If even the opening IDR failed, pace further attempts just like an aborted transaction.
         // A decoder failure on a working route does not count as a UDP delivery failure.
         if self.transaction.is_some() {
-            let abort = self.abandon().expect("a receiving transaction is present");
+            let abort = self.abandon(failure::DECODER, Some(Self::RETRY_MS)).expect("a receiving transaction is present");
             self.retry_at = Some(now + Self::RETRY_DELAY);
             return Ok(vec![ViewerMediaEvent::Send(abort.message()?)]);
         }
-        self.restart(now)
+        self.restart(now, cause::RECOVERY)
     }
 
     pub fn decoded(&mut self, receipt: DecodeReceipt) -> Result<Vec<ViewerMediaEvent>> {
@@ -1558,6 +1644,7 @@ impl ViewerMedia {
         let path = self.frame_path();
         let Some(receiver) = self.receiving.as_mut().filter(|receiver| receiver.stream == stream) else { return Ok(Vec::new()) };
         let Some(frame) = receiver.pending.iter_mut().find(|pending| pending.sequence == sequence) else { return Ok(Vec::new()) };
+        self.progress.decode = Some(Instant::now());
         frame.decoded = true;
         // Feedback is cumulative. A later output must wait for every preceding picture.
         let complete = receiver.pending.iter().take_while(|pending| pending.decoded).count();
@@ -1603,20 +1690,29 @@ impl ViewerMedia {
             if self.frame_path() == MediaPath::Udp {
                 events.extend(self.udp_delivery_failed(now)?);
             } else if self.transaction.as_ref().is_some_and(|pending| pending.route.stream == header.stream) {
-                events.extend(self.abandon().map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?);
+                events.extend(self.abandon(failure::TIMEOUT, Some(Self::RETRY_MS)).map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?);
                 self.retry_at = Some(now + Self::RETRY_DELAY);
             } else {
-                events.extend(self.begin(now)?);
+                events.extend(self.begin(now, cause::RECOVERY)?);
             }
         } else if self.transaction.as_ref().is_some_and(|transaction| now >= transaction.started + TRANSACTION_TIMEOUT) {
             if self.frame_path() == MediaPath::Udp {
                 return self.udp_delivery_failed(now);
             }
-            events.extend(self.abandon().map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?);
+            events.extend(self.abandon(failure::TIMEOUT, Some(Self::RETRY_MS)).map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose()?);
             self.retry_at = Some(now + Self::RETRY_DELAY);
         } else if self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
-            events.extend(self.begin(now)?);
+            let reason = if self.udp_verified && self.active.is_some_and(|active| active.path != MediaPath::Udp) {
+                cause::RECOVERY_PROBE
+            } else if self.epochs.0 == 0 && self.udp_available {
+                if self.relay_probe { cause::RELAY_HANDSHAKE } else { cause::PROBE_TIMEOUT }
+            } else if self.epochs.0 == 0 {
+                cause::INITIAL
+            } else {
+                cause::RETRY
+            };
+            events.extend(self.begin(now, reason)?);
         } else {
             events.extend(self.fast_prepare(now)?);
         }
@@ -1631,10 +1727,10 @@ impl ViewerMedia {
         self.paused = paused;
         self.udp_trials = UdpTrials::default();
         if !paused {
-            return self.begin(now);
+            return self.begin(now, cause::RECOVERY);
         }
         self.retry_at = None;
-        self.abandon().map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose().map(|abort| abort.into_iter().collect())
+        self.abandon(failure::CANCELLED, None).map(|abort| abort.message().map(ViewerMediaEvent::Send)).transpose().map(|abort| abort.into_iter().collect())
     }
 }
 
@@ -2079,6 +2175,54 @@ mod tests {
             pair.decode(1);
             assert_eq!(pair.host.frame_path(), MediaPath::Tcp);
         }
+    }
+
+    #[test]
+    fn switch_diagnostics_are_optional_and_bounded_while_unknown_causes_leave_selection_unchanged() {
+        let mut pair = Pair::new();
+        pair.offer_udp();
+        let events = pair.viewer.set_udp_verified(true, pair.now).unwrap();
+        let [ViewerMediaEvent::Send(prepare)] = &events[..] else { panic!("missing prepare") };
+        let mut request = MediaControl::read(prepare).unwrap();
+        assert_eq!(request.switch_cause, Some(10));
+        request.switch_cause = None;
+        let legacy = request.message().unwrap();
+        assert!(!String::from_utf8_lossy(&legacy.payload).contains("switchCause"));
+        assert!(MediaControl::read(&legacy).unwrap().switch_cause.is_none());
+        request.switch_cause = Some(0);
+        assert!(request.message().is_err());
+        request.switch_cause = Some(255);
+        let future = MediaControl::read(&request.message().unwrap()).unwrap();
+        assert!(pair.host.control_with_datagram(&future, false, true).is_ok());
+        assert!(pair.host.transaction.as_ref().is_some_and(|tx| tx.route.cause.is_none() && tx.route.path == MediaPath::Udp));
+        // A duplicate copy must not overwrite the reason recorded on first acceptance.
+        request.switch_cause = Some(14);
+        pair.host.control_with_datagram(&request, false, true).unwrap();
+        assert!(pair.host.transaction.as_ref().unwrap().route.cause.is_none());
+        request.operation = MediaOperation::Ready;
+        assert!(request.message().is_err());
+    }
+
+    #[test]
+    fn media_progress_matches_the_handshake_and_does_not_export_raw_identifiers() {
+        let mut pair = fast_pair(MediaPath::Udp);
+        let session = pair.host.session_id().unwrap();
+        assert_eq!(pair.host.active.unwrap().cause, Some(10));
+        let events = pair.viewer.observations().collect::<Vec<_>>();
+        assert_eq!(events.len(), 2);
+        assert_eq!((events[0].phase, events[1].phase, events[1].cause), (1, 2, Some(10)));
+        assert_eq!(events[1].connection_id, connection_id(session));
+        assert!(events[1].decode_age_ms.is_some() && events[1].video_age_ms.is_some());
+        assert!(!serde_json::to_string(&events).unwrap().contains(&session.to_string()));
+        pair.viewer.note_pong(Some(pair.now));
+        let lost = pair.viewer.set_udp_verified(false, pair.now).unwrap();
+        let [ViewerMediaEvent::Send(request)] = &lost[..] else { panic!("no fallback") };
+        assert_eq!(MediaControl::read(request).unwrap().switch_cause, Some(14));
+        pair.viewer.record_retry(cause::NO_PONG, false, 5000);
+        let recovery = pair.viewer.observations().collect::<Vec<_>>();
+        assert_eq!(recovery.len(), 2);
+        assert_eq!((recovery[0].phase, recovery[1].phase, recovery[1].retry_ms), (1, 6, Some(5000)));
+        assert!(recovery[0].pong_age_ms.is_some());
     }
 
     #[test]

@@ -16,12 +16,12 @@ public enum MediaPathReason: String, CaseIterable, Sendable {
 
 // Why the viewer moved video to another path. Diagnostic logs keep only the stable numeric code.
 public enum MediaSwitchCause: Equatable, Sendable {
-    case initial, recovery, retry, auxiliaryClosed, relayHandshakeTimeout
+    case initial, recovery, retry, auxiliaryClosed, relayHandshakeTimeout, invalidDatagram
     case policy(MediaPathReason)
 
     /// Unknown peer codes have no effect on the local policy.
     public init?(diagnosticCode: Int) {
-        let cases: [Self] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout]
+        let cases: [Self] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout, .invalidDatagram]
         guard let cause = (cases + MediaPathReason.allCases.map(Self.policy)).first(where: { $0.diagnosticCode == diagnosticCode })
         else { return nil }
         self = cause
@@ -34,6 +34,7 @@ public enum MediaSwitchCause: Equatable, Sendable {
         case .retry: return 3
         case .auxiliaryClosed: return 4
         case .relayHandshakeTimeout: return 5
+        case .invalidDatagram: return 6
         case .policy(let reason):
             switch reason {
             case .initialProbe: return 10

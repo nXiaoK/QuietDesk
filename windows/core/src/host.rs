@@ -1438,6 +1438,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.reset_backlog();
         self.udp_frames = None;
         self.udp_loss = LossHistory::default();
+        self.media.note_pong(self.datagrams.last_pong());
         let update = self.media.set_udp_verified(false);
         self.apply_media_update(update)
     }
@@ -1817,6 +1818,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 return Ok(());
             }
         }
+        self.media.note_pong(self.datagrams.last_pong());
         for event in self.media.control_with_datagram(&control, self.paused, self.datagrams.authenticated())? {
             match event {
                 HostMediaEvent::Send(reply) => self.send_control(*reply)?,

@@ -378,6 +378,8 @@ pub trait ViewerPlatform {
     /// Media feedback confirms decoded output. A buffering decoder must report this sequence only
     /// when it produces the corresponding picture, including the keyframe that opens the stream.
     fn media_video(&mut self, packet: VideoPacket, stream: MediaStreamId, first_in_stream: bool) -> Result<()>;
+    /// Numeric transport transitions, independent of rendering or peer selection.
+    fn media_path_observation(&mut self, _observation: &crate::media::MediaPathObservation) {}
     fn media_committed(&mut self, stream: MediaStreamId) -> Result<()> {
         self.event(ViewerEvent::MediaCommitted(stream));
         Ok(())
@@ -1632,7 +1634,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 self.update_media(|media| media.set_udp_verified(true, Instant::now()))
             }
-            PathEvent::Lost => self.lose_datagrams(),
+            PathEvent::Lost => self.lose_datagrams(self.datagrams.last_loss()),
             PathEvent::Record(6, mut data)
                 if self.hello.as_ref().is_some_and(|hello| hello.independent_cursor_v1 == Some(true))
                     && self.media.as_ref().is_some_and(ViewerMedia::interactive_datagrams)
@@ -1654,16 +1656,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let events = if parity { receiver.frames.parity(kind, &data[1..], now) } else { receiver.frames.push(&data[1..], now) };
                 match events {
                     Ok(events) => self.receive_datagrams(events),
-                    Err(_) => self.lose_datagrams(),
+                    Err(_) => self.lose_datagrams(crate::media::cause::INVALID_RECORD),
                 }
             }
             _ => Ok(()),
         }
     }
 
-    fn lose_datagrams(&mut self) -> Result<()> {
-        self.datagrams.retire();
-        self.update_media(|media| media.set_udp_verified(false, Instant::now()))
+    fn lose_datagrams(&mut self, cause: u8) -> Result<()> {
+        if cause == crate::media::cause::INVALID_RECORD {
+            self.datagrams.invalid_record();
+        }
+        self.update_media(|media| media.update_udp(false, Instant::now(), cause))
     }
 
     fn poll_datagrams(&mut self) -> Result<()> {
@@ -1700,6 +1704,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 ReceiveEvent::Frame(frame) => self.update_media(|media| media.assembled_frame(frame, Instant::now()))?,
                 ReceiveEvent::Feedback(feedback) => {
                     self.send_datagram_feedback(&feedback);
+                    if let Some(media) = &mut self.media {
+                        media.observe_repair(feedback.kind, Instant::now());
+                    }
                     if feedback.kind == FeedbackKind::Nack
                         && let Some(quality) = &mut self.adaptive
                     {
@@ -1716,6 +1723,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn update_media(&mut self, update: impl FnOnce(&mut ViewerMedia) -> Result<Vec<ViewerMediaEvent>>) -> Result<()> {
         let media = self.media.as_mut().ok_or_else(|| DeskError::invalid("当前连接未协商媒体会话"))?;
+        media.note_pong(self.datagrams.last_pong());
         let events = update(media)?;
         self.apply_media_events(events)
     }
@@ -1772,6 +1780,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.datagrams.playback_interrupted();
             } else {
                 self.datagrams.retire();
+            }
+        }
+        if let Some(media) = &mut self.media {
+            if let Some((cause, failed_probe, delay)) = self.datagrams.take_retry() {
+                media.record_retry(cause, failed_probe, delay);
+            }
+            for observation in media.observations() {
+                self.platform.media_path_observation(&observation);
             }
         }
         self.receive_datagrams(after_commit)?;
@@ -3917,7 +3933,7 @@ mod tests {
             assert!(matches!(path.next().await, PathEvent::Verified));
             let prepare = MediaControl::read(&next(&mut messages).await).unwrap();
             assert_eq!(prepare.path.as_deref(), Some("udp"));
-            host.send(&MediaControl { operation: MediaOperation::Abort, ..prepare }.message().unwrap()).unwrap();
+            host.send(&MediaControl { operation: MediaOperation::Abort, switch_cause: None, ..prepare }.message().unwrap()).unwrap();
             let fallback = MediaControl::read(&next(&mut messages).await).unwrap();
             assert_eq!((fallback.operation, fallback.path.as_deref()), (MediaOperation::Prepare, Some("shared")));
             assert!(matches!(path.next().await, PathEvent::Lost));

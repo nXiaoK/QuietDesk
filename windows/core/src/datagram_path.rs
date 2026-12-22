@@ -1,7 +1,7 @@
 //! Authenticated media datagrams and the bidirectional path challenge shared by both desktop roles.
 mod retry;
 use crate::datagram_transport::{self, DatagramEvent, DatagramSender, DatagramTransport};
-use crate::media::{MediaControl, MediaOperation};
+use crate::media::{MediaControl, MediaOperation, age, cause, connection_id};
 use openssl::rand::rand_bytes;
 use retry::{Evidence, Failure, Recovery};
 use std::collections::VecDeque;
@@ -79,12 +79,19 @@ impl Challenge {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Measurement {
+    rtt: Duration,
+    pong: Option<Instant>,
+    timed_out: bool,
+}
+
 struct PathDriver {
     send: DatagramSender,
     events: mpsc::Receiver<PathEvent>,
     paused: watch::Sender<bool>,
     fresh_probe: watch::Sender<Option<uuid::Uuid>>,
-    rtt: watch::Receiver<Duration>,
+    rtt: watch::Receiver<Measurement>,
     task: JoinHandle<()>,
 }
 
@@ -107,6 +114,9 @@ pub(crate) struct DatagramPath {
     relayed: bool,
     credentials: Option<Endpoint>,
     recovery: Recovery,
+    last_pong: Option<Instant>,
+    last_loss: u8,
+    retry_observation: Option<(u8, bool, Instant)>,
     listen_after: Option<Instant>,
     probe_by: Option<Instant>,
     endpoint: Option<SocketAddr>,
@@ -125,6 +135,9 @@ impl DatagramPath {
             relayed: false,
             credentials: None,
             recovery: Recovery::default(),
+            last_pong: None,
+            last_loss: cause::CLOSED,
+            retry_observation: None,
             listen_after: None,
             probe_by: None,
             endpoint,
@@ -183,7 +196,7 @@ impl DatagramPath {
         let send = io.sender();
         let (events, received) = mpsc::channel(128);
         let (paused, pause_events) = watch::channel(self.paused);
-        let (rtt, measured_rtt) = watch::channel(self.rtt);
+        let (rtt, measured_rtt) = watch::channel(Measurement { rtt: self.rtt, pong: None, timed_out: false });
         let (fresh_probe, probes) = watch::channel(None);
         let recovering = media_probe && !host && self.recovery.deadline().is_some();
         let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe, recovering));
@@ -200,7 +213,20 @@ impl DatagramPath {
     }
 
     pub fn rtt(&self) -> Duration {
-        self.driver.as_ref().map_or(self.rtt, |io| *io.rtt.borrow())
+        self.driver.as_ref().map_or(self.rtt, |io| io.rtt.borrow().rtt)
+    }
+
+    pub fn last_pong(&self) -> Option<Instant> {
+        self.driver.as_ref().and_then(|io| io.rtt.borrow().pong).or(self.last_pong)
+    }
+
+    pub fn last_loss(&self) -> u8 {
+        self.last_loss
+    }
+
+    pub fn take_retry(&mut self) -> Option<(u8, bool, u32)> {
+        let (cause, failed_probe, at) = self.retry_observation.take()?;
+        Some((cause, failed_probe, age(Some(Instant::now()), at)?))
     }
 
     pub fn authenticated(&self) -> bool {
@@ -220,6 +246,10 @@ impl DatagramPath {
         self.retire_after(Failure::Other);
     }
 
+    pub fn invalid_record(&mut self) {
+        self.retire_after(Failure::InvalidRecord);
+    }
+
     pub fn playback_interrupted(&mut self) {
         self.retire_after(Failure::Interrupted);
     }
@@ -231,7 +261,20 @@ impl DatagramPath {
     }
 
     fn retire_after(&mut self, cause: Failure) {
-        if self.driver.take().is_some() {
+        if let Some(driver) = self.driver.take() {
+            let measurement = *driver.rtt.borrow();
+            self.last_pong = measurement.pong.or(self.last_pong);
+            let timed_out = measurement.timed_out || self.probe_by.is_some_and(|at| Instant::now() >= at);
+            self.last_loss = match (cause, self.verified, timed_out) {
+                (Failure::Liveness, true, true) => cause::NO_PONG,
+                (Failure::Liveness, true, false) => cause::CLOSED,
+                (Failure::Liveness, false, true) => cause::PROBE_TIMEOUT,
+                (Failure::Liveness, false, false) => cause::PROBE_FAILED,
+                (Failure::Interrupted, _, _) => cause::DEGRADED,
+                (Failure::InvalidRecord, _, _) => cause::INVALID_RECORD,
+                (Failure::Other, _, _) => cause::MEDIA_TIMEOUT,
+            };
+            drop(driver);
             self.schedule_probe(Instant::now(), cause);
         }
         self.probe_by = None;
@@ -244,6 +287,13 @@ impl DatagramPath {
             self.listen_after = Some(now + PROBE_INTERVAL);
         } else {
             self.recovery.failed(now, cause);
+            if let Some(target) = self.credentials {
+                let trace = connection_id(target.session);
+                let pong = age(self.last_pong, now);
+                self.retry_observation = self.recovery.deadline().map(|at| (self.last_loss, !self.verified, at));
+                let retry = self.recovery.deadline().and_then(|at| age(Some(now), at));
+                log::info!("viewer UDP retry connectionID={trace} cause={} retryMs={retry:?} pongAgeMs={pong:?}", self.last_loss);
+            }
         }
     }
 
@@ -292,6 +342,7 @@ impl DatagramPath {
                     if target.host {
                         self.listen_after = Some(Instant::now() + Duration::from_secs(2));
                     } else {
+                        self.last_loss = cause::PROBE_FAILED;
                         self.schedule_probe(Instant::now(), Failure::Other);
                     }
                 }
@@ -305,7 +356,7 @@ impl DatagramPath {
                     None => std::future::pending().await,
                 }} => None,
             };
-            self.rtt = *io.rtt.borrow_and_update();
+            self.rtt = io.rtt.borrow_and_update().rtt;
             let event =
                 event.filter(|event| !matches!(event, PathEvent::Verified | PathEvent::FreshPong(_)) || (!io.events.is_closed() && io.send.authenticated()));
             match event {
@@ -313,6 +364,7 @@ impl DatagramPath {
                 Some(PathEvent::Verified) => {
                     self.verified = true;
                     self.probe_by = None;
+                    self.retry_observation = None;
                     self.recovery.selected(Instant::now());
                     return PathEvent::Verified;
                 }
@@ -331,7 +383,7 @@ async fn drive(
     events: mpsc::Sender<PathEvent>,
     mut pause_events: watch::Receiver<bool>,
     mut probes: watch::Receiver<Option<uuid::Uuid>>,
-    measured_rtt: watch::Sender<Duration>,
+    measured_rtt: watch::Sender<Measurement>,
     media_probe: bool,
     recovering: bool,
 ) {
@@ -367,10 +419,11 @@ async fn drive(
                 let last = challenge.last_pong.unwrap_or(resumed).max(resumed);
                 let age = now.duration_since(last);
                 let overdue = age >= Duration::from_millis(360);
-                let retry = media_probe && verified && age >= (*measured_rtt.borrow() * 2).clamp(Duration::from_millis(360), Duration::from_millis(600));
+                let retry = media_probe && verified && age >= (measured_rtt.borrow().rtt * 2).clamp(Duration::from_millis(360), Duration::from_millis(600));
                 next_ping = now + if pending_probe.is_some() { FAST_PROBE_INTERVAL } else if retry { Duration::from_millis(75) } else { PROBE_INTERVAL };
                 challenge.ping(now, media_probe && (!verified || overdue), |ping| io.try_send(ping));
                 if (verified && now.duration_since(last) >= NONCE_LIFETIME) || (!verified && now.duration_since(resumed) >= PROBE_TIMEOUT) {
+                    measured_rtt.send_modify(|value| value.timed_out = true);
                     log::info!("media UDP challenge timed out");
                     break;
                 }
@@ -398,7 +451,7 @@ async fn drive(
                     }
                     Some(2) if !paused => {
                         if let Some(rtt) = challenge.pong(&bytes, now) {
-                            measured_rtt.send_replace(rtt);
+                            measured_rtt.send_replace(Measurement { rtt, pong: Some(now), timed_out: false });
                             if let Some(id) = pending_probe
                                 && events.try_send(PathEvent::FreshPong(id)).is_ok()
                             {
@@ -517,6 +570,10 @@ mod tests {
             assert!(!io.send.authenticated());
             assert!(matches!(viewer.next().await, PathEvent::Lost));
             assert!(!viewer.verified());
+            let (cause, probe, retry_ms) = viewer.take_retry().expect("unverified path has a retry");
+            assert!(probe && matches!(cause, cause::PROBE_TIMEOUT | cause::PROBE_FAILED));
+            assert!((29_000..=30_000).contains(&retry_ms));
+            assert!(viewer.take_retry().is_none());
         })
         .await
         .unwrap();

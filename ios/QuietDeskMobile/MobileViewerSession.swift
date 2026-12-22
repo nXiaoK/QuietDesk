@@ -1351,13 +1351,16 @@ public final class MobileViewerSession: ObservableObject {
         guard let target else { return }
         teardownActiveTransport()
         reportReason = .unknown
+        let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesAccount = teamDevice != nil || idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost)
         if diagnosticExport == nil {
             // Retries during an active connection share its history. A manual
             // retry after a terminal failure checks consent again.
             diagnosticEndingLocally = false
             diagnosticVideo = nil
-            let entry: ConnectionReportRecorder.Entry = idAddress != nil || AccountAddress.hasPrefix(target.host) ? .id
-                : (teamDevice != nil || target.accountDeviceID != nil ? .account : (target.relay == nil ? .manual : .relay))
+            // Directory devices also use qd: addresses. Only startID enters the explicit ID flow.
+            let entry: ConnectionReportRecorder.Entry = idAddress != nil ? .id
+                : (usesAccount ? .account : (target.relay == nil ? .manual : .relay))
             let upload = account.flatMap { ConnectionReportRecorder($0.snapshot, through: $0, role: .viewer, entry: entry) }
             diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment, upload: upload)
         }
@@ -1385,8 +1388,7 @@ public final class MobileViewerSession: ObservableObject {
             openAccountRoute(target: target, generation: generation, open: reopenAccountRoute)
             return
         }
-        let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
-        if teamDevice != nil || idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
+        if usesAccount {
             dialAccount(target: target, generation: generation, unattendedPIN: unattendedPIN)
             return
         }

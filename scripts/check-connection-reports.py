@@ -20,7 +20,10 @@ def check(database, platform):
     assert any("connectedMs" in report and report.get("controlRoute") == "direct" for report in reports)
     assert any(report["result"] in {"denied", "failed"} for report in reports)
     if platform == "ios":
-        assert any(report["result"] == "ended" and "firstFrameMs" in report for report in reports)
+        # Directory devices and an explicitly entered ID can have the same qd: address.
+        assert any(report["entry"] == "account" and report["result"] == "ended"
+                   and "firstFrameMs" in report for report in reports)
+        assert any(report["entry"] == "id" and "connectedMs" in report for report in reports)
     for report in reports:
         assert report["role"] == "viewer"
         assert report.get("connectedMs", 0) <= report["durationMs"]

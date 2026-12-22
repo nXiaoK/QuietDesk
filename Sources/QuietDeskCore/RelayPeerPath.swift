@@ -693,7 +693,6 @@ public final class RelayPeerAgent {
             if now - lastDirectReceive > timing.timeout { return lost(now, since: since) }
             var actions: [Action] = []
             if now - lastKeepalive >= timing.keepalive { lastKeepalive = now; actions += check(selected, now, keepalive: true) }
-            if now - lastRelayProbe >= timing.relayProbe { actions += probeRelay(now) }
             // The host drops the path after its own timeout or when our source port moves, and only a
             // nomination makes it send here again. Without one it relays video while we report a direct path.
             if now - lastRenominate >= timing.renominate {
@@ -701,6 +700,9 @@ public final class RelayPeerAgent {
                 var payload = Data(); payload.put(nextTransaction())
                 if let packet = seal(.nominate, payload, viaRelay: false) { actions.append(.send(packet, selected)) }
             }
+            // Both timers can fire together. Keep the relay last in this burst so a
+            // direct renewal cannot displace its return path on a shared UDP mapping.
+            if now - lastRelayProbe >= timing.relayProbe { actions += probeRelay(now) }
             if mode == .automatic, degraded(now) {
                 actions += releaseNotice()
                 self.selected = nil; mediaLossSample = nil; phase = .relayPreferred(until: now + timing.reevaluate)

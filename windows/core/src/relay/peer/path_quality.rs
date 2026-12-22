@@ -176,8 +176,10 @@ mod tests {
         viewer.phase = PeerPhase::Direct { since_s: 0.5 };
         viewer.last_direct_recv_s = 1.4;
         let mut host = RelayPeerAgent::new(1, [1; 16], [2; 32], RelayPeerAssistMode::On, false).unwrap();
-        let relayed: Vec<_> = viewer
-            .tick(1.5)
+        let actions = viewer.tick(1.5);
+        direct_packet(&actions, QdpKind::Nominate);
+        assert!(matches!(actions.last(), Some(PeerAction::SendViaRelay(_))), "direct maintenance displaced the relay check");
+        let relayed: Vec<_> = actions
             .into_iter()
             .filter_map(|a| match a {
                 PeerAction::SendViaRelay(data) => host.open(&data, true),

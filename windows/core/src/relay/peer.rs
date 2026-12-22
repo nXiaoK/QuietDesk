@@ -628,22 +628,24 @@ impl RelayPeerAgent {
                     self.last_keepalive_s = now_s;
                     actions.extend(self.send_check(Some(sel), now_s, true));
                 }
-                if self.quality.due(now_s, false) {
-                    actions.extend(self.send_check(None, now_s, true));
-                }
-                if self.mode == RelayPeerAssistMode::Automatic && self.quality.degraded(now_s) {
-                    actions.extend(self.release_notice(self.selected));
-                    actions.extend(self.prefer_relay(now_s));
-                    return actions;
-                }
+                let degraded = self.mode == RelayPeerAssistMode::Automatic && self.quality.degraded(now_s);
                 // A one-way outage can expire the host's selection while the viewer
                 // still receives video. Checks alone never authorize the host to resume.
-                if now_s - self.last_renominate_s >= Self::RENOMINATE_S {
+                if !degraded && now_s - self.last_renominate_s >= Self::RENOMINATE_S {
                     self.last_renominate_s = now_s;
                     let tx_id = self.next_tx_id();
                     if let Some(pkt) = self.seal(QdpKind::Nominate, &tx_id.to_be_bytes(), false) {
                         actions.push(PeerAction::SendDirect(pkt, sel));
                     }
+                }
+                // A direct renewal immediately after the relay check can displace
+                // its return path on a shared UDP mapping. Send the probe last.
+                if self.quality.due(now_s, false) {
+                    actions.extend(self.send_check(None, now_s, true));
+                }
+                if degraded {
+                    actions.extend(self.release_notice(self.selected));
+                    actions.extend(self.prefer_relay(now_s));
                 }
                 actions
             }

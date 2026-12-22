@@ -842,6 +842,26 @@ func runRelayPeerPathChecks() {
         try check(mediaLossNet.viewer.agent.state == .relayFaster && mediaLossNet.host.agent.selected == nil,
                   "Sustained video fragment loss on P2P did not fall back to clean relay: \(mediaLossNet.viewer.states)")
     }
+    run("Simultaneous path renewal leaves the relay probe last on the shared socket") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted, mode: .on)
+        network.announce(); network.run(for: 2)
+        let viewer = network.viewer.agent, host = network.host.agent
+        guard network.bothDirect, let (packet, _) = host.sealData(Data([1])) else { throw CheckFailure("Missing direct path") }
+        // Let the previous relay evidence expire while direct data still arrives.
+        let now = network.now + 4
+        _ = viewer.receive(packet, from: viewer.selected, now: now)
+        let actions = viewer.tick(now: now)
+        try check(actions.contains {
+            if case .send(let data, _) = $0 { return data[5] == RelayPeerAgent.Kind.nominate.rawValue }
+            return false
+        }, "The direct nomination was skipped")
+        // Model a UDP mapping that only returns the last destination's reply in a burst.
+        guard case .sendViaRelay(let probe) = actions.last,
+              case .sendViaRelay(let reply) = host.receive(probe, from: nil, now: now + 0.01).actions.first
+        else { throw CheckFailure("Direct maintenance displaced the relay check") }
+        _ = viewer.receive(reply, from: nil, now: now + 0.02)
+        try check(!viewer.directMediaFailed(now: now + 0.03).isEmpty, "No live relay available for recovery")
+    }
     run("A failed direct frame chain releases both endpoints to warm UDP before TCP") {
         for mode in [RelayPeerAssistMode.automatic, .on] {
             let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted, mode: mode)

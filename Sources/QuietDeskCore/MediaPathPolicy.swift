@@ -310,6 +310,33 @@ package struct UDPRecoveryWindow {
     }
 }
 
+// Only fresh echoes to this recovery probe count. A burst of delayed responses,
+// a single working size or one lucky large packet cannot displace reliable video.
+package struct RelayRecoveryEvidence: Sendable {
+    private let started: TimeInterval
+    private var replies: [(sent: TimeInterval, received: TimeInterval, full: Bool)] = []
+
+    package init(now: TimeInterval) { started = now }
+
+    package mutating func record(sent: TimeInterval, received: TimeInterval, full: Bool) {
+        guard sent >= started, received >= sent, received - sent < 1 else { return }
+        if let last = replies.last {
+            guard sent > last.sent, received >= last.received else { return }
+            if received - last.received > 0.65 { replies.removeAll(keepingCapacity: true) }
+        }
+        replies.removeAll { received - $0.received > 1.5 }
+        if replies.count == 32 { replies.removeFirst() }
+        replies.append((sent, received, full))
+    }
+
+    package func ready(at now: TimeInterval) -> Bool {
+        guard replies.count >= 3, let first = replies.first, let last = replies.last,
+              now >= last.received, now - last.received <= 0.45,
+              last.sent - first.sent >= 0.6, last.received - first.received >= 0.6 else { return false }
+        return replies.lazy.filter(\.full).prefix(2).count == 2
+    }
+}
+
 // One coordinator owns this value and executes its actions. A selection is only a request;
 // the coordinator confirms a new epoch after its first complete keyframe has decoded.
 public struct MediaPathPolicy: Sendable {
@@ -332,6 +359,10 @@ public struct MediaPathPolicy: Sendable {
     private var selectionStartedAt: TimeInterval?
     private var lastPongAt: TimeInterval?
     private var udpSelectedAt: TimeInterval?
+    private var relayRecovery = false
+    private var relayCommittedAt: TimeInterval?
+    private var recoveryEvidence: RelayRecoveryEvidence?
+    private var regularRecoveryAt: TimeInterval?
     private var trialDuration: TimeInterval = 0
     private var trialHasFrame = false
     private var pausedAt: TimeInterval?
@@ -359,6 +390,17 @@ public struct MediaPathPolicy: Sendable {
 
     public mutating func tick(now: TimeInterval) -> [MediaPathAction] {
         tick(now: now, allowTrialTimeout: true)
+    }
+
+    package mutating func enableRelayRecovery() { relayRecovery = true }
+
+    mutating func resetRecoveryEvidence(now: TimeInterval) {
+        if phase == .probingRecovery, relayRecovery { recoveryEvidence = RelayRecoveryEvidence(now: now) }
+    }
+
+    package mutating func recoveryEcho(sent: TimeInterval, received: TimeInterval, full: Bool) {
+        guard phase == .probingRecovery, !paused else { return }
+        recoveryEvidence?.record(sent: sent, received: received, full: full)
     }
 
     mutating func tick(now: TimeInterval, allowTrialTimeout: Bool) -> [MediaPathAction] {
@@ -392,8 +434,10 @@ public struct MediaPathPolicy: Sendable {
         guard accept(now), !paused, id == probeID, let deadline = probeDeadline, now < deadline else { return [] }
         let initial = phase == .probingUDP
         guard initial || phase == .probingRecovery else { return [] }
+        if !initial, relayRecovery, recoveryEvidence?.ready(at: now) != true { return [] }
         guard advanceEpoch() else { return [.cancelProbe(id: id), .restartSession(reason: .epochExhausted)] }
         probeID = nil; probeDeadline = nil; nextRecoveryAt = nil; udpMediaFailures = 0
+        regularRecoveryAt = nil; recoveryEvidence = nil
         udpInterruptions.removeAll()
         targetPath = .udp; phase = .trialUDP
         selectionStartedAt = now; lastPongAt = now; udpSelectedAt = now
@@ -477,11 +521,13 @@ public struct MediaPathPolicy: Sendable {
         }
         if path == .udp { udpMediaFailures = 0 }
         if phase == .trialUDP {
+            if relayRecovery, relayCommittedAt == nil { relayCommittedAt = now }
             activePath = .udp; trialHasFrame = true
             return true
         }
         if phase == .switchingTCP {
             activePath = .tcp; phase = .tcpTrial
+            if relayRecovery, let deadline = nextRecoveryAt { nextRecoveryAt = max(deadline, now + 2) }
             selectionStartedAt = nil; lastObservationAt = now; trialDuration = 0
             return true
         }
@@ -530,6 +576,8 @@ public struct MediaPathPolicy: Sendable {
         } else {
             let duration = max(0, now - (pausedAt ?? now))
             if let nextRecoveryAt { self.nextRecoveryAt = nextRecoveryAt + duration }
+            if let regularRecoveryAt { self.regularRecoveryAt = regularRecoveryAt + duration }
+            if let relayCommittedAt { self.relayCommittedAt = relayCommittedAt + duration }
             if let selectionStartedAt { self.selectionStartedAt = selectionStartedAt + duration }
             if let udpSelectedAt { self.udpSelectedAt = udpSelectedAt + duration }
             if targetPath == .udp { lastPongAt = now }
@@ -546,6 +594,7 @@ public struct MediaPathPolicy: Sendable {
         guard phase != .stopped else { return [] }
         let action = probeID.map { MediaPathAction.cancelProbe(id: $0) }
         probeID = nil; probeDeadline = nil; nextRecoveryAt = nil; resumeProbeIsInitial = nil
+        regularRecoveryAt = nil; relayCommittedAt = nil; recoveryEvidence = nil
         selectionStartedAt = nil; lastPongAt = nil; pausedAt = nil; udpSelectedAt = nil
         if epoch < .max { epoch += 1 }
         phase = .stopped; activePath = nil
@@ -564,6 +613,7 @@ public struct MediaPathPolicy: Sendable {
         let id = UUID(), timeout: TimeInterval = initial ? initialProbeTimeout : 5
         probeID = id; probeDeadline = now + timeout
         phase = initial ? .probingUDP : .probingRecovery
+        resetRecoveryEvidence(now: now)
         lastObservationAt = now; resetEvidence()
         return [.beginProbe(id: id, timeout: timeout)]
     }
@@ -571,7 +621,13 @@ public struct MediaPathPolicy: Sendable {
     private mutating func probeFailed(id: UUID, now: TimeInterval, reason: MediaPathReason) -> [MediaPathAction] {
         guard accept(now), !paused, id == probeID, phase == .probingUDP || phase == .probingRecovery else { return [] }
         probeID = nil; probeDeadline = nil; phase = .tcp
-        lastReason = reason; scheduleRecovery(now: now); resetEvidence(); trialHasFrame = false
+        lastReason = reason; recoveryEvidence = nil
+        if let regularRecoveryAt {
+            // An extra early check must not consume a second backoff step.
+            nextRecoveryAt = max(regularRecoveryAt, now + 5)
+            self.regularRecoveryAt = nil
+        } else { scheduleRecovery(now: now) }
+        resetEvidence(); trialHasFrame = false
         return [.cancelProbe(id: id)]
     }
 
@@ -586,6 +642,14 @@ public struct MediaPathPolicy: Sendable {
         targetPath = .tcp; phase = .switchingTCP
         selectionStartedAt = now; lastPongAt = nil; lastObservationAt = now
         lastReason = reason; scheduleRecovery(now: now); resetEvidence()
+        // Only a previously committed, sustained relay route earns an earlier
+        // background check. Keep the original cooldown after failed keyframes.
+        if let committed = relayCommittedAt, now - committed >= 5, reason == .noPong || reason == .networkDegraded {
+            regularRecoveryAt = nextRecoveryAt
+            let delays: [TimeInterval] = reason == .noPong ? [5, 10, 20, 30] : [15, 30, 60, 120]
+            nextRecoveryAt = now + delays[recoveryAttempt - 1]
+        }
+        relayCommittedAt = nil
         return [.selectPath(.tcp, epoch: epoch, reason: reason)]
     }
 

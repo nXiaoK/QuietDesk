@@ -397,13 +397,73 @@ func runMediaPathPolicyChecks() {
                   "Recovery failed to restore the chosen higher rate or overwrote the preference")
     }
 
-    func udp() throws -> MediaPathPolicy {
+    func udp(relayRecovery: Bool = false) throws -> MediaPathPolicy {
         var policy = MediaPathPolicy(capable: true, now: 0)
+        if relayRecovery { policy.enableRelayRecovery() }
         _ = policy.tick(now: 0)
         guard let id = policy.probeID else { throw CheckFailure("Initial probe missing") }
         _ = policy.probeSucceeded(id: id, now: 0.1)
         try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 0.2), "Initial decoded keyframe rejected")
         return policy
+    }
+
+    run("Verified relay recovery requires sustained fresh full-size echoes and a new decoded keyframe") {
+        var path = try udp(relayRecovery: true)
+        path.receivedPong(epoch: path.epoch, now: 7)
+        _ = path.tick(now: 8)
+        try check(path.nextRecoveryAt == 13 && path.recoveryAttempt == 1, "No early probe for a stable relay")
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 8.1)
+        _ = path.tick(now: 13)
+        guard let probe = path.probeID else { throw CheckFailure("No recovery probe") }
+        path.recoveryEcho(sent: 12.9, received: 13.1, full: true)
+        for n in 0...4 { path.recoveryEcho(sent: 13 + Double(n) * 0.2, received: 13.1 + Double(n) * 0.2, full: false) }
+        try check(path.probeSucceeded(id: probe, now: 13.95).isEmpty, "Stale and small pongs displaced reliable video")
+        path.recoveryEcho(sent: 14, received: 14.1, full: true)
+        path.recoveryEcho(sent: 14, received: 14.2, full: true)
+        try check(path.probeSucceeded(id: probe, now: 14.2).isEmpty, "Counted a repeated echo twice")
+        path.recoveryEcho(sent: 14.4, received: 14.5, full: true)
+        let actions = path.probeSucceeded(id: probe, now: 14.5)
+        try check(actions.last == .selectPath(.udp, epoch: path.epoch, reason: .recoveryProbe)
+                  && path.activePath == .tcp, "Echoes committed a path without a keyframe")
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 14.7), "Verified stream failed to commit")
+        path.receivedPong(epoch: path.epoch, now: 20)
+        _ = path.tick(now: 21)
+        try check(path.nextRecoveryAt == 31, "Repeated interruption did not increase the cooldown")
+    }
+
+    run("Early relay rechecks preserve the regular backoff after failure, pause or poor playback") {
+        var path = try udp(relayRecovery: true)
+        path.receivedPong(epoch: path.epoch, now: 7)
+        _ = path.tick(now: 8)
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 8.1)
+        _ = path.setPaused(true, now: 9)
+        _ = path.setPaused(false, now: 19)
+        _ = path.tick(now: 23)
+        guard let probe = path.probeID else { throw CheckFailure("Pause lost recovery probe") }
+        _ = path.probeFailed(id: probe, now: 24)
+        try check(path.nextRecoveryAt == 48 && path.recoveryAttempt == 1, "An early probe consumed two backoff steps")
+        _ = path.tick(now: 48)
+        _ = path.tick(now: 53)
+        try check(path.nextRecoveryAt == 113, "Persistent failure did not back off")
+        var unstable = try udp(relayRecovery: true)
+        _ = unstable.tick(now: 1.5)
+        try check(unstable.nextRecoveryAt == 31.5, "Short-lived UDP caused early oscillation")
+        var interrupted = try udp(relayRecovery: true)
+        for t in [6.0, 7.0, 8.0] { _ = interrupted.mediaInterrupted(epoch: interrupted.epoch, now: t) }
+        try check(interrupted.nextRecoveryAt == 23, "Repeated chain losses did not retain a longer cooldown")
+        var failed = try udp(relayRecovery: true)
+        for t in [6.0, 7.0, 8.0] { _ = failed.mediaFailed(epoch: failed.epoch, now: t) }
+        try check(failed.nextRecoveryAt == 38, "Keyframe failures earned early recovery")
+    }
+
+    run("Relay recovery excludes bursts of delayed answers, stale results and gaps") {
+        var evidence = RelayRecoveryEvidence(now: 0)
+        for n in 0...3 { evidence.record(sent: 0.2 * Double(n), received: 0.8, full: true) }
+        try check(!evidence.ready(at: 0.8), "One returning burst proved stability")
+        for n in 0...3 { evidence.record(sent: 2 + 0.25 * Double(n), received: 2.05 + 0.25 * Double(n), full: true) }
+        try check(evidence.ready(at: 2.85) && !evidence.ready(at: 3.5), "Recovery used stale proof")
+        evidence.record(sent: 3.45, received: 3.5, full: true)
+        try check(!evidence.ready(at: 3.5), "A long interruption retained old proof")
     }
 
     run("Alternate delivery-failure probes are single-use, pause-safe and retain later cooldown") {

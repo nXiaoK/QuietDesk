@@ -44,6 +44,7 @@ private struct Impairment {
     var queueBytes = 64 * 1_024
     // Seconds after arming during which the link drops everything.
     var outage: ClosedRange<TimeInterval>?
+    var dropAfter: TimeInterval = 0
     // Deterministic rule on (ciphertext size, index among datagrams of this direction since arming).
     var drop: (@Sendable (Int, Int) -> Bool)?
     // Each selected ciphertext length identifies one fixture frame. Drop its first datagram only.
@@ -332,7 +333,7 @@ private final class ImpairmentProxy: @unchecked Sendable {
                 break
             }
         }
-        if model.drop?(bytes, index) == true { return dropped() }
+        if now - armedAt >= model.dropAfter, model.drop?(bytes, index) == true { return dropped() }
         if let outage = model.outage, outage.contains(now - armedAt) { return dropped() }
         if let burst = model.burst {
             if state.dropping { if state.random.unit() < burst.exit { state.dropping = false } }
@@ -733,6 +734,26 @@ private struct MediaImpairmentChecks {
             try expect(outcome.toViewer.dropped >= 5, "No sustained challenge-sized loss")
             try expect(!outcome.usedTCP && outcome.states.last == "中继 UDP 视频" && outcome.decoded >= 150,
                        "Video with a working large datagram path fell back: \(outcome.states)")
+        }
+
+        var recovery = Scenario(name: "Relay recovery rechecks a previously usable UDP route after a short outage",
+                                relayed: true, seconds: 15)
+        recovery.downlink = Impairment(outage: 5.5...6.8)
+        recovery.uplink = recovery.downlink
+        run(recovery) { outcome in
+            try expect(outcome.usedTCP && outcome.switches.filter { $0 == 14 }.count == 1,
+                       "Sustained outage did not cause one liveness fallback: \(outcome.states)")
+            try expect(outcome.states.last == "中继 UDP 视频" && outcome.switches.last == MediaSwitchCause.policy(.recoveryProbe).diagnosticCode,
+                       "Restored relay path did not resume after verified echoes and a keyframe: \(outcome.states)")
+            try expect(outcome.longestGap < 2.5 && outcome.decoded > 600, "Recovery stalled playback")
+        }
+        recovery.name = "Relay recovery holds reliable video when only smaller challenges return"
+        recovery.downlink = Impairment(outage: 5.5...6.8, dropAfter: 5.5, drop: { bytes, _ in bytes > 1_100 })
+        run(recovery) { outcome in
+            try expect(outcome.usedTCP && outcome.states.last == "TCP 视频" &&
+                       !outcome.switches.contains(MediaSwitchCause.policy(.recoveryProbe).diagnosticCode),
+                       "Small probes displaced reliable playback: \(outcome.states)")
+            try expect(outcome.longestGap < 2.5 && outcome.decoded > 600, "Failed UDP probe stalled reliable video")
         }
 
         var light = Scenario(name: "Two percent random loss in both directions is repaired on UDP without lowering quality")

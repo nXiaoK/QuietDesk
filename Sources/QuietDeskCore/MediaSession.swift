@@ -859,6 +859,7 @@ public final class MediaSession: @unchecked Sendable {
             guard self.udpDirectPeer != direct || self.udpDirectLocalLAN != normalizedLAN else { return }
             self.udpDirectPeer = direct
             self.udpDirectLocalLAN = normalizedLAN
+            self.policy.resetRecoveryEvidence(now: self.mediaTime)
             self.observedDeliveryRoundTrip = nil
             self.deliveryEstimator.reset()
             self.deliverySentAt.removeAll()
@@ -1069,6 +1070,7 @@ public final class MediaSession: @unchecked Sendable {
                   let token = value.token, let sessionKey = value.datagramKey else { return }
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
             mediaProbeNegotiated = initialDatagramRelayed && udpEnabled && value.mediaProbeV1 == true
+            if mediaProbeNegotiated { policy.enableRelayRecovery() }
             relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             timedFragments = value.timedFragmentsV1 == true
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
@@ -1604,6 +1606,7 @@ public final class MediaSession: @unchecked Sendable {
                 lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
                 lastPongAt = now
                 if sample.sentAt >= schedulingClock.lastGapAt {
+                    policy.recoveryEcho(sent: sample.sentAt, received: now, full: data.count == MediaDatagramChallenges.mediaBytes)
                     if tracksLowRatePacing {
                         let oldRate = bytesPerSecond
                         lowRatePacing.observePong(sentAt: sample.sentAt, at: now)
@@ -1750,8 +1753,17 @@ public final class MediaSession: @unchecked Sendable {
                 }
                 return
             }
-            if let probe = policy.probeID { handleActions(policy.probeSucceeded(id: probe, now: mediaTime)) }
+            promoteVerifiedProbe()
         }
+    }
+
+    private func promoteVerifiedProbe() {
+        guard let probe = policy.probeID else { return }
+        if mediaProbeNegotiated, policy.phase == .probingRecovery {
+            guard transaction == nil, pendingReliableSwitch == nil, retryAt == 0,
+                  active?.path == .tcp || active?.path == .shared else { return }
+        }
+        handleActions(policy.probeSucceeded(id: probe, now: mediaTime))
     }
 
     private func startHostPreparation(id: UUID, stream: MediaStreamID) {
@@ -2909,9 +2921,9 @@ public final class MediaSession: @unchecked Sendable {
                 }
             }
             if udpAvailable, pendingReliableSwitch == nil {
-                if initialDatagramRelayed, transaction == nil, udpVerified, let probe = policy.probeID,
+                if initialDatagramRelayed, transaction == nil, udpVerified, policy.probeID != nil,
                    lastPongAt > 0, mediaTime - lastPongAt < 1 {
-                    handleActions(policy.probeSucceeded(id: probe, now: mediaTime))
+                    promoteVerifiedProbe()
                 }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
                 if let started = udpRecoveryStartedAt, policy.targetPath == .udp {

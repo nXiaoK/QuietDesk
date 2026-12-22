@@ -109,7 +109,7 @@ enum HostOpening {
     AccountExchange(TcpStream),
     Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
     DirectFiles(tls::SecureStream),
-    Auxiliary(Option<Uuid>, BoundAuxiliary),
+    Auxiliary(Option<Uuid>, Box<BoundAuxiliary>),
 }
 
 async fn open_host_connection(
@@ -130,7 +130,7 @@ async fn open_host_connection(
             let (role, stream) = acceptor.accept_channel(tcp).await?;
             Ok(match role {
                 ChannelRole::Control => HostOpening::Control { stream, grant: None },
-                ChannelRole::Media(role) => HostOpening::Auxiliary(None, BoundAuxiliary::read(role, stream).await?),
+                ChannelRole::Media(role) => HostOpening::Auxiliary(None, Box::new(BoundAuxiliary::read(role, stream).await?)),
                 ChannelRole::Files => HostOpening::DirectFiles(stream),
                 ChannelRole::Mapping => return Err(DeskError::invalid("不支持的连接角色")),
             })
@@ -164,7 +164,7 @@ async fn open_host_connection(
             Ok(match role {
                 ChannelRole::Control => HostOpening::Control { stream, grant: Some(HostGrant { id, origin, persistent }) },
                 ChannelRole::Mapping | ChannelRole::Files => HostOpening::Standalone(role, id, stream),
-                ChannelRole::Media(role) => HostOpening::Auxiliary(Some(id), BoundAuxiliary::read(role, stream).await?),
+                ChannelRole::Media(role) => HostOpening::Auxiliary(Some(id), Box::new(BoundAuxiliary::read(role, stream).await?)),
             })
         }
     }
@@ -742,7 +742,7 @@ pub(in crate::win) async fn serve_host_with_account(
                                 }
                         });
                         if let Some(viewer) = viewer {
-                            viewer.auxiliary.try_route(candidate);
+                            viewer.auxiliary.try_route(*candidate);
                         }
                         continue;
                     }

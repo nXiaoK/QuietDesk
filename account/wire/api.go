@@ -56,6 +56,7 @@ type ServerFeatures struct {
 	RelayConfigs        bool  `json:"relayConfigs,omitempty"`
 	Reports             bool  `json:"reports,omitempty"`
 	ClientIncidents     bool  `json:"clientIncidents,omitempty"`
+	ConnectionReports   bool  `json:"connectionReports,omitempty"`
 	MailConfigured      *bool `json:"mailConfigured,omitempty"`
 
 	OrganizationIdleLock bool `json:"organizationIdleLock,omitempty"`

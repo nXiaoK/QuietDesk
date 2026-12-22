@@ -53,6 +53,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	scim.Mount(mux, options.SCIM, db, services.Organizations.Audit, options.Proxy)
 	services.mountReports(mux)
 	mux.Handle("POST "+wire.APIPrefix+wire.ClientIncidentPath, services.Guard.Device(http.HandlerFunc(services.clientIncident)))
+	mux.Handle("POST "+wire.APIPrefix+wire.ConnectionReportPath, services.Guard.Device(http.HandlerFunc(services.connectionReport)))
 	services.mountLines(mux)
 	services.mountSessions(mux)
 	services.mountAssist(mux)
@@ -96,6 +97,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.RelayConfigs = true
 		features.Reports = true
 		features.ClientIncidents = true
+		features.ConnectionReports = true
 		features.PersonalLines = settings.PersonalLines
 		features.PlatformRelayList = settings.PlatformRelayList && settings.PlatformRelay
 		features.ClientRouteSwitch = settings.ClientRouteSwitch

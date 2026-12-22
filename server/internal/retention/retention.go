@@ -118,7 +118,11 @@ func pruneSessions(ctx context.Context, tx *sql.Tx, now time.Time, settings conf
 		return 0, err
 	}
 	m, err := remove(ctx, tx, "DELETE FROM account_sessions WHERE ended_at<=?", cutoff)
-	return n + m, err
+	if err != nil {
+		return 0, err
+	}
+	reports, err := remove(ctx, tx, "DELETE FROM connection_reports WHERE received_at<=?", max(cutoff, now.Unix()-14*86400))
+	return n + m + reports, err
 }
 
 func pruneEvents(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {

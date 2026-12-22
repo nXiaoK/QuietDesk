@@ -210,6 +210,11 @@ messages! {
     anonymous_report: "匿名诊断报告…", "Diagnostic report…";
     local_incident: "最近一次异常", "Latest incident";
     clear_incident: "清除记录", "Clear record";
+    connection_reports: "向当前账号服务器发送每次连接的诊断记录", "Send a diagnostic report for each connection";
+    connection_reports_off: "默认关闭。开启后管理员可查看和导出此后每次连接的记录。", "Off by default. Admins can view and export future reports.";
+    connection_reports_wait: "需登录支持逐次连接诊断的账号服务器。", "Sign in to a server that supports connection reports.";
+    telemetry_busy: "请先结束本机被控会话，再决定是否发送诊断信息。", "End remote access to this PC before enabling diagnostics.";
+    telemetry_local: "请在本机 Windows 桌面完成确认。", "Confirm on the local Windows desktop.";
     telemetry: "向当前账号服务器发送故障统计", "Send failure reports to this account server";
     telemetry_off: "默认关闭。开启后仅发送此后发生的故障。", "Off by default. Only future incidents are included.";
     telemetry_wait: "需登录支持故障统计的账号服务器。", "Sign in to an account server with diagnostic reporting.";

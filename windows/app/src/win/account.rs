@@ -147,6 +147,7 @@ pub(super) struct Features {
     pub id_connect: bool,
     pub reports: bool,
     pub client_incidents: bool,
+    pub connection_reports: bool,
     pub managed_machines: bool,
     pub windows_boot_check: bool,
     pub address_book: bool,
@@ -287,6 +288,8 @@ impl Default for Preferences {
 pub(super) struct Snapshot {
     #[serde(default, rename = "telemetryRevision")]
     pub telemetry_revision: String,
+    #[serde(default, rename = "connectionReportRevision")]
+    pub connection_report_revision: String,
     pub rev: u64,
     #[serde(default, rename = "directoryEpoch")]
     pub directory_epoch: u64,
@@ -371,6 +374,18 @@ struct Shared {
 pub(super) struct AccountSlot(Arc<Shared>);
 
 impl AccountSlot {
+    pub(super) fn begin_report(
+        &self,
+        role: quietdesk_core::connection_report::Role,
+        entry: quietdesk_core::connection_report::Entry,
+    ) -> quietdesk_core::connection_report::ConnectionAttempt {
+        let Some(account) = self.get() else { return Default::default() };
+        let Some(state) = account.current_snapshot().filter(|s| s.membership().is_some() && s.server.features.connection_reports) else {
+            return Default::default();
+        };
+        quietdesk_core::connection_report::ConnectionAttempt::start(Arc::new(account), &state.connection_report_revision, role, entry)
+    }
+
     pub(super) fn share_passwords(&self) -> &super::share_password::Registry {
         &self.0.share_passwords
     }

@@ -118,6 +118,8 @@ pub(super) const INCIDENT_STATUS: usize = 1373;
 pub(super) const CLEAR_INCIDENT: usize = 1374;
 pub(super) const TELEMETRY: usize = 1375;
 pub(super) const TELEMETRY_STATUS: usize = 1376;
+pub(super) const CONNECTION_REPORTS: usize = 1378;
+pub(super) const CONNECTION_REPORTS_STATUS: usize = 1379;
 pub(super) const SHARE_PASSWORD: usize = 1381;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
@@ -1063,8 +1065,10 @@ impl Workspace {
                 (group, 0, L::local_incident.text(), 4, 286, -4, 21),
                 (value, INCIDENT_STATUS, "", 14, 325, -156, 24),
                 (Button, CLEAR_INCIDENT, L::clear_incident.text(), -142, 321, 128, 31),
-                (Check, TELEMETRY, L::telemetry.text(), 14, 382, -14, 26),
-                (small, TELEMETRY_STATUS, "", 14, 413, -14, 24),
+                (Check, TELEMETRY, L::telemetry.text(), 14, 377, -14, 25),
+                (small, TELEMETRY_STATUS, "", 14, 404, -14, 22),
+                (Check, CONNECTION_REPORTS, L::connection_reports.text(), 14, 435, -14, 25),
+                (small, CONNECTION_REPORTS_STATUS, "", 14, 462, -14, 22),
             ],
         )?;
         add(
@@ -2515,7 +2519,8 @@ impl Workspace {
                 full(184, 278);
                 rule(231);
                 full(312, 362);
-                full(373, 446);
+                full(370, 492);
+                rule(430);
             }
             Page::Updates if self.managed_install => {
                 full(160, 252);

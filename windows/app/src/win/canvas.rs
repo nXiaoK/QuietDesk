@@ -457,6 +457,7 @@ type DisplayGroup = Rc<std::cell::RefCell<std::collections::BTreeMap<isize, (Opt
 struct Canvas {
     launch: Arc<ViewerTarget>,
     launch_key: Option<PairingKey>,
+    reporting: Option<(super::account::AccountSlot, quietdesk_core::connection_report::Entry)>,
     display_window: Option<DisplayWindow>,
     display_group: DisplayGroup,
     display_windows: bool,
@@ -621,7 +622,14 @@ pub(super) unsafe fn open_display_window(
         source.mailbox.local_identity.clone(),
         source.display_group.clone(),
     );
-    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), saved_scenario: None, view_only: source.view_only };
+    let launch = ViewerLaunch {
+        target: Arc::new(target),
+        key,
+        display_window: Some(display),
+        saved_scenario: None,
+        view_only: source.view_only,
+        reporting: source.reporting.clone(),
+    };
     open_window(&runtime, owner, launch, settings, identity, auto_reconnect, group).map(Some)
 }
 
@@ -634,7 +642,7 @@ fn open_window(
     mut auto_reconnect: watch::Receiver<bool>,
     display_group: DisplayGroup,
 ) -> windows::core::Result<ViewerWindow> {
-    let ViewerLaunch { ref target, ref key, display_window, saved_scenario, view_only } = launch;
+    let ViewerLaunch { ref target, ref key, display_window, saved_scenario, view_only, ref reporting } = launch;
     let professional_quality = display_window.is_none() && !target.is_team() && !crate::managed::is_managed_app();
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -711,6 +719,7 @@ fn open_window(
         let canvas = Box::new(Canvas {
             launch: target.clone(),
             launch_key: key.clone(),
+            reporting: reporting.clone(),
             display_window,
             display_group,
             display_windows: false,

@@ -17,6 +17,7 @@ use crate::win::startup::LoginRestore;
 pub use account_failover_check::verify_account_failover;
 use handshakes::Handshakes;
 use policy::{PolicyFailure, apply_host_policy, fetch_host_policy, policy_identity};
+use quietdesk_core::connection_report::{Control as ReportControl, Entry as ReportEntry, Reason as ReportReason, Role as ReportRole};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, AuxiliaryRouter, BoundAuxiliary, HostCommand, HostConnections, HostEvent, HostOptions, ParticipantAction};
 use quietdesk_core::messages::{DesktopWait, RemoteDesktopAction};
@@ -812,6 +813,15 @@ pub(in crate::win) async fn serve_host_with_account(
                 let approved = approved.clone();
                 let input_suspended = input_suspended.clone();
                 let shared_capture = shared_capture.clone();
+                let entry = match grant.as_ref().map(|g| &g.origin) {
+                    Some(GrantOrigin::Code(..) | GrantOrigin::TrustedId(_)) => ReportEntry::Id,
+                    Some(GrantOrigin::Account | GrantOrigin::Organization(_)) => ReportEntry::Account,
+                    _ => ReportEntry::Incoming,
+                };
+                let diagnostics = slot.begin_report(ReportRole::Host, entry);
+                let control_route = if registration.is_some() { ReportControl::Relay }
+                    else if id_route == Some("line") { ReportControl::Tailnet }
+                    else { ReportControl::Direct };
                 let task = sessions.spawn(async move {
                     let _organization_session = organization_session;
                     let revoked = async {
@@ -850,6 +860,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let address = stream.get_ref().local_addr().ok();
                         let media_report = report.clone();
                         let connections = HostConnections {
+                            report: diagnostics.select(control_route),
                             relay_assist: registration.as_ref().and_then(|relay| relay.assist_observer()),
                             routed_auxiliary: Some(accepted),
                             deny_control,
@@ -991,9 +1002,18 @@ pub(in crate::win) async fn serve_host_with_account(
                                 Err(error) => detail = format!("{detail} · {error}"),
                             }
                         }
-                        Ok::<_, DeskError>(detail)
+                        let outcome = if revoking {
+                            ReportReason::Permission
+                        } else if matches!(&reason, DeskError::Network(text) if text == quietdesk_core::messages::HOST_ENDED_REASON) {
+                            ReportReason::Local
+                        } else {
+                            ReportReason::error(&reason)
+                        };
+                        Ok::<_, DeskError>((detail, outcome))
                     }.await;
-                    (id, run.unwrap_or_else(|error| error.to_string()))
+                    let (detail, outcome) = run.unwrap_or_else(|error| (error.to_string(), ReportReason::error(&error)));
+                    diagnostics.finish(outcome).await;
+                    (id, detail)
                 });
                 viewers.insert(id, ActiveViewer {
                     participant: Participant { id, name: description, controls: can_control, deny_control },

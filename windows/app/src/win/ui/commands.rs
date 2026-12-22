@@ -123,7 +123,11 @@ impl Main {
                         match canvas::open(
                             &self.runtime,
                             self.window,
-                            ViewerLaunch::ordinary(target, Some(key), None).with_view_only(self.settings.default_view_only),
+                            ViewerLaunch::ordinary(target, Some(key), None).with_preferences(
+                                self.settings.default_view_only,
+                                &self.account,
+                                ReportEntry::Relay,
+                            ),
                             &self.settings,
                             self.local_identity.clone(),
                             self.auto_reconnect.subscribe(),
@@ -200,7 +204,7 @@ impl Main {
                 self.refresh_device_list();
             }
             (DIAGNOSTIC_EXPORT, BN_CLICKED) => crate::win::diagnostic_export::preview(self.window),
-            (TELEMETRY, BN_CLICKED) => self.toggle_telemetry(),
+            (id @ (TELEMETRY | CONNECTION_REPORTS), BN_CLICKED) => self.toggle_telemetry(id),
             (CLEAR_INCIDENT, BN_CLICKED) => {
                 crate::win::crash_report::clear();
                 self.refresh_incident();

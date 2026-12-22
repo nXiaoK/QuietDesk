@@ -555,7 +555,11 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, Some(key), saved_scenario).with_view_only(view_only),
+            ViewerLaunch::ordinary(target, Some(key), saved_scenario).with_preferences(
+                view_only,
+                &self.account,
+                if connection.synced_relay.is_some() { ReportEntry::Relay } else { ReportEntry::Manual },
+            ),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),

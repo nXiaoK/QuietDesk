@@ -6,6 +6,7 @@ use crate::win::util::Com;
 use quietdesk_core::clipboard::Role;
 use quietdesk_core::clipboard::pdf_print;
 use quietdesk_core::clipboard_session::SessionClipboard;
+use quietdesk_core::connection_report::{Entry as ReportEntry, Reason as ReportReason, Role as ReportRole};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{DeviceIdentity, StreamSettings, VideoCodec};
@@ -353,15 +354,17 @@ pub(in crate::win) struct ViewerLaunch {
     pub display_window: Option<quietdesk_core::display::DisplayWindow>,
     pub saved_scenario: Option<(uuid::Uuid, VideoScenario)>,
     pub view_only: bool,
+    pub reporting: Option<(crate::win::account::AccountSlot, ReportEntry)>,
 }
 
 impl ViewerLaunch {
     pub(in crate::win) fn ordinary(target: ViewerTarget, key: Option<PairingKey>, saved_scenario: Option<(uuid::Uuid, VideoScenario)>) -> Self {
-        Self { target: Arc::new(target), key, display_window: None, saved_scenario, view_only: false }
+        Self { target: Arc::new(target), key, display_window: None, saved_scenario, view_only: false, reporting: None }
     }
 
-    pub(in crate::win) fn with_view_only(mut self, view_only: bool) -> Self {
+    pub(in crate::win) fn with_preferences(mut self, view_only: bool, account: &crate::win::account::AccountSlot, entry: ReportEntry) -> Self {
         self.view_only = view_only;
+        self.reporting = Some((account.clone(), entry));
         self
     }
 }
@@ -375,8 +378,9 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
     sink: Arc<S>,
 ) -> ViewerEnd {
     let _activity = crate::win::crash_report::viewing();
-    let ViewerLaunch { target, key, display_window, .. } = launch;
-    reliability::run(
+    let ViewerLaunch { target, key, display_window, reporting, .. } = launch;
+    let report = reporting.map(|(slot, entry)| slot.begin_report(ReportRole::Viewer, entry)).unwrap_or_default();
+    let end = reliability::run(
         quality,
         auto_reconnect,
         controls,
@@ -390,6 +394,14 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
             result
         },
         |connection, attempt| {
+            use crate::win::tailnet::ViewerRoute;
+            let control = match &connection.route {
+                ViewerRoute::Direct => DiagnosticControlRoute::Direct,
+                ViewerRoute::SelfHostedRelay(_) => DiagnosticControlRoute::Relay,
+                ViewerRoute::Tailnet(..) => DiagnosticControlRoute::Tailnet,
+                ViewerRoute::Account(route) => route.diagnostic_control_route(),
+            };
+            let attempt = attempt.with_report(report.select(control));
             let attempt = if sink.confirms_quality() { attempt.with_confirmed_quality(quality, None) } else { attempt };
             let attempt = match (connection.stream.get_ref().peer_addr(), &connection.route, key.as_ref()) {
                 (_, crate::win::tailnet::ViewerRoute::Direct, _) if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) => {
@@ -412,7 +424,7 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
             };
             let (frame, sink) = (frame.clone(), sink.clone());
             async move {
-                use crate::win::tailnet::ViewerRoute;
+                sink.diagnostic_control_route(control);
                 let _timer = crate::win::timer_resolution::TimerResolution::acquire();
                 let options = ViewerSessionOptions {
                     display_window,
@@ -432,7 +444,6 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.account_route(label.clone());
                         sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
                         sink.account_tools(route.tools());
-                        sink.diagnostic_control_route(route.diagnostic_control_route());
                         sink.diagnostic_route_selection(route.selection);
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay(), options);
                         let valid = async {
@@ -460,7 +471,6 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
                         end
                     }
                     ViewerRoute::SelfHostedRelay(route) => {
-                        sink.diagnostic_control_route(DiagnosticControlRoute::Relay);
                         sink.diagnostic_route_selection(route.selection);
                         sink.tailnet_route(None);
                         let mut label = if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Relay) {
@@ -485,7 +495,6 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
                         end
                     }
                     ViewerRoute::Direct => {
-                        sink.diagnostic_control_route(DiagnosticControlRoute::Direct);
                         sink.tailnet_route(None);
                         if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) {
                             sink.account_route("设备直连 · 出站代理 · 代理端 DNS".into());
@@ -493,7 +502,6 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
                         viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None, options).await
                     }
                     ViewerRoute::Tailnet(bridge, mut previous) => {
-                        sink.diagnostic_control_route(DiagnosticControlRoute::Tailnet);
                         sink.tailnet_route(Some(bridge.route(previous.clone())));
                         let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None, options);
                         let updates = async {
@@ -515,7 +523,9 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
             }
         },
     )
-    .await
+    .await;
+    report.finish(ReportReason::viewer(&end)).await;
+    end
 }
 
 struct ViewerSessionOptions {

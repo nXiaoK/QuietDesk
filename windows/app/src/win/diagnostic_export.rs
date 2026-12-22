@@ -28,13 +28,7 @@ enum Failure {
     Interrupted,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ControlRoute {
-    Direct,
-    Relay,
-    Tailnet,
-}
+pub use quietdesk_core::connection_report::Control as ControlRoute;
 
 #[derive(Clone, Copy)]
 pub(super) struct DecodeTiming {

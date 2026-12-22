@@ -78,11 +78,12 @@ impl Main {
             id_trust: None,
             synced_relay: None,
         };
+        let entry = if peer.is_some() && secret.is_none() { ReportEntry::Account } else { ReportEntry::Id };
         let target = ViewerTarget::account(crate::win::account_routes::ViewerTarget::new(account, scope.clone(), nid, expected, secret, trusted));
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())).with_view_only(view_only),
+            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())).with_preferences(view_only, &self.account, entry),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -187,7 +188,7 @@ impl Main {
             match canvas::open(
                 &self.runtime,
                 self.window,
-                ViewerLaunch::ordinary(target, None, None).with_view_only(self.settings.default_view_only),
+                ViewerLaunch::ordinary(target, None, None).with_preferences(self.settings.default_view_only, &self.account, ReportEntry::Account),
                 &self.settings,
                 self.local_identity.clone(),
                 self.auto_reconnect.subscribe(),

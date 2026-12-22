@@ -6,17 +6,15 @@ impl Main {
         let state = account.and_then(Account::current_snapshot).filter(|s| s.membership().is_some());
         let supported = state.as_ref().is_some_and(|s| s.server.features.client_incidents);
         let revision = state.as_ref().map_or("", |s| &s.telemetry_revision);
-        let enabled = !revision.is_empty();
-        self.message(TELEMETRY, BM_SETCHECK, usize::from(enabled), 0);
-        let _ = unsafe { EnableWindow(self.item(TELEMETRY), (enabled || supported) && !self.account_ui.dirty) };
-        let message = if !supported {
-            L::telemetry_wait
-        } else if enabled {
-            L::telemetry_on
-        } else {
-            L::telemetry_off
-        };
-        self.set_text(TELEMETRY_STATUS, message.text());
+        self.show_telemetry(TELEMETRY, TELEMETRY_STATUS, supported, !revision.is_empty(), L::telemetry_wait, L::telemetry_off);
+        self.show_telemetry(
+            CONNECTION_REPORTS,
+            CONNECTION_REPORTS_STATUS,
+            state.as_ref().is_some_and(|s| s.server.features.connection_reports),
+            state.as_ref().is_some_and(|s| !s.connection_report_revision.is_empty()),
+            L::connection_reports_wait,
+            L::connection_reports_off,
+        );
         let reachable = supported && state.as_ref().is_some_and(|s| s.server.reachable);
         if let Some(account) = account
             && let Some(incident) = crate::win::crash_report::observe_consent(revision, reachable && !self.account_ui.dirty)
@@ -33,7 +31,20 @@ impl Main {
         }
     }
 
-    pub(super) fn toggle_telemetry(&mut self) {
+    fn show_telemetry(&self, id: usize, status: usize, supported: bool, enabled: bool, waiting: L, disabled: L) {
+        self.message(id, BM_SETCHECK, usize::from(enabled), 0);
+        let _ = unsafe { EnableWindow(self.item(id), (enabled || supported) && !self.account_ui.dirty) };
+        let message = if !supported {
+            waiting
+        } else if enabled {
+            L::telemetry_on
+        } else {
+            disabled
+        };
+        self.set_text(status, message.text());
+    }
+
+    pub(super) fn toggle_telemetry(&mut self, id: usize) {
         let Some(account) = self.account.get() else {
             self.refresh_telemetry(None);
             return;
@@ -47,19 +58,36 @@ impl Main {
             return;
         };
         let Some(profile) = state.account.as_ref() else { return };
-        let enable = state.telemetry_revision.is_empty();
-        self.message(TELEMETRY, BM_SETCHECK, usize::from(!enable), 0);
-        if self.account_ui.dirty || enable && !state.server.features.client_incidents {
+        let (operation, revision, supported) = match id {
+            TELEMETRY => ("account.telemetry.set", &state.telemetry_revision, state.server.features.client_incidents),
+            CONNECTION_REPORTS => ("account.connectionReports.set", &state.connection_report_revision, state.server.features.connection_reports),
+            _ => return,
+        };
+        let enable = revision.is_empty();
+        self.message(id, BM_SETCHECK, usize::from(!enable), 0);
+        if self.account_ui.dirty || enable && !supported {
             return;
         }
         if enable {
             let Some(_consent) = self.host_activity.begin_account_consent() else {
-                return self.alert("请先结束本机被控会话，再决定是否发送故障统计。");
+                return self.alert(L::telemetry_busy.text());
             };
             if DesktopLease::acquire().initial_status().is_err() {
-                return self.alert("请在本机 Windows 桌面完成确认。");
+                return self.alert(L::telemetry_local.text());
             }
-            let prompt = if english() {
+            let prompt = if id == CONNECTION_REPORTS {
+                if english() {
+                    format!(
+                        "Send reports for future connections to {}?\n\nAdmins can view and export records linked to this account and device for up to 14 days. These include successful and failed attempts, times, app version, role, route changes, P2P checks, video quality and error categories.\n\nNo raw logs, addresses, screen content, input, clipboard or passwords are sent. Disable to stop reporting and clear pending records.",
+                        state.server.url
+                    )
+                } else {
+                    format!(
+                        "向 {} 上报此后每次连接的诊断记录？\n\n包括成功和失败的尝试、时间、版本、角色、线路切换、打洞探测、画面质量和错误分类。管理员可按账号和设备查看、导出，最多保留 14 天。\n\n不含原始日志、连接地址、屏幕、输入、剪贴板或密码。关闭后停止发送并清除待发记录。",
+                        state.server.url
+                    )
+                }
+            } else if english() {
                 format!(
                     "Enable failure reports on this device for {}?\n\nFuture connection failures and the last incident after a restart may send version, build, architecture, role, stage, error category and a numeric code location to the signed-in account server. The server authenticates this device and keeps daily counts for 14 days. No raw logs, screen content, clipboard, keys or connection targets are sent. You can turn this off at any time.",
                     state.server.url
@@ -74,9 +102,8 @@ impl Main {
                 return;
             }
         }
-        let params =
-            json!({"enabled":enable,"server":state.server.url,"accountID":profile.id,"deviceUUID":state.device.uuid,"revision":state.telemetry_revision});
-        self.account_ui.begin(account, "account.telemetry.set", params, Action::Telemetry(owner));
-        let _ = unsafe { EnableWindow(self.item(TELEMETRY), false) };
+        let params = json!({"enabled":enable,"server":state.server.url,"accountID":profile.id,"deviceUUID":state.device.uuid,"revision":revision});
+        self.account_ui.begin(account, operation, params, Action::Telemetry(owner));
+        let _ = unsafe { EnableWindow(self.item(id), false) };
     }
 }

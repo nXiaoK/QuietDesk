@@ -9,6 +9,7 @@ use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
 use super::localization::{Message as L, english};
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
+use quietdesk_core::connection_report::Entry as ReportEntry;
 use serde_json::{Value, json};
 use uuid::Uuid;
 

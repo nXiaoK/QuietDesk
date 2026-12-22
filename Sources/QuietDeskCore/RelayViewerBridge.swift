@@ -189,12 +189,12 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
     }
 
-    func releaseDirectMedia(for endpoint: NWEndpoint, before deadline: TimeInterval,
+    func releaseDirectMedia(for endpoint: NWEndpoint, before deadline: TimeInterval, reportMissing: Bool = true,
                             completion: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
             guard !stopped, datagramReady, matchesDatagramEndpoint(endpoint),
                   SessionClock.uptime < deadline else { completion(false); return }
-            completion(datagramPipe?.releaseDirectMedia() == true)
+            completion(datagramPipe?.releaseDirectMedia(reportMissing: reportMissing) == true)
         }
     }
 

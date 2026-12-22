@@ -738,6 +738,7 @@ public final class MediaSession: @unchecked Sendable {
         if let active, active.path == .udp, udpRelayed {
             trace(.outerChanged, path: .udp, epoch: active.stream.transportEpoch)
         }
+        if mediaProbeNegotiated, policy.phase == .probingRecovery { challenges.invalidatePath() }
         policy.resetRecoveryEvidence(now: mediaTime)
         observedDeliveryRoundTrip = nil
         deliveryEstimator.reset()
@@ -1632,15 +1633,29 @@ public final class MediaSession: @unchecked Sendable {
                 }
                 return
             }
-            promoteVerifiedProbe()
+            promoteVerifiedProbe(receivedPong: receivedPong)
         }
     }
 
-    private func promoteVerifiedProbe() {
+    private func promoteVerifiedProbe(receivedPong: Bool) {
         guard let probe = policy.probeID else { return }
         if mediaProbeNegotiated, policy.phase == .probingRecovery {
-            guard transaction == nil, pendingReliableSwitch == nil, retryAt == 0,
+            guard challenges.receivedChallenge, transaction == nil, pendingReliableSwitch == nil, retryAt == 0,
                   active?.path == .tcp || active?.path == .shared else { return }
+            // The timer also promotes deferred probes. Consult the bridge
+            // only on a new authenticated echo, not on each timer tick.
+            if receivedPong, udpRelayed, udpDirectPeer, let peer = udpPeer, let bridge = directBridge,
+               policy.shouldRecheckRelay(id: probe, now: mediaTime) {
+                bridge.releaseDirectMedia(for: peer.endpoint, before: SessionClock.uptime + 0.15,
+                                          reportMissing: false) { [weak self, weak peer] released in
+                    guard released else { return }
+                    self?.queue.async { [weak self, weak peer] in
+                        guard let self, let peer, self.udpPeer === peer, self.policy.probeID == probe else { return }
+                        self.didReleaseDirectMedia()
+                    }
+                }
+                return
+            }
         }
         handleActions(policy.probeSucceeded(id: probe, now: mediaTime))
     }
@@ -2283,9 +2298,7 @@ public final class MediaSession: @unchecked Sendable {
                 rejected(self)
                 return
             }
-            self.directBridge = nil
-            self.policy.hasDirectMediaBridge = false
-            self.updateOuterPath(direct: false, localLAN: false)
+            self.didReleaseDirectMedia()
             self.udpRecoveryStartedAt = self.mediaTime
             self.interruptedRecovery = UDPRecoveryWindow(now: self.mediaTime)
             self.beginSwitch(.udp, cause: .policy(reason), orderedPrepare: true)
@@ -2294,6 +2307,12 @@ public final class MediaSession: @unchecked Sendable {
         bridge.releaseDirectMedia(for: peer.endpoint, before: SessionClock.uptime + 0.15) { [queue] released in
             queue.async { finish(released) }
         }
+    }
+
+    private func didReleaseDirectMedia() {
+        directBridge = nil
+        policy.hasDirectMediaBridge = false
+        updateOuterPath(direct: false, localLAN: false)
     }
 
     private func requestRecovery(mediaFailure: Bool = false) {
@@ -2713,7 +2732,7 @@ public final class MediaSession: @unchecked Sendable {
             if udpAvailable, pendingReliableSwitch == nil {
                 if initialDatagramRelayed, transaction == nil, udpVerified, policy.probeID != nil,
                    challenges.hasFreshEcho(at: mediaTime) {
-                    promoteVerifiedProbe()
+                    promoteVerifiedProbe(receivedPong: false)
                 }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
                 if let started = udpRecoveryStartedAt, pendingRelayTrial == nil, policy.targetPath == .udp {

@@ -561,8 +561,8 @@ func runMediaPathPolicyChecks() {
         }
     }
 
-    run("P2P video restored after TCP can try the relay again without an outer path change") {
-        var path = try udp()
+    func recoveringDirect(relayRecovery: Bool = true) throws -> (MediaPathPolicy, UUID) {
+        var path = try udp(relayRecovery: relayRecovery)
         path.hasDirectMediaBridge = true
         let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]
         try check(path.mediaRecoveryTimedOut(now: 4, interrupted: true) == attempt, "Missing first relay attempt")
@@ -572,6 +572,59 @@ func runMediaPathPolicyChecks() {
         try check(path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 4.2), "Missing TCP commit")
         _ = path.tick(now: 34.2)
         guard let id = path.probeID else { throw CheckFailure("Missing UDP retry") }
+        return (path, id)
+    }
+
+    run("TCP playback rechecks a small-only direct path while there is time for fresh relay proof") {
+        var (path, id) = try recoveringDirect()
+        try check(!path.shouldRecheckRelay(id: id, now: 35.9), "Silence triggered a release")
+        for t in [34.8, 35.2, 35.6] { path.recoveryEcho(sent: t, received: t + 0.1, full: false) }
+        try check(!path.shouldRecheckRelay(id: id, now: 35.75), "Shortened direct recovery")
+        try check(!path.shouldRecheckRelay(id: UUID(), now: 35.9), "Accepted a stale probe")
+        var working = path
+        working.recoveryEcho(sent: 35.4, received: 35.8, full: true)
+        try check(!working.shouldRecheckRelay(id: id, now: 35.9), "Ignored a late full reply")
+        try check(path.shouldRecheckRelay(id: id, now: 35.9), "Never consulted the relay")
+        for t in [36.0, 36.4, 36.8] { path.recoveryEcho(sent: t, received: t + 0.1, full: false) }
+        try check(path.shouldRecheckRelay(id: id, now: 37), "A missing reply ruled out a later relay reply")
+        path.hasDirectMediaBridge = false
+        path.resetRecoveryEvidence(now: 37)
+        try check(!path.shouldRecheckRelay(id: id, now: 37.1), "Tried to release a relay")
+        path.recoveryEcho(sent: 36.9, received: 37.1, full: true)
+        path.recoveryEcho(sent: 37.2, received: 37.3, full: true)
+        path.recoveryEcho(sent: 37.6, received: 37.7, full: false)
+        try check(path.probeSucceeded(id: id, now: 37.8).isEmpty, "Counted proof from the direct path")
+        path.recoveryEcho(sent: 38.0, received: 38.1, full: true)
+        let actions = path.probeSucceeded(id: id, now: 38.1)
+        try check(actions.last == .selectPath(.udp, epoch: path.epoch, reason: .recoveryProbe)
+                  && path.activePath == .tcp, "Interrupted TCP before a keyframe")
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 38.4), "No UDP commit")
+    }
+
+    run("Relay rechecks do not extend a TCP probe or change pause and legacy recovery") {
+        var (path, id) = try recoveringDirect()
+        var (legacy, oldID) = try recoveringDirect(relayRecovery: false)
+        for t in [36.7, 37.1, 37.5] {
+            path.recoveryEcho(sent: t, received: t + 0.05, full: false)
+            legacy.recoveryEcho(sent: t, received: t + 0.05, full: false)
+        }
+        try check(!legacy.shouldRecheckRelay(id: oldID, now: 37.56), "Unnegotiated release")
+        var paused = path
+        _ = paused.setPaused(true, now: 37.56)
+        _ = paused.setPaused(false, now: 37.57)
+        guard let resumed = paused.probeID else { throw CheckFailure("Did not resume the probe") }
+        try check(resumed != id && !paused.shouldRecheckRelay(id: id, now: 37.58)
+                  && !paused.shouldRecheckRelay(id: resumed, now: 37.58), "Reused a paused probe")
+        try check(path.shouldRecheckRelay(id: id, now: 37.56)
+                  && !path.shouldRecheckRelay(id: id, now: 37.7), "Too little time to reverify relay")
+        _ = path.tick(now: 39.2)
+        try check(path.activePath == .tcp && path.probeID == nil && path.nextRecoveryAt == 99.2,
+                  "Recheck changed the deadline or backoff")
+    }
+
+    run("P2P video restored after TCP can try the relay again without an outer path change") {
+        var (path, id) = try recoveringDirect(relayRecovery: false)
+        let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]
         _ = path.probeSucceeded(id: id, now: 34.3)
         try check(!path.directMediaCanUseRelay, "An echo alone enabled a new recovery")
         try check(path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 34.4), "Missing UDP commit")

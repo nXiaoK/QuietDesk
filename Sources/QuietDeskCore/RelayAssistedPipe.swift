@@ -275,11 +275,12 @@ final class RelayAssistedPipe {
 
     func close() { finish(RelayTransportError.cancelled) }
 
-    func releaseDirectMedia() -> Bool {
+    func releaseDirectMedia(reportMissing: Bool) -> Bool {
         guard !closed, ready, let agent else { return false }
         let actions = agent.directMediaFailed(now: SessionClock.now) {
-            // Each failed recovery decision has its own timestamp. Do not
-            // coalesce it with the lease's startup or peer-round status.
+            // Timestamp each fallback decision, not every background check
+            // while waiting for a late reply.
+            guard reportMissing else { return }
             onProbeSummary?(.status(.relayReplyMissing, state: lastPeerState, trace: peerTrace))
         }
         guard !actions.isEmpty else { return false }

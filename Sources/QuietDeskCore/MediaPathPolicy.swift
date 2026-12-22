@@ -324,6 +324,7 @@ package struct UDPRecoveryWindow {
 // Only fresh echoes to this recovery probe count. A burst of delayed responses,
 // a single working size or one lucky large packet cannot displace reliable video.
 package struct RelayRecoveryEvidence: Sendable {
+    static let minimumObservation: TimeInterval = 1.6
     private static let sampleLifetime: TimeInterval = 1.5
     private let started: TimeInterval
     private var lastFullAt: TimeInterval = -.infinity
@@ -356,7 +357,7 @@ package struct RelayRecoveryEvidence: Sendable {
     }
 
     func smallOnly(at now: TimeInterval) -> Bool {
-        now - started >= 1.6 && now - lastFullAt > Self.sampleLifetime && sustained(at: now)
+        now - started >= Self.minimumObservation && now - lastFullAt > Self.sampleLifetime && sustained(at: now)
     }
 }
 
@@ -435,9 +436,19 @@ public struct MediaPathPolicy: Sendable {
         return mediaRecoveryTimedOut(now: now, interrupted: true)
     }
 
+    // A failed direct video path can keep answering small pings throughout
+    // TCP playback. Check the bridge's cached relay reply on fresh echoes
+    // until it is available, leaving time to verify the new destination.
+    package func shouldRecheckRelay(id: UUID, now: TimeInterval) -> Bool {
+        guard phase == .probingRecovery, probeID == id, !paused, now >= lastNow,
+              activePath == .tcp, hasDirectMediaBridge, let deadline = probeDeadline else { return false }
+        return deadline - now >= RelayRecoveryEvidence.minimumObservation
+            && recoveryEvidence?.smallOnly(at: now) == true
+    }
+
     package mutating func enableRelayRecovery() { relayRecovery = true }
 
-    mutating func resetRecoveryEvidence(now: TimeInterval) {
+    package mutating func resetRecoveryEvidence(now: TimeInterval) {
         recoveryEvidence = phase == .probingRecovery && relayRecovery ? RelayRecoveryEvidence(now: now) : nil
     }
 

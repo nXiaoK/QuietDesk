@@ -37,7 +37,7 @@ public struct DiagnosticExport: Encodable, Sendable {
         let atMs, reason: Int
         let peerTrace: Int?
         let statusOnly: Bool
-        let targets, targetsIPv6, checksSent, checksReceived, directReplies, relayReplies: Int
+        let targets, targetsIPv6, checksIssued, checksSent, checksReceived, directReplies, relayReplies: Int
         let nomination: Bool
     }
 
@@ -81,6 +81,7 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private let startedAt = SessionClock.now
     private var report: DiagnosticExport
+    private var upload: ConnectionReportRecorder?
     private var stageWindows: [PerformanceMetric: DiagnosticExport.Stage] = [:]
 
     private init(platform: DiagnosticExport.Platform, environment: DiagnosticExport.Environment) {
@@ -88,8 +89,10 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
         report.state = .connecting
     }
 
-    public static func begin(platform: DiagnosticExport.Platform, environment: DiagnosticExport.Environment = .unknown) -> DiagnosticExportRecorder {
+    public static func begin(platform: DiagnosticExport.Platform, environment: DiagnosticExport.Environment = .unknown,
+                             upload: ConnectionReportRecorder? = nil) -> DiagnosticExportRecorder {
         let recorder = DiagnosticExportRecorder(platform: platform, environment: environment)
+        recorder.upload = upload
         latest.withLock { $0 = recorder }
         return recorder
     }
@@ -106,7 +109,21 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
         }
     }
 
-    public func update(_ apply: (inout DiagnosticExport) -> Void) { lock.withLock { apply(&report) } }
+    public func update(settings: StreamSettings? = nil, _ apply: (inout DiagnosticExport) -> Void) {
+        lock.withLock {
+            let previousRoute = report.mediaRoute
+            apply(&report)
+            upload?.observeViewer(report, previousRoute: previousRoute)
+            if let settings { upload?.video(settings, width: report.width, height: report.height, codec: report.codec) }
+        }
+    }
+
+    public func finishReporting(_ reason: ConnectionReportRecorder.Reason, traffic: TrafficTotals? = nil) {
+        lock.withLock {
+            upload?.finish(reason, traffic: traffic)
+            upload = nil
+        }
+    }
 
     public func connected(hello: Hello) {
         update {
@@ -117,6 +134,7 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
             $0.remoteAudio = hello.remoteAudioV1 == true
             $0.width = hello.applicationOnlyV1 == true ? nil : hello.width
             $0.height = hello.applicationOnlyV1 == true ? nil : hello.height
+            upload?.connected(hello: hello)
         }
     }
 
@@ -129,29 +147,27 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
     }
 
     public func recordMediaPath(_ event: MediaPathDiagnostic) {
-        update { report in
-            let entry = DiagnosticExport.MediaTransition(atMs: Int(elapsedMilliseconds), connectionID: event.connectionID,
-                phase: event.phase.rawValue, path: event.pathCode, epoch: event.epoch,
-                cause: event.cause?.diagnosticCode, failure: event.failure?.rawValue, retryMs: event.retryMilliseconds,
-                pongAgeMs: event.pongAge, videoAgeMs: event.videoAge, decodeAgeMs: event.decodeAge, feedbackAgeMs: event.feedbackAge,
-                repairAgeMs: event.repairAge, expiredAgeMs: event.expiredAge, lossPermille: event.lossPermille,
-                relayedUDP: event.relayedUDP, directPeer: event.directPeer, incompleteRepair: event.incompleteRepair)
+        lock.withLock {
+            let entry = DiagnosticExport.MediaTransition(event, atMs: Int(elapsedMilliseconds))
             report.mediaTransitions = Array((report.mediaTransitions ?? []).suffix(11)) + [entry]
+            upload?.recordMediaPath(event)
         }
     }
 
     public func recordPeerProbe(_ probe: RelayPeerProbeSummary) {
-        update { report in
-            let entry = DiagnosticExport.PeerObservation(atMs: Int(elapsedMilliseconds), reason: probe.reason.rawValue,
-                peerTrace: probe.peerTrace, statusOnly: probe.statusOnly, targets: probe.targets, targetsIPv6: probe.targetsIPv6,
-                checksSent: probe.checksSent, checksReceived: probe.checksReceived, directReplies: probe.directReplies,
-                relayReplies: probe.relayReplies, nomination: probe.nomination)
+        lock.withLock {
+            let entry = DiagnosticExport.PeerObservation(probe, atMs: Int(elapsedMilliseconds))
             report.peerObservations = Array((report.peerObservations ?? []).suffix(5)) + [entry]
+            upload?.recordPeerProbe(probe)
         }
     }
 
     public func firstFrame() {
-        update { $0.firstFrameMilliseconds = $0.firstFrameMilliseconds ?? elapsedMilliseconds }
+        lock.withLock {
+            guard report.firstFrameMilliseconds == nil else { return }
+            report.firstFrameMilliseconds = elapsedMilliseconds
+            upload?.firstFrame()
+        }
     }
 
     public func record(_ summary: PerformanceSummary) {
@@ -160,4 +176,24 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
     }
 
     private var elapsedMilliseconds: Double { (SessionClock.now - startedAt) * 1_000 }
+}
+
+extension DiagnosticExport.MediaTransition {
+    init(_ event: MediaPathDiagnostic, atMs: Int) {
+        self.init(atMs: atMs, connectionID: event.connectionID,
+                phase: event.phase.rawValue, path: event.pathCode, epoch: event.epoch,
+                cause: event.cause?.diagnosticCode, failure: event.failure?.rawValue, retryMs: event.retryMilliseconds,
+                pongAgeMs: event.pongAge, videoAgeMs: event.videoAge, decodeAgeMs: event.decodeAge, feedbackAgeMs: event.feedbackAge,
+                repairAgeMs: event.repairAge, expiredAgeMs: event.expiredAge, lossPermille: event.lossPermille,
+                relayedUDP: event.relayedUDP, directPeer: event.directPeer, incompleteRepair: event.incompleteRepair)
+    }
+}
+
+extension DiagnosticExport.PeerObservation {
+    init(_ probe: RelayPeerProbeSummary, atMs: Int) {
+        self.init(atMs: atMs, reason: probe.reason.rawValue,
+                peerTrace: probe.peerTrace, statusOnly: probe.statusOnly, targets: probe.targets, targetsIPv6: probe.targetsIPv6,
+                checksIssued: probe.checksIssued, checksSent: probe.checksSent, checksReceived: probe.checksReceived, directReplies: probe.directReplies,
+                relayReplies: probe.relayReplies, nomination: probe.nomination)
+    }
 }

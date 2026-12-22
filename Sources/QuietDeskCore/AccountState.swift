@@ -48,6 +48,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let browserHost: Bool?
     public let publicDirect: Bool?
     public let clientIncidents: Bool?
+    public let connectionReports: Bool?
     public let windowsBootCheck: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
@@ -55,7 +56,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
                 addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
                 clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil, windowsBootCheck: Bool? = nil,
-                platformRelayList: Bool? = nil) {
+                platformRelayList: Bool? = nil, connectionReports: Bool? = nil) {
         self.platformRelayList = platformRelayList
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
@@ -72,6 +73,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.browserHost = browserHost
         self.publicDirect = publicDirect
         self.clientIncidents = clientIncidents
+        self.connectionReports = connectionReports
         self.windowsBootCheck = windowsBootCheck
     }
 }
@@ -353,6 +355,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let rev: UInt64
     public let directoryEpoch: UInt64?
     public let telemetryRevision: String?
+    public let connectionReportRevision: String?
     public let phase: AccountPhase
     public let server: AccountServerState
     public let login: AccountLoginState
@@ -380,11 +383,12 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
                 endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
                 relayRequests: [String]? = nil, telemetryRevision: String? = nil, relayEpoch: UInt64? = nil,
-                platformRelays: [AccountPlatformRelayState]? = nil) {
+                platformRelays: [AccountPlatformRelayState]? = nil, connectionReportRevision: String? = nil) {
         self.platformRelays = platformRelays
         self.rev = rev
         self.directoryEpoch = directoryEpoch
         self.telemetryRevision = telemetryRevision
+        self.connectionReportRevision = connectionReportRevision
         self.phase = phase
         self.server = server
         self.login = login

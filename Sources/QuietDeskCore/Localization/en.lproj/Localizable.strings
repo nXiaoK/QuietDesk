@@ -9,6 +9,11 @@
 "桌面离线" = "Desktop offline";
 "开机服务在线" = "Boot service online";
 "未能确认故障统计设置，请刷新后重试。" = "Could not confirm the setting. Refresh and try again.";
+"发送本设备的连接诊断" = "Send connection diagnostics from this device";
+"按次记录远程连接和传输切换。管理员可查看和导出，最多保留 14 天。" = "Record each remote connection and transport change. Administrators can view and export records kept for up to 14 days.";
+"允许发送本设备的连接诊断？" = "Allow this device to send connection diagnostics?";
+"未能确认诊断设置，请刷新后重试。" = "Could not confirm diagnostic settings. Refresh and try again.";
+"接收服务器 %@\n开启后自动发送每次新连接的时间、结果、设备平台、传输路径、质量指标和切换事件。管理员可按账号和设备查看和导出。不发送画面、输入、剪贴板、密码、连接地址或原始日志。关闭后停止上报并清空待发送记录。" = "Receiving server %@\nAutomatically send timing, outcome, platform, route, quality and transport changes for each new connection. Administrators can view and export records by account and device. Screens, input, clipboard, passwords, addresses and raw logs are excluded. Turning this off stops reports and clears pending uploads.";
 "发送本设备的故障统计" = "Send error reports from this device";
 "统计连接失败、系统报告的崩溃和卡顿。按天汇总，保留 14 天。" = "Count connection failures and system-reported crashes and hangs. Daily counts are kept for 14 days.";
 "请先结束本机被控会话，再在本机开启。" = "End remote control of this device before enabling reports locally.";

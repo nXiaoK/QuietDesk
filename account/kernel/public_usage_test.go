@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,11 +31,12 @@ func (f *usageCounterFixture) StopAll() error { return nil }
 func TestPublicUsagePersistsSignedDailyCountersAcrossOfflineRestart(t *testing.T) {
 	f := newKernelFixture(t)
 	var mu sync.Mutex
+	var disabled atomic.Bool
 	var requests []wire.PublicDERPUsageRequest
 	f.override = func(w http.ResponseWriter, r *http.Request, device wire.DeviceRegistration) bool {
 		if r.URL.Path == "/api/v1/server/info" {
 			info := publishedInfo(t, f.url, f.clock.Now(), f.public)
-			info.Features.PublicDERPUsage = true
+			info.Features.PublicDERPUsage = !disabled.Load()
 			jsonReply(w, http.StatusOK, info)
 			return true
 		}
@@ -107,14 +109,25 @@ func TestPublicUsagePersistsSignedDailyCountersAcrossOfflineRestart(t *testing.T
 	}
 	mu.Unlock()
 	// A server without the feature never receives the queued report and the next account inherits no series.
+	disabled.Store(true)
+	// Cancel any refresh that fetched the previous flag before the clock advanced.
+	// Fetch the new capability from the fixture just as a server-info event would.
 	k.mu.Lock()
-	state := k.state
-	state.Info.Features.PublicDERPUsage = false
-	state.PublicUsage.Pending = []derpReport{{Line: "platform", PublicDERPUsageRequest: wire.PublicDERPUsageRequest{Boot: fixturePeer, Day: day + 1, Bytes: 99, ControlURL: meter.origin}}}
-	if err := k.storeLocked(state); err != nil {
-		t.Fatal(err)
+	if k.stopMaint != nil {
+		k.stopMaint()
 	}
 	k.mu.Unlock()
+	if err := k.commitSynchronized(active, nil, syncRefresh{info: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	k.mu.Lock()
+	state := k.state
+	state.PublicUsage.Pending = []derpReport{{Line: "platform", PublicDERPUsageRequest: wire.PublicDERPUsageRequest{Boot: fixturePeer, Day: day + 1, Bytes: 99, ControlURL: meter.origin}}}
+	err = k.storeLocked(state)
+	k.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	k.sendPublicUsage(ctx, active)
 	if err := k.Logout(ctx); err != nil {
 		t.Fatal(err)
@@ -125,7 +138,7 @@ func TestPublicUsagePersistsSignedDailyCountersAcrossOfflineRestart(t *testing.T
 	mu.Lock()
 	defer mu.Unlock()
 	if retained || len(requests) != 3 {
-		t.Fatal("usage crossed the logout or feature boundary")
+		t.Fatalf("usage crossed the logout or feature boundary: retained=%t requests=%d", retained, len(requests))
 	}
 }
 

@@ -36,6 +36,7 @@ mod desktop;
 mod diagnostics;
 pub(crate) use desktop::DesktopCandidates;
 pub use desktop::PeerGrant;
+pub(crate) use diagnostics::Round as ProbeRound;
 pub use diagnostics::{PeerObserver, RelayPeerObservation};
 mod host;
 mod mux;

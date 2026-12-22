@@ -35,7 +35,7 @@ pub(crate) fn age(at: Option<Instant>, now: Instant) -> Option<u32> {
     at.map(|start| now.saturating_duration_since(start).as_millis().min(86_400_000) as u32)
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaPathObservation {
     #[serde(rename = "connectionID")]
@@ -56,6 +56,7 @@ pub struct MediaPathObservation {
 
 #[derive(Default)]
 pub(super) struct Progress {
+    pub host_report: crate::connection_report::ConnectionReport,
     pub pong: Option<Instant>,
     pub video: Option<Instant>,
     pub decode: Option<Instant>,
@@ -90,7 +91,9 @@ impl Progress {
     }
 
     pub(super) fn host(&self, route: RoutedStream, phase: u8, failure: Option<u8>) {
-        log::info!("host media {:?}", self.snapshot(route, phase, failure, None));
+        let event = self.snapshot(route, phase, failure, None);
+        self.host_report.media(event);
+        log::info!("host media {event:?}");
     }
 
     pub(super) fn viewer(&mut self, route: RoutedStream, phase: u8, failure: Option<u8>, retry_ms: Option<u32>) {

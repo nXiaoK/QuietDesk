@@ -68,6 +68,7 @@ pub(crate) struct AttemptProgress {
 
 /// The command queue and negotiated lifetime of one authenticated connection.
 pub struct Attempt {
+    pub(crate) report: crate::connection_report::ConnectionReport,
     pub(crate) auxiliary: Option<ViewerTarget>,
     pub(crate) datagram: Option<std::net::SocketAddr>,
     pub(crate) quality: StreamSettings,
@@ -79,7 +80,21 @@ pub struct Attempt {
 
 impl Attempt {
     pub(crate) fn new(quality: StreamSettings, commands: mpsc::UnboundedReceiver<ViewerCommand>) -> Self {
-        Self { quality, video_scenario: None, confirm_quality: false, commands, progress: Arc::default(), auxiliary: None, datagram: None }
+        Self {
+            report: Default::default(),
+            quality,
+            video_scenario: None,
+            confirm_quality: false,
+            commands,
+            progress: Arc::default(),
+            auxiliary: None,
+            datagram: None,
+        }
+    }
+
+    pub fn with_report(mut self, report: crate::connection_report::ConnectionReport) -> Self {
+        self.report = report;
+        self
     }
 
     /// Wait for an attempt's transport or platform setup before the command

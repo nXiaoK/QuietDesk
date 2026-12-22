@@ -697,6 +697,12 @@ pub struct HostMedia {
 }
 
 impl HostMedia {
+    pub(crate) fn with_report(report: crate::connection_report::ConnectionReport) -> Self {
+        let mut media = Self::default();
+        media.progress.host_report = report;
+        media
+    }
+
     pub(crate) fn session_id(&self) -> Option<Uuid> {
         self.session
     }

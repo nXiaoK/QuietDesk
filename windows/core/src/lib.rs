@@ -18,6 +18,7 @@ pub mod capabilities;
 pub mod clipboard;
 pub mod clipboard_session;
 pub mod collaboration;
+pub mod connection_report;
 pub mod cursor;
 pub mod cursor_pixels;
 mod datagram_frames;

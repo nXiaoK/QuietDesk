@@ -674,6 +674,7 @@ impl UdpBacklog {
 }
 
 struct HostSession<'a, P: HostPlatform> {
+    report: crate::connection_report::ConnectionReport,
     assist: Option<&'a AssistScope>,
     deny_control: bool,
     tools: Option<HostTools>,
@@ -751,6 +752,7 @@ pub type RelayAssistObserver = Arc<dyn Fn(std::net::SocketAddr, crate::relay::Pe
 
 #[derive(Default)]
 pub struct HostConnections {
+    pub report: crate::connection_report::ConnectionReport,
     pub relay_assist: Option<RelayAssistObserver>,
     pub auxiliary: Option<Accepted>,
     pub deny_control: bool,
@@ -911,7 +913,8 @@ async fn run_session<P: HostPlatform>(
         stopped: false,
         frames: None,
         window: Arc::new(Mutex::new(FrameWindow::new(Gate::Open))),
-        media: HostMedia::default(),
+        media: HostMedia::with_report(connections.report.clone()),
+        report: connections.report,
         media_prepared: false,
         cursor: HostCursor { id: Uuid::new_v4(), epoch: 0, revision: 0, sequence: 0, samples: None, previous: None },
         recover_after: Instant::now(),
@@ -1044,6 +1047,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         Ok(())
                     }
                     Some(PeerEvent::RoundTrip(milliseconds)) => {
+                        self.report.round_trip(milliseconds);
                         self.round_trips.record_control(Instant::now(), milliseconds);
                         self.sync_gate();
                         events(HostEvent::RoundTrip(milliseconds)); Ok(())
@@ -1231,6 +1235,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         self.capabilities = SessionCapabilities::host(advertised, &local);
         self.peer.send(&hello)?;
+        self.report.connected(initial, width.into(), height.into(), None);
         Ok(initial)
     }
 
@@ -1274,6 +1279,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.sync_gate();
         self.finish_preparation()?;
         let state = self.state.expect("capture state was installed before media preparation");
+        self.report.video(state, self.video_codec);
         events(HostEvent::Streaming(state));
         Ok(state)
     }
@@ -1366,8 +1372,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Err(_) => self.interrupt_datagram_stream()?,
                 }
             }
-            HostFrame::Dropped => {}
+            HostFrame::Dropped => {
+                self.sync_gate();
+                return Ok(());
+            }
         }
+        self.report.first_frame();
         self.sync_gate();
         Ok(())
     }
@@ -1449,7 +1459,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let (Some(observer), Some(peer), Some(secret)) =
                     (&self.peer_assist_observer, self.datagrams.authenticated_peer(), self.datagrams.peer_assist_secret())
                 {
-                    observer(peer, self.datagrams.peer_control.grant(secret));
+                    observer(peer, self.datagrams.peer_control.grant(secret).with_report(&self.report));
                 }
                 let update = self.media.set_udp_verified(true);
                 self.apply_media_update(update)?;
@@ -1761,6 +1771,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.canvas_lost = false;
                 self.canvas_transition = state.canvas_generation.is_some() && self.media.has_stream();
                 self.cursor.previous = None;
+                self.report.video(state, self.video_codec);
                 events(HostEvent::Streaming(state));
                 Ok(None)
             }
@@ -2746,6 +2757,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     if let Some(frames) = &mut self.udp_frames {
                         frames.set_bitrate(requested.megabits, Instant::now());
                     }
+                    self.report.video(state, self.video_codec);
                     events(HostEvent::Streaming(state));
                     return self.peer.send(&Message::json(MessageKind::StreamSettingsResult, &reply(state, self.video_codec, None, false))?);
                 }

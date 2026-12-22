@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 #[derive(Default, Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Round {
+pub(crate) struct Round {
     pub targets: u32,
     #[serde(rename = "targetsIPv6")]
     pub targets_ipv6: u32,
@@ -63,7 +63,7 @@ pub struct RelayPeerObservation {
     pub status_only: bool,
     pub reason: u8,
     #[serde(flatten)]
-    round: Round,
+    pub(crate) round: Round,
 }
 
 pub type PeerObserver = Arc<dyn Fn(RelayPeerObservation) + Send + Sync>;
@@ -78,6 +78,7 @@ impl Monitor {
 }
 
 pub(super) struct Reporter {
+    pub report: crate::connection_report::ConnectionReport,
     trace: u32,
     side: u8,
     monitor: Monitor,
@@ -92,7 +93,7 @@ impl Reporter {
         hash.update(b"QuietDesk peer trace v1/");
         hash.update(&id);
         let trace = (u32::from_be_bytes(hash.finish()[..4].try_into().unwrap()) & i32::MAX as u32).max(1);
-        Self { trace, side, monitor: Monitor::default(), state: RelayPeerPathState::Relay, waiting_since: None, sent: 0 }
+        Self { report: Default::default(), trace, side, monitor: Monitor::default(), state: RelayPeerPathState::Relay, waiting_since: None, sent: 0 }
     }
 
     fn emit(&self, reason: Reason, round: Option<Round>) {
@@ -103,6 +104,7 @@ impl Reporter {
             reason: reason as u8,
             round: round.unwrap_or_default(),
         };
+        self.report.probe(entry, matches!(self.state, RelayPeerPathState::Direct(_)));
         log::info!("peer side={} {entry:?}", self.side);
         let handler = self.monitor.0.lock().unwrap().clone();
         if let Some(handler) = handler {

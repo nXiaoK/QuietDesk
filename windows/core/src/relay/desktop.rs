@@ -79,24 +79,30 @@ impl DesktopCandidates {
     }
 
     pub fn grant(&self, secret: [u8; 32]) -> PeerGrant {
-        PeerGrant { secret, channel: self.channel.as_ref().map(Arc::downgrade).unwrap_or_default() }
+        PeerGrant { secret, report: Default::default(), channel: self.channel.as_ref().map(Arc::downgrade).unwrap_or_default() }
     }
 }
 
 /// Opaque authorization for one verified desktop. Never serialize this value.
 #[derive(Clone)]
 pub struct PeerGrant {
+    pub(crate) report: crate::connection_report::ConnectionReport,
     pub(crate) secret: [u8; 32],
     channel: Weak<Channel>,
 }
 
 impl From<[u8; 32]> for PeerGrant {
     fn from(secret: [u8; 32]) -> Self {
-        Self { secret, channel: Weak::new() }
+        Self { secret, report: Default::default(), channel: Weak::new() }
     }
 }
 
 impl PeerGrant {
+    pub(crate) fn with_report(mut self, report: &crate::connection_report::ConnectionReport) -> Self {
+        self.report = report.clone();
+        self
+    }
+
     pub(crate) fn subscribe(&self, lease: [u8; 16]) -> Option<Subscription> {
         let channel = self.channel.upgrade()?;
         let mut remote = channel.remote.subscribe();

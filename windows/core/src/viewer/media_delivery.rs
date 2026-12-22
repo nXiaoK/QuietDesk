@@ -41,7 +41,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 if let Some(secret) = self.datagrams.peer_assist_secret() {
                     if let Some(bridge) = self.platform.relay_bridge() {
-                        bridge.authorize(self.datagrams.peer_control.grant(secret));
+                        bridge.authorize(self.datagrams.peer_control.grant(secret).with_report(&self.report));
                     } else {
                         self.platform.datagram_authenticated(secret);
                     }
@@ -201,6 +201,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 media.record_retry(cause, failed_probe, delay);
             }
             for observation in media.observations() {
+                self.report.media(observation);
                 self.platform.media_path_observation(&observation);
             }
         }
@@ -221,6 +222,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             let fallback = self.selection(self.desired)?;
             return self.send_selection(fallback, false);
         }
+        self.report.first_frame();
         if let Some(media) = &mut self.media {
             let events = media.decoded(receipt)?;
             return self.apply_media_events(events);

@@ -167,6 +167,9 @@ impl DatagramLease {
             return false;
         }
         let desktop = grant.subscribe(self.id);
+        // Only the selected desktop that authenticated this DTLS peer can
+        // consume its diagnostics. Keep the existing UI observer independent.
+        self.reporter.report = grant.report.clone();
         self.reporter.authorized(self.support.enabled || desktop.is_some(), Instant::now());
         if !self.support.enabled && desktop.is_none() {
             return false;

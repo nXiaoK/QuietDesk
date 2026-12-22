@@ -429,6 +429,7 @@ struct SettingsRequest {
 }
 
 struct ViewerSession<'a, P: ViewerPlatform> {
+    report: crate::connection_report::ConnectionReport,
     capabilities: SessionCapabilities,
     gamepad_access: Option<u64>,
     control_requested: bool,
@@ -523,9 +524,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     attempt: Attempt,
     mut acknowledgements: mpsc::UnboundedReceiver<DecodeReceipt>,
 ) -> ViewerEnd {
-    let Attempt { quality, video_scenario, confirm_quality, mut commands, progress, auxiliary, datagram } = attempt;
+    let Attempt { report, quality, video_scenario, confirm_quality, mut commands, progress, auxiliary, datagram } = attempt;
     let display_window = platform.display_window();
     let mut session = ViewerSession {
+        report,
         capabilities: SessionCapabilities::viewer(false, &[]),
         gamepad_access: None,
         control_requested: false,
@@ -670,6 +672,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                     if let Some(quality) = &mut session.adaptive {
                         quality.control_round_trip(milliseconds, Instant::now());
                     }
+                    session.report.round_trip(milliseconds);
                     session.platform.event(ViewerEvent::RoundTrip(milliseconds)); Ok(())
                 }
                 Some(PeerEvent::AssistanceInput(..)) => Err(DeskError::invalid("会话输入角色无效")),
@@ -1152,6 +1155,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
                 self.stream = Some(result.state);
+                self.report.video(result.state, self.applied_codec);
                 self.sync_collaboration();
                 if result.error.is_some() && self.pending_cursor.is_some_and(|(id, _)| Some(id) == request.cursor_request_id) {
                     // The host declined the initial settings without confirming the cursor mode.
@@ -1396,6 +1400,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             (self.desired, self.scenario) = self.platform.confirmed_quality_for_host(hello.device_id, self.desired, self.scenario);
             self.confirmed_quality = (self.desired, self.scenario);
         }
+        let (width, height) = if application_only { (0, 0) } else { (hello.width, hello.height) };
+        self.report.connected(hello.settings, width, height, hello.host_platform.as_deref());
         self.platform.event(ViewerEvent::Connected {
             application_only,
             remote_audio: self.audio.supported,

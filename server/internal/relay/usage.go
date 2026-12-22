@@ -179,6 +179,7 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 		state := Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining,
 			SlotsUsed: beat.SlotsUsed, SlotCapacity: beat.SlotCapacity, SlotRejections: beat.SlotRejections, PendingTunnels: beat.PendingTunnels,
 			ForwardedDatagramBytes: beat.ForwardedDatagramBytes, RateLimitedDatagrams: beat.RateLimitedDatagrams,
+			UDPHealth:    beat.UDPHealth,
 			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus, UpdateDetail: beat.UpdateDetail,
 			ProxyRoute: beat.ProxyRoute, ProxyIssue: beat.ProxyIssue}
 		raw, err := json.Marshal(state)

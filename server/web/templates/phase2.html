@@ -97,6 +97,11 @@
           {{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}
           {{if and .BeatFresh .Beat.SlotCapacity}}<small>连接名额 {{.Beat.SlotsUsed}} / {{.Beat.SlotCapacity}} · 待接通 {{.Beat.PendingTunnels}}</small>
           <small>本次启动以来，满载拒绝 {{.Beat.SlotRejections}} 次，UDP 转发 {{.Beat.ForwardedDatagramBytes}} 字节，限速丢弃 {{.Beat.RateLimitedDatagrams}} 包</small>{{end}}
+          {{if .BeatFresh}}{{with .Beat.UDPHealth}}
+          <small>主 UDP 接收循环 {{.Readers}} 个 · 辅助端口{{if .ProbeReader}}接收中{{else}}未监听{{end}} · 累计读取错误 {{.ReadErrors}} 次，写入错误 {{.WriteErrors}} 次</small>
+          {{if .LastForward}}<small>节点上次转发 UDP · {{formatTime .LastForward}}</small>{{end}}
+          {{with .Recent}}<small>节点最近 {{.Seconds}} 秒内，UDP 转发 {{.Bytes}} 字节，限速丢弃 {{.Limited}} 包，读取错误 {{.ReadErrors}} 次，写入错误 {{.WriteErrors}} 次</small>{{end}}
+          {{end}}{{end}}
           {{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
           {{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}
         </div>

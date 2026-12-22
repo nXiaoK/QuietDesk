@@ -40,21 +40,22 @@ type UsageRecord struct {
 // Heartbeat is the node's own account of its load, sent with the usage key to HeartbeatPath.
 // Account servers without that route answer 404 and keep relying on their outbound probe.
 type Heartbeat struct {
-	SlotsUsed              int    `json:"slotsUsed,omitempty"`
-	SlotCapacity           int    `json:"slotCapacity,omitempty"`
-	SlotRejections         uint64 `json:"slotRejections,omitempty"`
-	PendingTunnels         int    `json:"pendingTunnels,omitempty"`
-	ForwardedDatagramBytes uint64 `json:"forwardedDatagramBytes,omitempty"`
-	RateLimitedDatagrams   uint64 `json:"rateLimitedDatagrams,omitempty"`
-	Version                int    `json:"v"`
-	Boot                   string `json:"boot"`
-	Devices                int    `json:"devices"`
-	Tunnels                int    `json:"tunnels"`
-	Draining               bool   `json:"draining,omitempty"`
-	RelayVersion           string `json:"relayVersion,omitempty"`
-	Platform               string `json:"platform,omitempty"`
-	ManagedUpdate          bool   `json:"managedUpdate,omitempty"`
-	UpdateStatus           string `json:"updateStatus,omitempty"`
+	SlotsUsed              int           `json:"slotsUsed,omitempty"`
+	SlotCapacity           int           `json:"slotCapacity,omitempty"`
+	SlotRejections         uint64        `json:"slotRejections,omitempty"`
+	PendingTunnels         int           `json:"pendingTunnels,omitempty"`
+	ForwardedDatagramBytes uint64        `json:"forwardedDatagramBytes,omitempty"`
+	RateLimitedDatagrams   uint64        `json:"rateLimitedDatagrams,omitempty"`
+	UDPHealth              *UDPHeartbeat `json:"udpHealth,omitempty"`
+	Version                int           `json:"v"`
+	Boot                   string        `json:"boot"`
+	Devices                int           `json:"devices"`
+	Tunnels                int           `json:"tunnels"`
+	Draining               bool          `json:"draining,omitempty"`
+	RelayVersion           string        `json:"relayVersion,omitempty"`
+	Platform               string        `json:"platform,omitempty"`
+	ManagedUpdate          bool          `json:"managedUpdate,omitempty"`
+	UpdateStatus           string        `json:"updateStatus,omitempty"`
 	// UpdateDetail is the node's reason for a failed status, shown to the administrator only.
 	UpdateDetail string `json:"updateDetail,omitempty"`
 	// Non-empty only on nodes supporting manager-provided proxy changes.
@@ -71,13 +72,18 @@ type HeartbeatReply struct {
 
 const heartbeatMaxCount = 1 << 20
 
+const heartbeatMaxBytes = 1024
+
 func DecodeHeartbeat(body []byte) (Heartbeat, error) {
 	var beat Heartbeat
-	if len(body) > 1024 || json.Unmarshal(body, &beat) != nil || beat.Version != 1 || !ValidUsageID(beat.Boot) ||
+	if len(body) > heartbeatMaxBytes || json.Unmarshal(body, &beat) != nil || beat.Version != 1 || !ValidUsageID(beat.Boot) ||
 		len(beat.RelayVersion) > 64 || len(beat.Platform) > 48 || len(beat.UpdateStatus) > 48 || len(beat.UpdateDetail) > 160 ||
 		beat.SlotCapacity < 0 || beat.SlotCapacity > 65536 || beat.SlotsUsed < 0 || beat.SlotsUsed > beat.SlotCapacity ||
 		beat.PendingTunnels < 0 || beat.PendingTunnels > heartbeatMaxCount ||
 		beat.Devices < 0 || beat.Devices > heartbeatMaxCount || beat.Tunnels < 0 || beat.Tunnels > heartbeatMaxCount {
+		return Heartbeat{}, ErrUsageFormat
+	}
+	if beat.UDPHealth != nil && !beat.UDPHealth.valid(beat) {
 		return Heartbeat{}, ErrUsageFormat
 	}
 	if beat.ProxyRoute != "" && beat.ProxyRoute != "direct" {

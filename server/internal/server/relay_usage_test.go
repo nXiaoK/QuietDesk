@@ -315,7 +315,9 @@ func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {
 	}
 
 	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, SlotsUsed: 101, SlotCapacity: 100}, reportNonce(t), keys["ra"], http.StatusBadRequest)
-	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, SlotsUsed: 99, SlotCapacity: 100, SlotRejections: 12, PendingTunnels: 4, RateLimitedDatagrams: 5, ForwardedDatagramBytes: 900}, reportNonce(t), keys["ra"], http.StatusOK)
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, SlotsUsed: 99, SlotCapacity: 100, SlotRejections: 12, PendingTunnels: 4, RateLimitedDatagrams: 5, ForwardedDatagramBytes: 900,
+		UDPHealth: &protocol.UDPHeartbeat{Readers: 2, ProbeReader: true, ReadErrors: 4, LastForward: f.clock().Unix(),
+			Recent: &protocol.UDPInterval{Seconds: 30, Bytes: 600, Limited: 2, ReadErrors: 1}}}, reportNonce(t), keys["ra"], http.StatusOK)
 	if first, _ := share(); first >= 50 {
 		t.Fatalf("near-capacity node received %d new hosts", first)
 	}
@@ -323,7 +325,17 @@ func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {
 		n.Beat.PendingTunnels != 4 || n.Beat.RateLimitedDatagrams != 5 || n.Beat.ForwardedDatagramBytes != 900 {
 		t.Fatal("registered route or usage metrics lost")
 	}
+	operator := phaseBrowser(f, phaseAccount(t, f, "metrics-operator", "superadmin"))
+	page := operator.get("/admin/relays", http.StatusOK).body
+	if !strings.Contains(page, "主 UDP 接收循环 2 个") || !strings.Contains(page, "最近 30 秒内，UDP 转发 600 字节，限速丢弃 2 包") {
+		t.Fatal("fresh UDP health absent from relay management")
+	}
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, UDPHealth: &protocol.UDPHeartbeat{
+		Recent: &protocol.UDPInterval{Seconds: 1, Limited: 1}}}, reportNonce(t), keys["ra"], http.StatusBadRequest)
 	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot}, reportNonce(t), keys["ra"], http.StatusOK)
+	if strings.Contains(operator.get("/admin/relays", http.StatusOK).body, "主 UDP 接收循环 2 个") {
+		t.Fatal("legacy heartbeat retained stale UDP metrics")
+	}
 
 	busy := protocol.Heartbeat{Version: 1, Boot: boot, Devices: 400, Tunnels: 240}
 	postHeartbeat(t, f, "ra", label, busy, reportNonce(t), keys["rb"], http.StatusUnauthorized)

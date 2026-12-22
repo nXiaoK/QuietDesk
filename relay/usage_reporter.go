@@ -24,6 +24,7 @@ type usageReporter struct {
 	updates       *NodeUpdates
 	proxy         managementProxy
 	lastHeartbeat atomic.Int64
+	lastUDP       atomic.Pointer[udpSample]
 }
 
 func newUsageReporter(cfg Config) (*usageReporter, error) {
@@ -134,9 +135,14 @@ func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draini
 		beat.UpdateStatus, beat.UpdateDetail = r.updates.report()
 	}
 	beat.ProxyRoute, beat.ProxyIssue = ProxyRouteID(r.proxy.state.Address), r.proxy.issue
+	sample := udpSample{at: time.Now(), load: load}
+	if !draining {
+		beat.UDPHealth = sample.healthSince(r.lastUDP.Load())
+	}
 	target := strings.TrimSuffix(r.url, UsagePath) + HeartbeatPath
 	reply, err := r.post(ctx, r.client, target, heartbeatMACLabel, beat, MaxRelayManifestBytes+1024)
 	if err == nil && !draining {
+		r.lastUDP.Store(&sample)
 		if reply.ManagementProxy != nil {
 			r.applyProxy(ctx, target, beat, &reply)
 		}
@@ -154,6 +160,12 @@ func (r *usageReporter) send(ctx context.Context, report UsageReport) error {
 
 func (r *usageReporter) signedPost(ctx context.Context, target, label string, payload any) (*http.Request, error) {
 	body, err := json.Marshal(payload)
+	// Proxy trials can add fields after the first send. Drop only this optional
+	// extension before signing if it would exceed an old manager's body limit.
+	if beat, ok := payload.(Heartbeat); ok && beat.UDPHealth != nil && len(body) > heartbeatMaxBytes {
+		beat.UDPHealth = nil
+		body, err = json.Marshal(beat)
+	}
 	if err != nil {
 		return nil, err
 	}

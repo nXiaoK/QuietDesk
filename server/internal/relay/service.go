@@ -52,23 +52,24 @@ type Health struct {
 
 // Beat is the last load a node reported about itself.
 type Beat struct {
-	SlotsUsed              int    `json:"slotsUsed,omitempty"`
-	SlotCapacity           int    `json:"slotCapacity,omitempty"`
-	SlotRejections         uint64 `json:"slotRejections,omitempty"`
-	PendingTunnels         int    `json:"pendingTunnels,omitempty"`
-	ForwardedDatagramBytes uint64 `json:"forwardedDatagramBytes,omitempty"`
-	RateLimitedDatagrams   uint64 `json:"rateLimitedDatagrams,omitempty"`
-	At                     int64  `json:"at,omitempty"`
-	Devices                int    `json:"devices,omitempty"`
-	Tunnels                int    `json:"tunnels,omitempty"`
-	Draining               bool   `json:"draining,omitempty"`
-	RelayVersion           string `json:"relayVersion,omitempty"`
-	Platform               string `json:"platform,omitempty"`
-	ManagedUpdate          bool   `json:"managedUpdate,omitempty"`
-	UpdateStatus           string `json:"updateStatus,omitempty"`
-	UpdateDetail           string `json:"updateDetail,omitempty"`
-	ProxyRoute             string `json:"proxyRoute,omitempty"`
-	ProxyIssue             string `json:"proxyIssue,omitempty"`
+	SlotsUsed              int                    `json:"slotsUsed,omitempty"`
+	SlotCapacity           int                    `json:"slotCapacity,omitempty"`
+	SlotRejections         uint64                 `json:"slotRejections,omitempty"`
+	PendingTunnels         int                    `json:"pendingTunnels,omitempty"`
+	ForwardedDatagramBytes uint64                 `json:"forwardedDatagramBytes,omitempty"`
+	RateLimitedDatagrams   uint64                 `json:"rateLimitedDatagrams,omitempty"`
+	UDPHealth              *protocol.UDPHeartbeat `json:"udpHealth,omitempty"`
+	At                     int64                  `json:"at,omitempty"`
+	Devices                int                    `json:"devices,omitempty"`
+	Tunnels                int                    `json:"tunnels,omitempty"`
+	Draining               bool                   `json:"draining,omitempty"`
+	RelayVersion           string                 `json:"relayVersion,omitempty"`
+	Platform               string                 `json:"platform,omitempty"`
+	ManagedUpdate          bool                   `json:"managedUpdate,omitempty"`
+	UpdateStatus           string                 `json:"updateStatus,omitempty"`
+	UpdateDetail           string                 `json:"updateDetail,omitempty"`
+	ProxyRoute             string                 `json:"proxyRoute,omitempty"`
+	ProxyIssue             string                 `json:"proxyIssue,omitempty"`
 }
 
 func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }

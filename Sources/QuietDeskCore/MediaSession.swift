@@ -84,6 +84,8 @@ public final class MediaSession: @unchecked Sendable {
     /// A relay bridge counts its opaque DTLS payload on a different boundary.
     public var onDatagramChannelTraffic: ((Bool, UInt64, UInt64) -> Void)?
     public var onFrameSent: (() -> Void)?
+    /// Host only. Legacy video messages bypass the media negotiation and have no path commit.
+    public var onFirstLegacyFrameSent: (() -> Void)?
     public var onReliableData: ((Message) -> Void)?
     public var onCursorPosition: ((CursorPosition) -> Void)?
     public var onInteractiveInput: ((RemoteInput) -> Void)?
@@ -1925,8 +1927,14 @@ public final class MediaSession: @unchecked Sendable {
             // Never use legacy unbound video when a selection and its display binding are required.
             if applicationOnly { onAcknowledged?(packet.sequence); return }
             if !negotiated, packet.sps.isEmpty { noteVideoSendBacklog() }
-            do { control.send(Message(.video, try packet.encode())); onFrameSent?() }
-            catch { control.close(error.localizedDescription) }
+            do {
+                control.send(Message(.video, try packet.encode()))
+                if let notify = onFirstLegacyFrameSent {
+                    onFirstLegacyFrameSent = nil
+                    notify()
+                }
+                onFrameSent?()
+            } catch { control.close(error.localizedDescription) }
             return
         }
         if let pending = transaction, pending.stage != .producing { onAcknowledged?(packet.sequence); return }

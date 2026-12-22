@@ -103,6 +103,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let reportResumeFrame = DispatchSemaphore(value: 0), reportTailFrame = DispatchSemaphore(value: 0)
     let reportPongSeen = DispatchSemaphore(value: 0)
     let hostTrace = Box<[MediaPathDiagnostic]>([])
+    let legacyNotices = Box(0)
     let viewerTrace = Box<[MediaPathDiagnostic]>([])
     let pathSwitches=Box<[(String,MediaSwitchCause)]>([])
     let overlapSent=Box(false)
@@ -147,6 +148,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 hostControl.update{$0=peer}
                 hostSession.update{$0=session}
                 session.diagnostics=diagnostics
+                session.onFirstLegacyFrameSent = { legacyNotices.update { $0 += 1 } }
                 if patchHost {
                     session.onScrollPatchesNegotiated = { patchesAgreed.update { $0 = true } }
                 }
@@ -412,6 +414,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         }
         try wait(committed,"Legacy video froze after pause and resume")
         try require(prepared.get()==0 && decoded.get().count==3,"Legacy path invoked media recovery or lost frames")
+        try require(legacyNotices.get() == 1, "Legacy video must emit a single first-send notice")
         try require(resumeResultSeen.get() && errors.get().isEmpty, "Legacy resume order failed: \(errors.get())")
         return
     }

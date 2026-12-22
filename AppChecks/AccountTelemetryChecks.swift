@@ -129,6 +129,23 @@ private struct AccountTelemetryChecks {
             precondition(data.count < 48 * 1024 && !text.contains("private") && !text.contains("test"))
             precondition(!text.contains(owner.uuidString.lowercased()) && !text.contains(device.uuidString.lowercased()))
         }
+        for (route, expected) in [(DiagnosticRoute.Control.direct, "directCompatibleTCP"),
+                                  (.relay, "relayCompatibleTCP"), (.tailnet, "tailnetCompatibleTCP")] {
+            let legacyHost = ConnectionReportRecorder(enabled, through: sink, role: .host, entry: .incoming)!
+            legacyHost.connected(hello: hello, control: route)
+            legacyHost.legacyFrameSent()
+            legacyHost.firstFrame()
+            await legacyHost.finish(.remote)?.value
+            let data = await sink.payloads.last!
+            let end = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+            precondition(end["mediaRoute"] as? String == expected && end["firstFrameMs"] != nil)
+            precondition((end["mediaTransitions"] as? [Any])?.isEmpty == true)
+        }
+        let assist = ConnectionReportRecorder(enabled, through: sink, role: .host, entry: .assist)!
+        assist.connected(control: .relay)
+        await assist.finish(.local)?.value
+        let last = try JSONSerialization.jsonObject(with: await sink.payloads.last!) as! [String: Any]
+        precondition(last["mediaRoute"] as? String == "relayCompatibleTCP" && last["firstFrameMs"] == nil)
         print("PASS independent consent, per-connection lifetime, concurrent roles, bounded events and privacy")
     }
 }

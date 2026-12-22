@@ -112,6 +112,8 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
             guard report.connectedMs == nil else { return }
             report.connectedMs = elapsed
             report.result = "connected"
+            // Temporary assistance uses one relay stream, without a separate media handshake.
+            if report.entry == .assist && control == .relay { report.mediaRoute = .relayCompatibleTCP }
             submit()
         }
     }
@@ -150,6 +152,16 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
             report.codec = export.codec
             report.width = Self.bounded(export.width, 65_536)
             report.height = Self.bounded(export.height, 65_536)
+        }
+    }
+
+    public func legacyFrameSent() {
+        lock.withLock {
+            guard report.role == .host, report.reason == nil, !committedVideo,
+                  let control = report.controlRoute, control != .unavailable else { return }
+            report.mediaRoute = MediaSession.DiagnosticVideoPath.committed(.shared, relayedUDP: false)
+                .diagnosticMedia(relayControl: control == .relay, directPeer: false, tailnet: control == .tailnet)
+            scheduleCheckpoint()
         }
     }
 

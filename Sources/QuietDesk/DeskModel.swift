@@ -4563,6 +4563,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         media.onBytes = { channel.recordBytes($0) }
                         media.onFrameSent = { channel.recordFrame(onFirst: report?.firstFrame) }
+                        media.onFirstLegacyFrameSent = report?.legacyFrameSent
                         media.onPathDiagnostic = { [weak self, weak host, relayed = host.usesRelayControl] event in
                             report?.recordMediaPath(event)
                             DiagnosticLog.shared.recordMediaPath(event, role: .host, relayControl: relayed)

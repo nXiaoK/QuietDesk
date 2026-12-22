@@ -158,6 +158,7 @@ IGNORED_EXACT_FILES = frozenset({
     "scripts/select-macos-runners.py",
     "scripts/mobile-account-fixture.sh",
     "scripts/check-update-tool.py",
+    "scripts/check-relay-peer-interop.py",
     "scripts/check-windows-account-interop.py",
     "scripts/run-windows-account-failover-check.sh",
     "scripts/analyze-performance.py",

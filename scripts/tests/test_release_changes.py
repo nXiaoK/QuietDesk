@@ -184,6 +184,7 @@ class PathClassificationTests(unittest.TestCase):
             "AppChecks/AppChecks.swift",
             "scripts/tests/test_version.py",
             "scripts/run-video-checks.sh",
+            "scripts/check-relay-peer-interop.py",
             "scripts/run-windows-account-failover-check.sh",
             "scripts/locate-windows-panic.py",
             "scripts/run-quality-preset-media-checks.py",

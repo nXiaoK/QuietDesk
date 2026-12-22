@@ -17,10 +17,10 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 if [[ "${1:-}" == "--capabilities-only" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core --test wire_registry)
     (cd windows && cargo test --locked -p quietdesk-core --test loopback an_unknown_capability)
-elif [[ "${1:-}" != "--account-only" && "${1:-}" != "--idconnect-only" ]]; then
+elif [[ "${1:-}" != "--account-only" && "${1:-}" != "--idconnect-only" && "${1:-}" != "--peers-only" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core -p quietdesk-probe)
 fi
-(cd windows && cargo build --locked -p quietdesk-probe)
+if [[ "${1:-}" != "--peers-only" ]]; then (cd windows && cargo build --locked -p quietdesk-probe); fi
 if [[ "${1:-}" == "--rust-only" ]]; then exit 0; fi
 
 swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-path "$check_root/cache" \
@@ -28,6 +28,14 @@ swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-
 "${swift_build[@]}" --target QuietDeskCore
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
+if [[ $# -eq 0 || "${1:-}" == "--peers-only" ]]; then
+    (cd windows && cargo build --locked -p quietdesk-core --example relay_peer)
+    swiftc -target "$(uname -m)-apple-macosx14.0" \
+        -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+        "${core_objects[@]}" AppChecks/RelayPeerDriver.swift -o "$build_directory/RelayPeerDriver"
+    python3 scripts/check-relay-peer-interop.py "$build_directory/RelayPeerDriver" "$CARGO_TARGET_DIR/debug/examples/relay_peer"
+    if [[ "${1:-}" == "--peers-only" ]]; then exit 0; fi
+fi
 if [[ $# -eq 0 ]]; then
     file_fixture="$build_directory/WindowsFileCenterInterop"
     swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \

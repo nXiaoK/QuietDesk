@@ -108,6 +108,8 @@ struct MediaEvent {
     #[serde(rename = "relayedUDP")]
     relayed_udp: bool,
     direct_peer: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    picture: Option<Picture>,
     #[serde(flatten)]
     observation: MediaPathObservation,
 }
@@ -121,6 +123,16 @@ struct Probe {
     status_only: bool,
     #[serde(flatten)]
     round: ProbeRound,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Picture {
+    codec: Option<VideoCodec>,
+    width: Option<i64>,
+    height: Option<i64>,
+    fps: Option<i64>,
+    video_kbps: Option<i64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -140,11 +152,8 @@ struct Report {
     control_route: Option<Control>,
     media_route: Option<&'static str>,
     peer_platform: Option<&'static str>,
-    codec: Option<VideoCodec>,
-    width: Option<i64>,
-    height: Option<i64>,
-    fps: Option<i64>,
-    video_kbps: Option<i64>,
+    #[serde(flatten)]
+    picture: Option<Picture>,
     dropped_media: u32,
     dropped_peer: u32,
     media_transitions: VecDeque<MediaEvent>,
@@ -158,11 +167,13 @@ impl Report {
     }
 
     fn video(&mut self, settings: StreamSettings, width: i64, height: i64, codec: VideoCodec) {
-        self.codec = (codec != VideoCodec::Unknown).then_some(codec);
-        self.width = (1..=65_536).contains(&width).then_some(width);
-        self.height = (1..=65_536).contains(&height).then_some(height);
-        self.fps = (1..=1000).contains(&settings.frames_per_second).then_some(settings.frames_per_second);
-        self.video_kbps = settings.megabits.checked_mul(1000).filter(|kbps| (1..=10_000_000).contains(kbps));
+        self.picture = Some(Picture {
+            codec: (codec != VideoCodec::Unknown).then_some(codec),
+            width: (1..=65_536).contains(&width).then_some(width),
+            height: (1..=65_536).contains(&height).then_some(height),
+            fps: (1..=1000).contains(&settings.frames_per_second).then_some(settings.frames_per_second),
+            video_kbps: settings.megabits.checked_mul(1000).filter(|kbps| (1..=10_000_000).contains(kbps)),
+        });
     }
 }
 
@@ -206,7 +217,8 @@ impl State {
             report.media_transitions.pop_front();
             report.dropped_media = report.dropped_media.saturating_add(1);
         }
-        report.media_transitions.push_back(MediaEvent { at_ms, relayed_udp, direct_peer, observation });
+        let picture = if observation.is_disruption() { report.picture } else { None };
+        report.media_transitions.push_back(MediaEvent { at_ms, relayed_udp, direct_peer, picture, observation });
     }
 }
 
@@ -258,11 +270,7 @@ impl ConnectionAttempt {
             control_route: None,
             media_route: None,
             peer_platform: None,
-            codec: None,
-            width: None,
-            height: None,
-            fps: None,
-            video_kbps: None,
+            picture: None,
             dropped_peer: 0,
             dropped_media: 0,
             media_transitions: VecDeque::new(),
@@ -502,6 +510,37 @@ mod tests {
         assert_eq!(end["droppedPeer"], 39);
         assert!(!end.to_string().contains("private"));
         assert!(end.to_string().len() < 48 * 1024);
+    }
+
+    #[tokio::test]
+    async fn disruptions_keep_the_picture_before_adaptation() {
+        let kernel = Arc::new(Fixture::default());
+        let attempt = ConnectionAttempt::start(kernel.clone(), &"a".repeat(32), Role::Viewer, Entry::Id);
+        let active = attempt.select(Control::Relay);
+        active.connected(StreamSettings { longest_edge: 1920, frames_per_second: 60, megabits: 10 }, 1920, 1080, None);
+        let stall = MediaPathObservation { connection_id: 42, phase: 1, path: 1, cause: Some(crate::media::cause::MEDIA_TIMEOUT), ..Default::default() };
+        active.media(stall);
+        active.video(
+            crate::messages::VideoStreamState {
+                settings: StreamSettings { longest_edge: 1280, frames_per_second: 30, megabits: 3 },
+                width: 1280,
+                height: 720,
+                canvas_generation: None,
+                canvas_binding: None,
+            },
+            VideoCodec::Hevc,
+        );
+        active.media(MediaPathObservation { phase: 2, ..stall });
+        active.media(MediaPathObservation { phase: 6, cause: Some(crate::media::cause::NO_PONG), ..stall });
+        attempt.finish(Reason::Local).await;
+        let records = kernel.0.lock().unwrap();
+        let end = &records.last().unwrap()["report"];
+        let events = end["mediaTransitions"].as_array().unwrap();
+        assert_eq!(events[0]["picture"], json!({"width":1920,"height":1080,"fps":60,"videoKbps":10000,"codec":"h264"}));
+        assert!(events[1].get("picture").is_none());
+        assert_eq!(events[2]["picture"]["videoKbps"], 3000);
+        assert_eq!(end["codec"], "hevc");
+        assert_eq!(end["width"], 1280);
     }
 
     #[tokio::test]

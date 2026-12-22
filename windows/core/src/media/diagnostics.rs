@@ -54,6 +54,12 @@ pub struct MediaPathObservation {
     pub expired_age_ms: Option<u32>,
 }
 
+impl MediaPathObservation {
+    pub(crate) fn is_disruption(self) -> bool {
+        matches!(self.phase, phase::REQUESTED | phase::RETRY_SCHEDULED) && matches!(self.cause, Some(cause::NO_PONG | cause::MEDIA_TIMEOUT | cause::DEGRADED))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Progress {
     pub host_report: crate::connection_report::ConnectionReport,

@@ -185,6 +185,7 @@ class PathClassificationTests(unittest.TestCase):
             "scripts/tests/test_version.py",
             "scripts/run-video-checks.sh",
             "scripts/check-relay-peer-interop.py",
+            "scripts/check-connection-reports.py",
             "scripts/run-windows-account-failover-check.sh",
             "scripts/locate-windows-panic.py",
             "scripts/run-quality-preset-media-checks.py",

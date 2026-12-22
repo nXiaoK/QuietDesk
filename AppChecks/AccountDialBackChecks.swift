@@ -26,6 +26,7 @@ private actor DialBackBridge: AccountKernelBridge {
     let peer: AccountPeerState
     let forward: UInt16
     private(set) var reports: [Data] = []
+    private(set) var ended: [String] = []
     private(set) var operations: [String] = []
 
     init(peer: AccountPeerState, forward: UInt16) { self.peer = peer; self.forward = forward }
@@ -43,6 +44,12 @@ private actor DialBackBridge: AccountKernelBridge {
                       "target": ["uuid": peer.uuid.uuidString, "nid": peer.nid, "name": peer.name, "platform": peer.platform]]
         case "account.line.open": result = ["localPort": Int(forward)]
         case "account.line.close": result = ["ok": true]
+        case "session.end":
+            guard let params = request["params"] as? [String: Any],
+                  let session = params["session"] as? String,
+                  let outcome = params["result"] as? String else { throw Failure.unexpectedRequest }
+            ended.append(session + "-" + outcome)
+            result = ["ok": true]
         case "account.session.report":
             guard let params = request["params"] else { throw Failure.unexpectedRequest }
             reports.append(try JSONSerialization.data(withJSONObject: params))
@@ -368,5 +375,39 @@ private struct AccountDialBackChecks {
             try await eventually("A saved or typed ID left a link behind") { viewerHub.linkCount == 0 && host.hub.linkCount == 0 }
         }
         print("PASS same-account typed IDs and saved records both dial back")
+
+        let settlement = DialBackBridge(peer: capable, forward: host.localPort)
+        let viewer = AccountViewerAttempt(target(capable), secret: "once", bridge: settlement)
+        try require(viewer.takeSecret() == "once" && viewer.takeSecret() == nil, "Reused login secret")
+        func route(_ session: String?, address: String = "127.0.0.1") -> AccountRouteRunner.Resolved {
+            let lease = AccountRouteLease(host: address, port: host.localPort, route: line,
+                                          bridge: settlement, localPort: host.localPort)
+            return .init(lease: lease, cache: cache(capable), reusedCredential: false,
+                         session: session, selectionReason: .accountPlan)
+        }
+        let invalid = route("invalid", address: "")
+        do {
+            _ = try viewer.trafficEndpoint(for: invalid)
+            throw DialBackCheckFailure("Invalid route became active")
+        } catch is DeskError {}
+        try require(invalid.lease.forwardPort == nil, "Invalid route retained a forward")
+        viewer.discard(route("stale"))
+        let valid = route("current")
+        viewer.adopt(valid, snapshot: nil, baseline: nil)
+        try require(viewer.lease === valid.lease && viewer.serviceSession == "current", "Lost valid lease")
+        viewer.finish(connected: true, current: nil)
+        viewer.finish(connected: false, current: nil)
+        try require(viewer.lease == nil && viewer.serviceSession == nil && viewer.cache != nil,
+                    "Attempt did not preserve its retry credential")
+        viewer.adopt(route(nil), snapshot: nil, baseline: nil)
+        viewer.finish(connected: false, current: nil)
+        try await eventually("Not all viewer leases were settled") {
+            let ops = await settlement.operations
+            return ops.filter { $0 == "account.line.close" }.count == 4 &&
+                ops.filter { $0 == "account.session.report" }.count == 1 && ops.filter { $0 == "session.end" }.count == 3
+        }
+        let ended = await settlement.ended.sorted()
+        try require(ended == ["current-ok", "invalid-failed", "stale-failed"], "Unexpected session results")
+        print("PASS rejected, invalid and active routes close their leases and settle sessions once")
     }
 }

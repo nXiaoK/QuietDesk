@@ -1542,35 +1542,6 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     var idCodeRequested: ((Int) -> Void)?
 
-    @MainActor
-    private final class AccountViewerAttempt {
-        let destination: AccountLaunchTarget
-        var cache: AccountRouteRunner.Cache?
-        var lease: AccountRouteLease?
-        var work: Task<Void, Never>?
-        var switching: Task<Void, Never>?
-        var selectedRelay: AccountRouteRunner.RelaySelection?
-        var restoreRelay: AccountRouteRunner.RelaySelection?
-        var relaySwitchAllowed = false
-        var subscription: AnyCancellable?
-        var startedAt: Date?
-        var trafficBaseline: DiagnosticTrafficBreakdown?
-        var finishedTraffic: DiagnosticTrafficBreakdown?
-        var lastPathProbe: ContinuousClock.Instant?
-        var linePath: String?
-        var reusedCredential = false
-        var requiresProxy = false
-        var allowsPublicDirect = true
-        var allowsReverseDirect = true
-        var serviceSession: String?
-        var secret: String?
-        var label = ""
-
-        init(_ destination: AccountLaunchTarget, secret: String?) {
-            self.destination = destination
-            self.secret = secret
-        }
-    }
     private let screenWallViewer: Bool
     weak var screenWallTile: ScreenWallTile?
     private var accountAttempt: AccountViewerAttempt?
@@ -5831,7 +5802,7 @@ final class DeskModel: ObservableObject, Identifiable {
             reloadSessionEffectsMemory()
             beginConnection(target)
         case .account(let destination):
-            let attempt = AccountViewerAttempt(destination, secret: idSecret)
+            let attempt = AccountViewerAttempt(destination, secret: idSecret, bridge: services.account.bridge)
             let peerID = destination.peer?.uuid
             let originalCutoff = peerID.flatMap { services.account.snapshot?.revocationCutoffs[$0] } ?? 0
             accountAttempt = attempt
@@ -5871,8 +5842,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let runner = AccountRouteRunner(bridge: services.account.bridge)
         let token = generation
         let requested = attempt.destination
-        let secret = attempt.secret
-        attempt.secret = nil
+        let secret = attempt.takeSecret()
         let snapshot = services.account.snapshot
         let trusted = requested.recordID.flatMap { try? TrustedIDHost.load(record: $0) }.flatMap { saved in
             saved.owner == AccountInstallationBinding(snapshot: snapshot) && saved.peer.nid == requested.nid ? saved : nil
@@ -5903,31 +5873,21 @@ final class DeskModel: ObservableObject, Identifiable {
                     })
                 guard !Task.isCancelled, generation == token, accountAttempt === attempt,
                       requested.matches(services.account.snapshot) else {
-                    resolved.lease.close()
-                    if let session = resolved.session {
-                        let bridge = services.account.bridge
-                        Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
-                    }
+                    attempt.discard(resolved)
                     return
                 }
                 if let session = resolved.session, self.services.account.snapshot?.endedSessions?.contains(session) == true {
-                    resolved.lease.close()
-                    let bridge = services.account.bridge
-                    Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
+                    attempt.discard(resolved)
                     let message = "账号会话已结束"
                     stop(reason: message)
                     connectionError = message
                     return
                 }
                 if expireHostUpdateWaitIfNeeded() {
-                    resolved.lease.close()
-                    if let session = resolved.session {
-                        let bridge = services.account.bridge
-                        Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
-                    }
+                    attempt.discard(resolved)
                     return
                 }
-                let endpoint = try accountEndpoint(resolved)
+                let endpoint = try attempt.trafficEndpoint(for: resolved)
                 startAccountPeer(resolved, attempt: attempt, endpoint: endpoint)
             } catch is CancellationError {
                 return
@@ -5964,27 +5924,9 @@ final class DeskModel: ObservableObject, Identifiable {
         return !wasConnected
     }
 
-    private func accountEndpoint(_ resolved: AccountRouteRunner.Resolved) throws -> TrafficEndpoint {
-        // A dial-back link is a loopback port here; count its traffic under the address the host dialled from.
-        if let remote = resolved.lease.reverse?.remoteEndpoint,
-           let endpoint = try? TrafficEndpoint(remoteEndpoint: remote, listeningPort: resolved.lease.route.port) { return endpoint }
-        do { return try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port) }
-        catch { resolved.lease.close(); throw error }
-    }
-
     private func startAccountPeer(_ resolved: AccountRouteRunner.Resolved, attempt: AccountViewerAttempt, endpoint: TrafficEndpoint) {
         let requested = attempt.destination
-        attempt.relaySwitchAllowed = services.account.snapshot?.allowsRelaySwitch(toDevice: resolved.cache.host.uuid) == true
-        attempt.lease = resolved.lease
-        attempt.requiresProxy = AccountRouteRunner.requiresProxy(resolved.lease.route)
-        attempt.lastPathProbe = nil
-        attempt.linePath = nil
-        attempt.cache = resolved.cache
-        attempt.serviceSession = resolved.session
-        attempt.reusedCredential = resolved.reusedCredential
-        attempt.startedAt = Date()
-        attempt.trafficBaseline = connectionDiagnostics?.cumulativeTraffic()
-        attempt.label = AccountRouteRunner.label(resolved.lease, lines: services.account.snapshot?.lines ?? [])
+        attempt.adopt(resolved, snapshot: services.account.snapshot, baseline: connectionDiagnostics?.cumulativeTraffic())
         let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
                             recordID: requested.recordID, trafficEndpoint: endpoint,
                             routeSelectionReason: resolved.selectionReason)
@@ -5999,12 +5941,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     var switchablePlatformNode: String? {
         guard mode == .viewer, connected, !systemSleeping, !viewerInPresentation, !viewerApplications.scoped, !isAwaitingHostUpdateRestart,
-              !screenWallViewer, activeRouteBenchmarkOverride == nil, let attempt = accountAttempt,
-              attempt.serviceSession == nil, attempt.destination.teamDevice == nil, attempt.destination.matches(services.account.snapshot),
-              let cache = attempt.cache, cache.credential.scope == .full,
-              services.account.snapshot?.allowsRelaySwitch(toDevice: cache.host.uuid) == true,
-              let relay = attempt.lease?.route.relay, relay.deviceID == cache.host.uuid else { return nil }
-        return relay.node
+              !screenWallViewer, activeRouteBenchmarkOverride == nil else { return nil }
+        return accountAttempt?.switchableNode(in: services.account.snapshot)
     }
 
     func relayNodeOptions() async throws -> [AccountIDConnection.RelayNode] {
@@ -6057,10 +5995,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     requireProxy: attempt.requiresProxy, allowPublicDirect: false, selectedRelay: selection)
                 guard !Task.isCancelled, generation == token, accountAttempt === attempt, peer === oldPeer,
                       switchablePlatformNode == current else {
-                    resolved.lease.close()
+                    attempt.discard(resolved)
                     return
                 }
-                let endpoint = try accountEndpoint(resolved)
+                let endpoint = try attempt.trafficEndpoint(for: resolved)
                 attempt.switching = nil
                 canvas.releaseControl()
                 generation = UUID()
@@ -12173,29 +12111,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if let attempt = accountAttempt {
             cancelRelaySwitch()
-            attempt.work?.cancel()
-            attempt.work = nil
-            if let lease = attempt.lease, let started = attempt.startedAt {
-                if let id = attempt.serviceSession {
-                    attempt.serviceSession = nil
-                    let bridge = services.account.bridge
-                    let seconds = max(0, Int64(Date().timeIntervalSince(started)))
-                    let result: AccountIDConnection.Result = connected ? .ok : .failed
-                    Task.detached { try? await AccountIDConnection.end(id, result: result, seconds: seconds, through: bridge) }
-                } else {
-                    let traffic = SessionTrafficReport.viewer(baseline: attempt.trafficBaseline,
-                        current: connectionDiagnostics?.cumulativeTraffic(), finished: attempt.finishedTraffic)
-                    AccountRouteRunner(bridge: services.account.bridge).report(target: attempt.destination, route: lease.route,
-                                                                              startedAt: started, success: connected,
-                                                                              traffic: traffic)
-                }
-                lease.close()
-            }
-            attempt.lease = nil
-            attempt.startedAt = nil
-            attempt.trafficBaseline = nil
-            attempt.finishedTraffic = nil
-            attempt.label = ""
+            attempt.finish(connected: connected, current: connectionDiagnostics?.cumulativeTraffic())
         }
         if mode == .viewer, connected, activeRouteBenchmarkOverride == nil {
             let record = currentMappingRecordID

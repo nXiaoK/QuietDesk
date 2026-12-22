@@ -225,7 +225,7 @@ impl DatagramLease {
 
     pub async fn tick(&mut self) {
         if let Some(agent) = &mut self.agent {
-            self.reporter.waiting(Instant::now(), agent.remotes.is_empty());
+            self.reporter.waiting(Instant::now(), !agent.has_candidates());
             let actions = agent.tick(self.started.elapsed().as_secs_f64());
             self.dispatch(actions).await;
         }
@@ -235,7 +235,7 @@ impl DatagramLease {
         for action in actions {
             match action {
                 PeerAction::SendDirect(packet, addr) => {
-                    if self.socket.send_to(&packet, addr).await.is_ok() && packet.get(5) == Some(&(super::QdpKind::Check as u8)) {
+                    if self.socket.send_to(&packet, addr).await.is_ok() && RelayPeerAgent::is_direct_check(&packet) {
                         self.reporter.sent_check();
                     }
                 }
@@ -244,7 +244,7 @@ impl DatagramLease {
                 }
                 PeerAction::StateChanged(state) => {
                     if let Some(agent) = &self.agent {
-                        self.reporter.transition(state, agent.round);
+                        self.reporter.transition(state, agent.round());
                     }
                     if self.refresh.observe(state, Instant::now()) {
                         self.refresh_mapping().await;

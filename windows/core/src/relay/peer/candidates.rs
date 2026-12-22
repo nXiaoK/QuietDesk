@@ -123,8 +123,8 @@ mod tests {
 
 #[cfg(test)]
 mod refresh_tests {
+    use super::super::{PeerAction, PeerPhase, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState};
     use super::*;
-    use crate::relay::{PeerAction, PeerPhase, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState};
 
     fn agent(side: u8) -> RelayPeerAgent {
         RelayPeerAgent::new(side, [1; 16], [2; 32], RelayPeerAssistMode::On, false).unwrap()

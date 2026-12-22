@@ -112,7 +112,7 @@ impl PathQuality {
 
 #[cfg(test)]
 mod tests {
-    use crate::relay::{PeerAction, PeerPhase, QdpKind, RelayCandidateKind, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState, RemoteEntry};
+    use super::super::{PeerAction, PeerPhase, QdpKind, RelayCandidateKind, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState, RemoteEntry};
     use std::net::SocketAddr;
 
     fn candidate(mode: RelayPeerAssistMode, kind: RelayCandidateKind, rtt_s: f64) -> RelayPeerAgent {

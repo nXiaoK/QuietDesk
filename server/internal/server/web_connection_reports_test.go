@@ -114,3 +114,62 @@ func TestWebConnectionReports(t *testing.T) {
 	admin.get(path+detail, http.StatusNotFound)
 	admin.get(path+detail+"&format=json", http.StatusNotFound)
 }
+
+func TestRelayUDPSelectionNeedsKeyframeConfirmation(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	admin := phaseBrowser(f, phaseAccount(t, f, "path-admin", "admin"))
+	c := f.device()
+	owner := phaseAccount(t, f, "path-user", "user")
+	f.logIn(c, owner.Username)
+	const path = "/admin/connection-reports"
+	r := wire.ConnectionReport{ReportID: strings.Repeat("b", 32), Version: "0.7.129", Role: "viewer", Result: "connected", StartedAt: f.clock().Unix(), DurationMS: 5000, ControlRoute: "relay", MediaRoute: "relayUDP",
+		Media: []wire.MediaTransition{
+			{AtMS: 100, Phase: 2, Path: 1, ConnectionID: 51, RelayedUDP: true, DirectPeer: true},
+			{AtMS: 3000, Phase: 7, Path: 1, ConnectionID: 51, RelayedUDP: true},
+			{AtMS: 3010, Phase: 1, Path: 1, ConnectionID: 51, RelayedUDP: true, Cause: 15},
+		}}
+	send := func() { signed[wire.OKResponse](t, c, http.MethodPost, wire.ConnectionReportPath, r, http.StatusOK) }
+	send()
+	if !strings.Contains(admin.get(path+"?transport=relayUDP", http.StatusOK).body, "没有匹配的记录") {
+		t.Fatal("outer change counted as usable relay video")
+	}
+	var id int64
+	if err := f.db.QueryRow("SELECT id FROM connection_reports").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	detail := path + "?id=" + strconv.FormatInt(id, 10)
+	for _, s := range []string{"尚无该路径的关键帧确认", "尚未收到结束记录"} {
+		if !strings.Contains(admin.get(detail, http.StatusOK).body, s) {
+			t.Fatal("missing uncertainty", s)
+		}
+	}
+	r.Result = "ended"
+	r.MediaRoute = "relayTCP"
+	r.Media = append(r.Media, wire.MediaTransition{AtMS: 3520, Phase: 2, Path: 2, ConnectionID: 51})
+	send()
+	// An old successful update after completion must not change the outcome.
+	r.Result = "connected"
+	r.MediaRoute = "relayUDP"
+	r.Media[2].Phase = 2
+	send()
+	url := path + "?transport=relayUnconfirmed"
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(admin.get(url+"&format=csv", http.StatusOK).body, "\ufeff"))).ReadAll()
+	if err != nil || len(rows) != 2 || rows[1][16] != "false" || rows[1][len(rows[1])-1] != "true" {
+		t.Fatal("unconfirmed relay CSV", err)
+	}
+	var reports []struct{ P2P, RelayUDP, RelayUDPAttempted, TCP bool }
+	if err = json.Unmarshal([]byte(admin.get(url+"&format=json", http.StatusOK).body), &reports); err != nil || len(reports) != 1 || !reports[0].P2P || !reports[0].RelayUDPAttempted || reports[0].RelayUDP || !reports[0].TCP {
+		t.Fatal("unconfirmed relay JSON", err)
+	}
+	r.ReportID = strings.Repeat("c", 32)
+	send()
+	// Later truncation must preserve the committed path in the summary.
+	r.Media = nil
+	r.Result = "ended"
+	r.MediaRoute = "relayTCP"
+	send()
+	if !strings.Contains(admin.get(path+"?transport=relayUDP", http.StatusOK).body, "共 1 条记录") {
+		t.Fatal("lost committed relay")
+	}
+}

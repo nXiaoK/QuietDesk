@@ -1,8 +1,9 @@
 {{define "report-paths"}}
 {{if .P2P}}<span class="badge badge-ok">P2P</span>{{end}}
-{{if .RelayUDP}}<span class="badge badge-info">中继 UDP</span>{{end}}
+{{if .RelayUDP}}<span class="badge badge-info" title="中继 UDP 已确认关键帧">中继 UDP</span>
+{{else if .RelayAttempted}}<span class="badge badge-neutral" title="已选择或请求中继 UDP，未记录该路径的关键帧确认">中继 UDP 未确认</span>{{end}}
 {{if .TCP}}<span class="badge badge-warn">TCP</span>{{end}}
-{{if not (or .P2P .RelayUDP .TCP)}}{{if .Report.MediaRoute}}{{.Report.MediaRoute}}{{else}}—{{end}}{{end}}
+{{if not (or .P2P .RelayAttempted .TCP)}}{{if .Report.MediaRoute}}{{.Report.MediaRoute}}{{else}}—{{end}}{{end}}
 {{end}}
 
 {{define "connection-reports"}}{{$d:=.Data}}{{$q:=$d.Query}}
@@ -30,6 +31,8 @@
     <div><dt>上行 / 下行字节</dt><dd>{{with $r.SentBytes}}{{.}}{{else}}—{{end}} / {{with $r.ReceivedBytes}}{{.}}{{else}}—{{end}}</dd></div>
     <div><dt>画面配置</dt><dd>{{or .Picture "—"}}</dd></div>
   </dl>
+  {{if and .RelayAttempted (not .RelayUDP)}}<p class="panel-sub">已尝试中继 UDP，尚无该路径的关键帧确认。探测或心跳成功时，画面仍可能无法送达。</p>{{end}}
+  {{if not $r.Final}}<p class="panel-sub">尚未收到结束记录。这里显示最后一次上报的状态，无法据此判断是否仍在线。</p>{{end}}
   <p class="panel-sub">跟踪号用于关联两端记录，请结合时间和角色核对。横线表示该端未提供此项。</p>
 </section>
 <section class="record-panel">
@@ -58,12 +61,12 @@
 <div class="monitor-stats">
   <div class="panel"><div>匹配记录<strong>{{$d.Paging.Total}}</strong></div><span class="stat-icon">{{template "icon-sessions"}}</span></div>
   <div class="panel"><div>建立过 P2P<strong>{{$d.Direct}}</strong></div><span class="stat-icon">{{template "icon-connection"}}</span></div>
-  <div class="panel"><div>使用过中继 UDP<strong>{{$d.Relay}}</strong></div><span class="stat-icon">{{template "icon-relays"}}</span></div>
+  <div class="panel"><div>中继 UDP 已确认<strong>{{$d.Relay}}</strong></div><span class="stat-icon">{{template "icon-relays"}}</span></div>
   <div class="panel"><div>使用过 TCP<strong>{{$d.TCP}}</strong></div><span class="stat-icon">{{template "icon-traffic"}}</span></div>
 </div>
 <section class="session-log record-panel">
   <div class="panel-head"><div><h2>连接记录{{if $d.Failed}} <span class="badge badge-warn">失败、中断或拒绝 {{$d.Failed}}</span>{{end}}</h2>
-    <p class="panel-sub">按上报端分别计数，路径可能重叠。每台设备最多保留 512 条，最长 {{$d.RetainDays}} 天。</p></div>
+    <p class="panel-sub">按上报端分别计数，路径可能重叠。中继 UDP 仅统计已确认关键帧的记录。每台设备最多保留 512 条，最长 {{$d.RetainDays}} 天。</p></div>
     {{if $d.Rows}}<div class="action-row"><a class="btn btn-ghost" href="{{$d.Link "format" "csv"}}">导出筛选结果 CSV</a>
       <a class="btn" href="{{$d.Link "format" "json"}}">导出含日志的 JSON</a></div>{{end}}
   </div>

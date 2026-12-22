@@ -42,7 +42,7 @@ func (s *Services) connectionReport(w http.ResponseWriter, r *http.Request) {
 	}
 	var connectionID, peerTrace uint32
 	direct := item.MediaRoute == "punchedUDP"
-	viaNode := item.MediaRoute == "relayUDP"
+	triedNode, viaNode := item.MediaRoute == "relayUDP", false
 	tcp := strings.HasSuffix(item.MediaRoute, "TCP")
 	for _, event := range item.Peers {
 		if event.PeerTrace > 0 {
@@ -52,9 +52,14 @@ func (s *Services) connectionReport(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, event := range item.Media {
 		connectionID = event.ConnectionID
+		// A successful probe or switching the outer DTLS destination
+		// doesn't prove a video frame reached the decoder on that path.
+		if event.Path == 1 && event.RelayedUDP && !event.DirectPeer {
+			triedNode = triedNode || event.Phase == 1 || event.Phase == 2 || event.Phase == 7
+			viaNode = viaNode || event.Phase == 2
+		}
 		if event.Phase == 2 || event.Phase == 7 {
 			direct = direct || event.Path == 1 && event.DirectPeer
-			viaNode = viaNode || event.Path == 1 && event.RelayedUDP && !event.DirectPeer
 			tcp = tcp || event.Path == 2 || event.Path == 3
 		}
 	}
@@ -65,19 +70,20 @@ func (s *Services) connectionReport(w http.ResponseWriter, r *http.Request) {
 		}
 		// A late retry cannot replace a newer snapshot or reopen a finished attempt.
 		_, err := tx.ExecContext(ctx, `INSERT INTO connection_reports
-        (account_id,device_uuid,report_id,started_at,received_at,role,result,connection_id,peer_trace,p2p,relay_udp,tcp,payload)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        (account_id,device_uuid,report_id,started_at,received_at,role,result,connection_id,peer_trace,p2p,relay_udp,tcp,relay_attempted,payload)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(account_id,device_uuid,report_id) DO UPDATE SET
         received_at=excluded.received_at,result=excluded.result,payload=excluded.payload,
         connection_id=COALESCE(NULLIF(excluded.connection_id,0),connection_id),
         peer_trace=COALESCE(NULLIF(excluded.peer_trace,0),peer_trace),
+        relay_attempted=MAX(relay_attempted,excluded.relay_attempted),
         p2p=MAX(p2p,excluded.p2p),relay_udp=MAX(relay_udp,excluded.relay_udp),tcp=MAX(tcp,excluded.tcp)
         WHERE started_at=excluded.started_at AND role=excluded.role AND result IN ('connecting','connected')
         AND (excluded.result NOT IN ('connecting','connected')
           OR ((result='connecting' OR excluded.result='connected') AND
               json_extract(excluded.payload,'$.durationMs')>=json_extract(payload,'$.durationMs')))`,
 			actor.AccountID, actor.DeviceUUID, item.ReportID, item.StartedAt, received, item.Role, item.Result,
-			connectionID, peerTrace, direct, viaNode, tcp, string(payload))
+			connectionID, peerTrace, direct, viaNode, tcp, triedNode, string(payload))
 		if err != nil {
 			return err
 		}

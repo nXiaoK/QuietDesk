@@ -17,18 +17,19 @@ import (
 const connectionReportsPath = "/admin/connection-reports"
 
 type connectionReportRow struct {
-	ID           int64                 `json:"id"`
-	ReceivedAt   int64                 `json:"receivedAt"`
-	Account      string                `json:"account"`
-	Device       string                `json:"device"`
-	NID          int                   `json:"deviceID"`
-	Platform     string                `json:"platform"`
-	ConnectionID uint32                `json:"connectionID,omitempty"`
-	PeerTrace    uint32                `json:"peerTrace,omitempty"`
-	P2P          bool                  `json:"p2p"`
-	RelayUDP     bool                  `json:"relayUDP"`
-	TCP          bool                  `json:"tcp"`
-	Report       wire.ConnectionReport `json:"report"`
+	ID             int64                 `json:"id"`
+	ReceivedAt     int64                 `json:"receivedAt"`
+	Account        string                `json:"account"`
+	Device         string                `json:"device"`
+	NID            int                   `json:"deviceID"`
+	Platform       string                `json:"platform"`
+	ConnectionID   uint32                `json:"connectionID,omitempty"`
+	PeerTrace      uint32                `json:"peerTrace,omitempty"`
+	P2P            bool                  `json:"p2p"`
+	RelayUDP       bool                  `json:"relayUDP"`
+	RelayAttempted bool                  `json:"relayUDPAttempted"`
+	TCP            bool                  `json:"tcp"`
+	Report         wire.ConnectionReport `json:"report"`
 }
 
 type connectionLogPage struct {
@@ -75,7 +76,11 @@ func parseReportQuery(q url.Values, cutoff int64) (reportQuery, error) {
 		case "result":
 			add("r.result=?", value)
 		case "transport":
-			clause := map[string]string{"p2p": "r.p2p=1", "relayUDP": "r.relay_udp=1", "tcp": "r.tcp=1", "mixed": "r.p2p=1 AND r.tcp=1", "noP2P": "r.p2p=0"}[value]
+			clause := map[string]string{
+				"p2p": "r.p2p=1", "relayUDP": "r.relay_udp=1", "tcp": "r.tcp=1",
+				"mixed": "r.p2p=1 AND r.tcp=1", "noP2P": "r.p2p=0",
+				"relayUnconfirmed": "r.relay_attempted=1 AND r.relay_udp=0",
+			}[value]
 			if clause == "" {
 				return f, badInput("请选择有效的视频路径")
 			}
@@ -112,7 +117,7 @@ func parseReportQuery(q url.Values, cutoff int64) (reportQuery, error) {
 }
 
 func (w *Web) reportRows(ctx context.Context, f reportQuery, before int64, limit, offset int) ([]connectionReportRow, error) {
-	query := `SELECT r.id,r.received_at,a.username,d.name,d.nid,d.platform,r.connection_id,r.peer_trace,r.p2p,r.relay_udp,r.tcp,r.payload` + reportJoin + f.where
+	query := `SELECT r.id,r.received_at,a.username,d.name,d.nid,d.platform,r.connection_id,r.peer_trace,r.p2p,r.relay_udp,r.tcp,r.relay_attempted,r.payload` + reportJoin + f.where
 	args := append([]any(nil), f.args...)
 	if before > 0 {
 		query += " AND r.id<?"
@@ -127,7 +132,7 @@ func (w *Web) reportRows(ctx context.Context, f reportQuery, before int64, limit
 	for rows.Next() {
 		var row connectionReportRow
 		var payload []byte
-		if err := rows.Scan(&row.ID, &row.ReceivedAt, &row.Account, &row.Device, &row.NID, &row.Platform, &row.ConnectionID, &row.PeerTrace, &row.P2P, &row.RelayUDP, &row.TCP, &payload); err != nil {
+		if err := rows.Scan(&row.ID, &row.ReceivedAt, &row.Account, &row.Device, &row.NID, &row.Platform, &row.ConnectionID, &row.PeerTrace, &row.P2P, &row.RelayUDP, &row.TCP, &row.RelayAttempted, &payload); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(payload, &row.Report); err != nil {
@@ -246,6 +251,6 @@ func (p connectionLogPage) Selects() []connectionFilter {
 		{"platform", "平台", []connectionOption{{"macos", "macOS"}, {"windows", "Windows"}, {"ios", "iOS / iPadOS"}, {"android", "Android"}, {"linux", "Linux"}}},
 		{"role", "角色", []connectionOption{{"viewer", "主控"}, {"host", "被控"}}},
 		{"result", "结果", []connectionOption{{"connecting", "连接发起"}, {"connected", "已接通"}, {"ended", "已结束"}, {"failed", "失败"}, {"interrupted", "中断"}, {"denied", "拒绝"}, {"cancelled", "取消"}}},
-		{"transport", "路径记录", []connectionOption{{"p2p", "P2P"}, {"relayUDP", "中继 UDP"}, {"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"}}},
+		{"transport", "路径记录", []connectionOption{{"p2p", "P2P"}, {"relayUDP", "中继 UDP 已确认关键帧"}, {"relayUnconfirmed", "中继 UDP 未确认关键帧"}, {"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"}}},
 	}
 }

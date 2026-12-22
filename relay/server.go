@@ -1244,7 +1244,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	case <-h.done:
 		return
 	case <-time.After(s.cfg.DatagramReadyTimeout):
-		WriteMessage(conn, Message{Op: "error", Error: "timeout"})
+		lease.writeViewer(Message{Op: "error", Error: "timeout"})
 		return
 	}
 	if lease.writeViewer(Message{Op: "datagramReady", DatagramID: id[:], DatagramKey: lease.keys[0][:],

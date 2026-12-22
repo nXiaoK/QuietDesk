@@ -709,6 +709,29 @@ func silent(t *testing.T, conn net.Conn, wait time.Duration) {
 	conn.SetDeadline(time.Now().Add(3 * time.Second))
 }
 
+func TestHostUDPTimeoutOutlivesInitialHandshakeDeadline(t *testing.T) {
+	for _, mode := range []string{"tls", "mux"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newFixture(t, Config{HandshakeTimeout: 250 * time.Millisecond, DatagramReadyTimeout: 500 * time.Millisecond})
+			host, _ := f.register(t, deviceA, randomKey(t))
+			var viewer net.Conn
+			if mode == "mux" {
+				viewer = f.mux(t).open(t)
+			} else {
+				viewer = f.dial(t)
+			}
+			write(t, viewer, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access})
+			offered := read(t, host, "incomingDatagram")
+			if code := read(t, viewer, "error").Error; code != "timeout" {
+				t.Fatalf("expected UDP binding timeout, got %q", code)
+			}
+			if closed := read(t, host, "datagramClosed"); !bytes.Equal(closed.DatagramID, offered.DatagramID) {
+				t.Fatal("timed out lease was not retired")
+			}
+		})
+	}
+}
+
 func TestAssistedLeaseExchangesCandidatesOnlyAfterBothConsent(t *testing.T) {
 	f := newFixture(t, Config{})
 	owner := randomKey(t)

@@ -11,6 +11,41 @@ public enum OutboundProxySettings {
         public let credential: String?
     }
 
+    /// Only the reference's presence is reflected in the form. Changing scopes
+    /// creates a fresh draft and never loads saved credentials into the UI.
+    public struct Draft {
+        public var enabled: Bool
+        public var kind: OutboundProxy.Kind
+        public var host: String
+        public var port: String
+        public var authentication: Bool
+        public var username = ""
+        public var password = ""
+
+        public init(profile: Profile? = nil) {
+            enabled = profile != nil
+            kind = profile?.kind ?? .connect
+            host = profile?.host ?? ""
+            port = profile.map { String($0.port) } ?? ""
+            authentication = profile?.credential != nil
+        }
+
+        package func validated() throws -> OutboundProxy? {
+            guard enabled else { return nil }
+            guard let number = UInt16(port), !authentication || (!username.isEmpty && !password.isEmpty) else {
+                throw OutboundProxy.Failure.configuration
+            }
+            return try OutboundProxy(kind: kind, host: host, port: number,
+                                     username: authentication ? username : "", password: authentication ? password : "")
+        }
+
+        public mutating func save(_ scope: Scope) throws {
+            try OutboundProxySettings.save(scope, proxy: validated())
+            username = ""
+            password = ""
+        }
+    }
+
     private struct Credential: Codable {
         let username: String
         let password: String

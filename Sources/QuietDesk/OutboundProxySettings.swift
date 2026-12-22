@@ -5,13 +5,7 @@ struct OutboundProxySettingsView: View {
     typealias Scope = OutboundProxyRouting.Scope
 
     @State private var scope: Scope = .account
-    @State private var enabled = false
-    @State private var kind: OutboundProxy.Kind = .connect
-    @State private var host = ""
-    @State private var port = ""
-    @State private var authentication = false
-    @State private var username = ""
-    @State private var password = ""
+    @State private var draft = OutboundProxySettings.Draft()
     @State private var status = ""
 
     var body: some View {
@@ -24,17 +18,17 @@ struct OutboundProxySettingsView: View {
                 Text("设备直连").tag(Scope.direct)
             }
             .pickerStyle(.segmented)
-            Toggle("此范围必经代理", isOn: $enabled)
-            if enabled {
-                Picker("协议", selection: $kind) {
+            Toggle("此范围必经代理", isOn: $draft.enabled)
+            if draft.enabled {
+                Picker("协议", selection: $draft.kind) {
                     ForEach(OutboundProxy.Kind.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
-                TextField("代理域名或 IP（IPv6 不加括号）", text: $host)
-                TextField("端口", text: $port)
-                Toggle("使用代理账号认证", isOn: $authentication)
-                if authentication {
-                    TextField("用户名", text: $username)
-                    SecureField("密码", text: $password)
+                TextField("代理域名或 IP（IPv6 不加括号）", text: $draft.host)
+                TextField("端口", text: $draft.port)
+                Toggle("使用代理账号认证", isOn: $draft.authentication)
+                if draft.authentication {
+                    TextField("用户名", text: $draft.username)
+                    SecureField("密码", text: $draft.password)
                     Text("修改并保存时请重新输入代理用户名和密码。").font(.caption)
                 }
                 Text("代理凭据由钥匙串保存。HTTP CONNECT 和 SOCKS5 的代理认证经过代理所在网络，请使用可信的代理和网络。")
@@ -51,29 +45,12 @@ struct OutboundProxySettingsView: View {
 
     private func load() {
         status = ""
-        username = ""
-        password = ""
-        let profile = try? OutboundProxySettings.profile(scope)
-        enabled = profile != nil
-        kind = profile?.kind ?? .connect
-        host = profile?.host ?? ""
-        port = profile.map { String($0.port) } ?? ""
-        authentication = profile?.credential != nil
+        draft = .init(profile: try? OutboundProxySettings.profile(scope))
     }
 
     private func save() {
         do {
-            var proxy: OutboundProxy?
-            if enabled {
-                guard let number = UInt16(port), !authentication || (!username.isEmpty && !password.isEmpty) else {
-                    throw OutboundProxy.Failure.configuration
-                }
-                proxy = try OutboundProxy(kind: kind, host: host, port: number,
-                                          username: authentication ? username : "", password: authentication ? password : "")
-            }
-            try OutboundProxySettings.save(scope, proxy: proxy)
-            password = ""
-            username = ""
+            try draft.save(scope)
             status = "已保存。退出并重新打开 QuietDesk 后生效。"
         } catch { status = error.localizedDescription }
     }

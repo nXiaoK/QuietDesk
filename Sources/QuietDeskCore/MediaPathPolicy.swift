@@ -528,8 +528,18 @@ public struct MediaPathPolicy: Sendable {
     // The coordinator calls this only after an actual media attempt fails. A capture
     // preparation rejection is not evidence that the network path cannot carry media.
     public mutating func mediaFailed(epoch: UInt32, now: TimeInterval) -> [MediaPathAction] {
+        mediaFailed(epoch: epoch, now: now, receivedFullFragment: nil)
+    }
+
+    package mutating func mediaFailed(epoch: UInt32, now: TimeInterval, receivedFullFragment: Bool?) -> [MediaPathAction] {
         guard accept(now), !paused, self.epoch == epoch, targetPath == .udp,
               phase == .trialUDP || phase == .udp else { return [] }
+        // The recovery probe passed, but no full video fragment arrived.
+        // Restore the reliable picture before further trials.
+        if relayRecovery, activePath == .tcp, phase == .trialUDP, lastReason == .recoveryProbe,
+           receivedFullFragment == false {
+            return fallBack(now: now, reason: .mediaTimeout)
+        }
         if relayRecovery, activePath == .udp, directMediaCanUseRelay, udpMediaFailures == 0 {
             recoveryEvidence = RelayRecoveryEvidence(now: now)
         }

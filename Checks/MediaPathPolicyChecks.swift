@@ -622,6 +622,32 @@ func runMediaPathPolicyChecks() {
                   "Recheck changed the deadline or backoff")
     }
 
+    run("A verified UDP return that cannot deliver full video fragments restores reliable video once") {
+        var (trial, id) = try recoveringDirect()
+        for time in [34.3, 34.7, 35.1] { trial.recoveryEcho(sent: time, received: time + 0.1, full: true) }
+        _ = trial.probeSucceeded(id: id, now: 35.25)
+        let epoch = trial.epoch
+        try check(trial.targetPath == .udp && trial.activePath == .tcp, "Missing recovery trial")
+        try check(trial.mediaFailed(epoch: epoch - 1, now: 35.3, receivedFullFragment: false).isEmpty,
+                  "Stale failure aborted a new trial")
+        var partial = trial
+        try check(partial.mediaFailed(epoch: epoch, now: 35.4, receivedFullFragment: true) == [.retryUDP],
+                  "Loss after partial delivery skipped the lower-rate retry")
+        var committed = trial
+        _ = committed.mediaBecameUsable(epoch: epoch, path: .udp, now: 35.4)
+        try check(committed.mediaFailed(epoch: epoch, now: 35.5, receivedFullFragment: false) == [.retryUDP],
+                  "An established stream was treated as a failed return from TCP")
+        let restore = trial.mediaFailed(epoch: epoch, now: 35.5, receivedFullFragment: false)
+        try check(restore == [.selectPath(.tcp, epoch: epoch + 1, reason: .mediaTimeout)]
+                  && trial.nextRecoveryAt == 95.5, "Retried unproductive keyframes on a proven outage")
+        try check(trial.mediaFailed(epoch: epoch, now: 35.6, receivedFullFragment: false).isEmpty,
+                  "Duplicate fallback after receipt of another failure")
+        var (legacy, oldID) = try recoveringDirect(relayRecovery: false)
+        _ = legacy.probeSucceeded(id: oldID, now: 34.3)
+        try check(legacy.mediaFailed(epoch: legacy.epoch, now: 34.4, receivedFullFragment: false) == [.retryUDP],
+                  "Legacy probes changed recovery policy")
+    }
+
     run("P2P video restored after TCP can try the relay again without an outer path change") {
         var (path, id) = try recoveringDirect(relayRecovery: false)
         let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]

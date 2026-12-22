@@ -1511,6 +1511,9 @@ public final class MediaSession: @unchecked Sendable {
                 guard side == .viewer, udpVerified, !striped || interleavedFEC else { return }
                 let fragment = try MediaFragment.decode(Data(data.dropFirst()))
                 guard fragment.header.stream == expectedStream else { return }
+                if transaction?.receivedFullFragment == false, fragment.payload.count == MediaFragment.maximumPayloadBytes {
+                    transaction?.receivedFullFragment = true
+                }
                 if refresh, referenceFrame != fragment.header {
                     guard referenceFrame == nil, decoding.isEmpty,
                           receiver?.resumeFromReference(fragment.header) == true else { return }
@@ -1774,7 +1777,9 @@ public final class MediaSession: @unchecked Sendable {
             if mediaFailure, pending.path != .udp { reliableDeliveryFailed() }
             if mediaFailure, pending.path == .udp {
                 retryAt = 0; retryPath = nil
-                handleActions(policy.mediaFailed(epoch: policy.epoch, now: mediaTime), localNetwork: pending.localNetwork)
+                let actions = policy.mediaFailed(epoch: policy.epoch, now: mediaTime,
+                                                 receivedFullFragment: pending.receivedFullFragment)
+                handleActions(actions, localNetwork: pending.localNetwork)
             }
         }
     }

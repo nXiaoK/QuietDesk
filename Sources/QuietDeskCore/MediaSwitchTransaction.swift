@@ -24,6 +24,7 @@ extension MediaSession {
         var packet: VideoPacket?
         var diagnostic: PerformanceDiagnostics.Token?
         package var frameSubmitted = false
+        var receivedFullFragment = false
         var localNetwork = false
         var awaitingUDPVerification = false
         // A recovery on the path already in use: the host produces the keyframe without waiting for the

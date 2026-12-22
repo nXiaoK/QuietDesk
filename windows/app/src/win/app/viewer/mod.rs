@@ -253,6 +253,10 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         self.relay.is_some()
     }
 
+    fn relay_video_limit(&self, committed_udp: bool) -> Option<i64> {
+        self.relay.as_ref().and_then(|bridge| bridge.video_limit(committed_udp))
+    }
+
     fn datagram_authenticated(&mut self, secret: [u8; 32]) {
         if let Some(relay) = &self.relay {
             relay.enable_peer_assist(secret);

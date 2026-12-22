@@ -389,6 +389,9 @@ pub trait ViewerPlatform {
     fn relayed_datagrams(&self) -> bool {
         false
     }
+    fn relay_video_limit(&self, _committed_udp: bool) -> Option<i64> {
+        None
+    }
     fn confirmed_quality_for_host(
         &mut self,
         _device_id: Option<Uuid>,
@@ -412,6 +415,7 @@ struct SettingsRequest {
     id: Uuid,
     sent: Instant,
     selection: Selection,
+    relay_limit: Option<i64>,
     automatic: bool,
     quality_revision: u64,
     cursor_request_id: Option<Uuid>,
@@ -1119,6 +1123,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         && result.restarts_stream == Some(false)
                         && (previous.width, previous.height) == (result.state.width, result.state.height)
                         && StreamSettings { megabits: previous.settings.megabits, ..result.state.settings } == previous.settings;
+                    quality.record_limit_result(request.relay_limit, requested.megabits, result.error.is_none());
                     quality.confirm(
                         requested.megabits,
                         previous.settings.megabits,
@@ -1852,12 +1857,24 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Err(DeskError::invalid("视频帧使用了未协商的解码格式"))
     }
 
+    fn relay_video_limit(&self) -> Option<i64> {
+        self.adaptive.as_ref()?;
+        let udp = self.media.as_ref().and_then(ViewerMedia::committed_path) == Some(MediaPath::Udp);
+        let cap = self.platform.relay_video_limit(udp)?;
+        let rates =
+            if self.hello.as_ref()?.extended_video_settings == Some(true) { &StreamSettings::BIT_RATES[..] } else { &StreamSettings::LEGACY_BIT_RATES[..] };
+        rates.iter().rev().copied().find(|&r| r <= cap)
+    }
+
     /// Asks for the desired quality when it differs from the stream and no request is in flight.
     fn request_settings(&mut self) -> Result<()> {
         if self.hello.as_ref().is_none_or(|hello| hello.live_settings != Some(true)) || self.pending_settings.is_some() {
             return Ok(());
         }
-        let desired = self.selection(self.desired)?;
+        let mut desired = self.selection(self.desired)?;
+        if let Some(limit) = self.relay_video_limit() {
+            desired.settings.megabits = desired.settings.megabits.min(limit);
+        }
         if self.stream.is_some_and(|stream| stream.settings == desired.settings)
             && self.applied_codec == desired.codec
             && self.applied_main10_request == desired.main10_pq
@@ -1874,7 +1891,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         self.send_settings(StreamSettingsRequest::new(selection.settings), selection, automatic)
     }
 
-    fn send_settings(&mut self, mut request: StreamSettingsRequest, selection: Selection, automatic: bool) -> Result<()> {
+    fn send_settings(&mut self, mut request: StreamSettingsRequest, mut selection: Selection, automatic: bool) -> Result<()> {
+        // Apply the latest limit to the wire request, preserving the saved choice and adaptive ceiling.
+        let limit = self.relay_video_limit();
+        if let Some(cap) = limit {
+            selection.settings.megabits = selection.settings.megabits.min(cap);
+            request.settings = selection.settings;
+        }
         let named_codec = self.hello.as_ref().is_some_and(|hello| hello.hevc_video_v1 == Some(true) || hello.av1_video_v1 == Some(true));
         request.codec =
             (named_codec && (selection.codec != VideoCodec::H264 || self.awaiting_h264 || self.applied_codec != VideoCodec::H264)).then_some(selection.codec);
@@ -1890,6 +1913,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             id: request.id,
             sent: Instant::now(),
             selection,
+            relay_limit: limit,
             automatic,
             quality_revision: self.quality_revision,
             cursor_request_id: request.cursor_request_id,
@@ -1899,14 +1923,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn sample_quality(&mut self) -> Result<()> {
         let stream = self.stream.expect("adaptive samples belong to a committed video stream");
+        let limit = self.relay_video_limit();
+        let can_view = self.permits(SessionPermission::VIEW);
         let quality = self.adaptive.as_mut().expect("only an adaptive session schedules quality samples");
         let udp_rtt = if self.datagrams.verified() && self.media.as_ref().is_some_and(|media| media.frame_path() == MediaPath::Udp) {
             Some(self.datagrams.rtt())
         } else {
             None
         };
-        let ready = self.pending_settings.is_none() && self.display_request.is_none() && self.pending_pause.is_none();
-        if let Some(megabits) = quality.sample(stream.settings, udp_rtt, ready, Instant::now()) {
+        let ready = can_view && self.pending_settings.is_none() && self.display_request.is_none() && self.pending_pause.is_none();
+        let suggested = quality.sample(stream.settings, udp_rtt, ready, Instant::now());
+        if ready && let Some(megabits) = quality.limited_suggestion(stream.settings.megabits, suggested, limit) {
             let preferred = StreamSettings { megabits, ..stream.settings };
             let selection = if self.scenario.is_some() {
                 Selection { settings: preferred, codec: self.applied_codec, main10_pq: self.applied_main10_request }
@@ -2725,6 +2752,63 @@ mod tests {
                 .await
                 .unwrap();
         assert!(end.local_stop);
+    }
+
+    #[tokio::test]
+    async fn relay_cap_applies_to_startup_and_queued_settings_only_after_negotiation() {
+        struct Limited;
+        impl ViewerPlatform for Limited {
+            fn video(&mut self, _: VideoPacket) -> Result<()> {
+                unreachable!()
+            }
+            fn media_video(&mut self, _: VideoPacket, _: MediaStreamId, _: bool) -> Result<()> {
+                unreachable!()
+            }
+            fn relay_video_limit(&self, committed_udp: bool) -> Option<i64> {
+                assert!(!committed_udp);
+                Some(6)
+            }
+            fn event(&mut self, _: ViewerEvent) {}
+        }
+        for adaptive in [false, true] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let initial = StreamSettings::new(1920, 30, 12);
+            let exchange = async {
+                let hello = serde_json::json!({
+                    "version": 1, "name": "host", "width": 1920, "height": 1080, "settings": initial,
+                    "canControl": false, "liveSettings": true, "initialStreamNegotiationV1": true,
+                    "mediaTransportV1": true, "extendedVideoSettings": true, "adaptiveVideoV1": adaptive
+                });
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                assert_eq!(next(&mut requests).await.kind, MessageKind::MediaControl);
+                let first: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
+                assert_eq!(first.settings.megabits, if adaptive { 6 } else { 12 });
+                input.send(ViewerCommand::Quality(StreamSettings::new(1280, 30, 8))).unwrap();
+                let applied = StreamSettingsResult {
+                    id: first.id,
+                    state: VideoStreamState { canvas_generation: None, canvas_binding: None, settings: first.settings, width: 1920, height: 1080 },
+                    codec: None,
+                    chroma_subsampling: None,
+                    restarts_stream: None,
+                    error: None,
+                };
+                host.send(&Message::json(MessageKind::StreamSettingsResult, &applied).unwrap()).unwrap();
+                let second: StreamSettingsRequest = next(&mut requests).await.read_json().unwrap();
+                assert_ne!(first.id, second.id);
+                assert_eq!(second.settings, StreamSettings::new(1280, 30, if adaptive { 6 } else { 8 }));
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let mut platform = Limited;
+            let (end, ()) =
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut platform, initial, commands, acks), exchange) })
+                    .await
+                    .unwrap();
+            assert!(end.local_stop);
+        }
     }
 
     #[tokio::test]

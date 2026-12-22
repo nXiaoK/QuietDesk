@@ -272,6 +272,7 @@ impl BitratePolicy {
 
 pub(super) struct AdaptiveQuality {
     policy: BitratePolicy,
+    rejected_limit: Option<i64>,
     stream: Option<MediaStreamId>,
     committed_path: Option<MediaPath>,
     window: Window,
@@ -284,6 +285,7 @@ impl AdaptiveQuality {
     pub(super) fn new(ceiling: i64, now: Instant) -> Self {
         Self {
             policy: BitratePolicy::new(ceiling, now),
+            rejected_limit: None,
             stream: None,
             committed_path: None,
             window: Window::default(),
@@ -344,7 +346,21 @@ impl AdaptiveQuality {
         }
     }
 
+    pub(super) fn record_limit_result(&mut self, limit: Option<i64>, requested: i64, accepted: bool) {
+        self.rejected_limit = limit.filter(|&cap| !accepted && cap == requested);
+    }
+
+    pub(super) fn limited_suggestion(&mut self, current: i64, suggested: Option<i64>, limit: Option<i64>) -> Option<i64> {
+        if self.rejected_limit != limit {
+            self.rejected_limit = None;
+        }
+        let Some(cap) = limit else { return suggested };
+        let next = suggested.unwrap_or(current).min(cap);
+        (next != current && self.rejected_limit != Some(next)).then_some(next)
+    }
+
     pub(super) fn choose(&mut self, megabits: i64, now: Instant) {
+        self.rejected_limit = None;
         self.policy.choose(megabits, now);
         self.window = Window::default();
         self.started = now;
@@ -394,6 +410,20 @@ mod tests {
 
     fn traffic(delivery_ms: Option<f64>, megabits: f64) -> Sample {
         Sample { duration: SAMPLE_WINDOW, frames: 40, megabits, delivery_ms, rtt_growth_ms: Some(5.0), encode_ms: None, repair: false }
+    }
+
+    #[test]
+    fn ticket_ceiling_clamps_only_the_current_request_and_does_not_loop_on_rejection() {
+        let mut quality = AdaptiveQuality::new(30, Instant::now());
+        assert_eq!(quality.limited_suggestion(15, None, Some(6)), Some(6));
+        assert_eq!(quality.limited_suggestion(6, Some(8), Some(6)), None);
+        assert_eq!(quality.limited_suggestion(6, Some(3), Some(6)), Some(3));
+        quality.record_limit_result(Some(6), 6, false);
+        assert_eq!(quality.limited_suggestion(15, None, Some(6)), None);
+        assert_eq!(quality.limited_suggestion(15, Some(5), Some(6)), Some(5));
+        assert_eq!(quality.limited_suggestion(15, None, Some(8)), Some(8));
+        assert_eq!(quality.limited_suggestion(15, Some(20), None), Some(20));
+        assert_eq!(quality.policy.ceiling, 30);
     }
 
     #[test]

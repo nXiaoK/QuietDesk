@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod android_trust;
 #[cfg(target_os = "android")]
 pub use android_trust::install_android_relay_system_anchors;
+mod budget;
 mod mux;
 #[cfg(windows)]
 mod windows_trust;
@@ -1936,6 +1937,7 @@ pub struct RelayViewerBridge {
     stop_tx: watch::Sender<bool>,
     last_error: Arc<Mutex<Option<String>>>,
     setups: Arc<ViewerSetups>,
+    budget: budget::RelayBudget,
     link: RelayLink,
 }
 
@@ -1944,7 +1946,8 @@ impl RelayViewerBridge {
         Self::start_with_mux_hint(config, false).await
     }
 
-    pub async fn start_with_mux_hint(config: RelayViewerConfig, mux_hint: bool) -> Result<Self> {
+    pub async fn start_with_mux_hint(mut config: RelayViewerConfig, mux_hint: bool) -> Result<Self> {
+        let budget = budget::RelayBudget::observe(&mut config);
         let link = RelayLink::default();
         if config.credential.uses_ticket() && !ticket_support_known(&config.endpoint, &config.trust) {
             let prepared = if mux_hint { mux::MuxClient::negotiate(&config.endpoint, &config.trust, &config.credential, true).await? } else { None };
@@ -2049,7 +2052,12 @@ impl RelayViewerBridge {
             });
         }
 
-        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups, link })
+        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups, budget, link })
+    }
+
+    /// The relay still carries TCP when only probes have gone direct.
+    pub fn video_limit(&self, committed_udp: bool) -> Option<i64> {
+        self.budget.limit(committed_udp)
     }
 
     pub fn local_port(&self) -> u16 {

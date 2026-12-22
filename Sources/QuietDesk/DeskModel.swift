@@ -441,8 +441,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.mediaRelayBridge?.setPeerAssistMode(relayPeerAssist)
             }
             relayHostRegistrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
-            platformRelay?.setPeerAssistMode(relayPeerAssist)
-            for registration in extraPlatformRelays.values { registration.setPeerAssistMode(relayPeerAssist) }
+            platformRelays.peerAssist = relayPeerAssist
             refreshRelayPeerStatus()
         }
     }
@@ -974,18 +973,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     @Published private var pendingConnectionApproval: PendingConnectionApproval?
     private var relayHostRegistrations: [RelayHostRegistration] = []
-    private var platformRelay: RelayHostRegistration?
-    private var platformRelayNode: String?
-    private var platformRelayOwner: AccountInstallationBinding?
-    private var platformRelayEpoch: UInt64 = 0
-    private var platformRelayPort: UInt16?
-    private var platformRelayStartup: Task<Void, Never>?
-    private var platformRelayOnline = false
-    private var extraPlatformRelays: [String: RelayHostRegistration] = [:]
-    private var extraPlatformTasks: [String: Task<Void, Never>] = [:]
-    private var platformRegistrations: [RelayHostRegistration] {
-        (platformRelay.map { [$0] } ?? []) + Array(extraPlatformRelays.values)
-    }
+    private lazy var platformRelays = PlatformRelayRegistrations(
+        bridge: services.account.bridge, snapshot: { [weak account = services.account] in account?.snapshot },
+        peerAssist: relayPeerAssist, onPeerPath: { [weak self] path in self?.setPeerPath(path, role: .host) },
+        onProbe: { DiagnosticLog.shared.recordPeerProbe($0, role: .host) })
     private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
     private var relayFallbackAttempted = false
@@ -3132,7 +3123,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 owner.closeHostSession(host, reason: "账号会话已结束")
             }
         }
-        reconcilePlatformRelay(snapshot)
+        platformRelays.reconcile(snapshot, port: activeHostListenerPort)
         if deferredAccountAutoStart, snapshot != nil {
             Task { @MainActor [weak self] in
                 guard let self, self.deferredAccountAutoStart else { return }
@@ -3154,161 +3145,7 @@ final class DeskModel: ObservableObject, Identifiable {
         services.account.publishHost(AccountHostPublication(sharing: port != nil, port: port ?? 0,
                                                             udp: udp, lan: hostAccountAddresses,
                                                             publicDirect: port == nil ? nil : accountPublicEndpoint))
-        reconcilePlatformRelay(services.account.snapshot)
-    }
-
-    private func reconcilePlatformRelay(_ snapshot: AccountStateSnapshot?) {
-        guard let owner = AccountInstallationBinding(snapshot: snapshot), snapshot?.server.features.platformRelay == true,
-              let port = activeHostListenerPort else {
-            stopPlatformRelay()
-            return
-        }
-        // Deletion and reinstallation can arrive in a single account snapshot.
-        let epoch = snapshot?.relayEpoch ?? 0
-        if platformRelayOwner == owner, platformRelayPort == port, platformRelayEpoch == epoch {
-            if snapshot?.server.features.clientRouteSwitch == true, snapshot?.settings.accountDirect == true {
-                for node in snapshot?.relayRequests ?? [] where node != platformRelayNode && extraPlatformTasks[node] == nil {
-                    prepareExtraPlatformRelay(node, owner: owner, port: port)
-                }
-            }
-            return
-        }
-        stopPlatformRelay()
-        platformRelayOwner = owner
-        platformRelayEpoch = epoch
-        platformRelayPort = port
-        let bridge = services.account.bridge
-        platformRelayStartup = Task { [weak self] in
-            var installed: AccountRelayRoute?
-            while !Task.isCancelled {
-                if installed != nil {
-                    do { try await Task.sleep(for: .seconds(Int.random(in: 36...42))) }
-                    catch { return }
-                    guard let self, self.platformRelayOwner == owner, self.platformRelayPort == port else { return }
-                    if self.platformRelayOnline { continue }
-                }
-                do {
-                    let ticket = try await AccountIDConnection.hostTicket(through: bridge)
-                    guard let self, !Task.isCancelled, self.platformRelayOwner == owner,
-                          self.platformRelayPort == port, ticket.route.deviceID == owner.installation else { return }
-                    if installed == ticket.route || self.platformRelayOnline { continue }
-                    let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
-                        through: bridge, peerAssist: self.relayPeerAssist)
-                    // An offline registration has already had its transport resume grace.
-                    let retired = self.platformRelay
-                    self.platformRelay = registration
-                    self.platformRelayNode = ticket.route.node
-                    installed = ticket.route
-                    retired?.stop()
-                    registration.onStatus = { [weak self, weak registration] status in
-                        Task { @MainActor in
-                            guard let self, let registration, self.platformRelay === registration else { return }
-                            let online = if case .online = status { true } else { false }
-                            self.platformRelayOnline = online
-                            do {
-                                try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online,
-                                    through: bridge, switchable: true, relayEpoch: epoch)
-                            } catch {
-                                if self.platformRelay === registration { self.platformRelayOnline = false }
-                            }
-                        }
-                    }
-                    registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
-                    registration.onPeerPath = { [weak self, weak registration] path in
-                        Task { @MainActor in
-                            guard let self, let registration, self.platformRelay === registration else { return }
-                            self.setPeerPath(path, role: .host)
-                        }
-                    }
-                    registration.start()
-                } catch {
-                    try? await Task.sleep(for: .seconds(4))
-                }
-            }
-        }
-    }
-
-    private func prepareExtraPlatformRelay(_ node: String, owner: AccountInstallationBinding, port: UInt16) {
-        guard extraPlatformTasks.count < 8 else { return }
-        let bridge = services.account.bridge
-        let epoch = platformRelayEpoch
-        extraPlatformTasks[node] = Task { [weak self] in
-            do {
-                let ticket = try await AccountIDConnection.extraHostTicket(node: node, through: bridge)
-                try Task.checkCancellation()
-                guard let self, self.platformRelayOwner == owner, self.platformRelayPort == port,
-                      self.services.account.snapshot?.server.features.clientRouteSwitch == true,
-                      ticket.route.deviceID == owner.installation else { throw CancellationError() }
-                let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
-                    through: bridge, peerAssist: self.relayPeerAssist, additional: true)
-                self.extraPlatformRelays[node] = registration
-                registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
-                registration.onStatus = { [weak self, weak registration] status in
-                    Task { @MainActor in
-                        guard let self, let registration, self.extraPlatformRelays[node] === registration else { return }
-                        if case .failed = status, await registration.stopIfIdle() {
-                            self.removeExtraRelay(node, registration)
-                            return
-                        }
-                        guard case .online = status else { return }
-                        do {
-                            try await AccountIDConnection.hostStatus(node: node, online: true, through: bridge, additional: true, relayEpoch: epoch)
-                        } catch {
-                            if await registration.stopIfIdle() { self.removeExtraRelay(node, registration) }
-                        }
-                    }
-                }
-                registration.start()
-                // Keep the registration during handshakes and active transfers. A failed
-                // or abandoned switch must not leave an idle host on every tried node.
-                while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(60))
-                    if await registration.stopIfIdle(grace: 20) {
-                        self.removeExtraRelay(node, registration)
-                        return
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled, let self, self.platformRelayOwner == owner, self.platformRelayPort == port else { return }
-                try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch)
-                if !Task.isCancelled { self.extraPlatformTasks[node] = nil }
-            }
-        }
-    }
-
-    private func removeExtraRelay(_ node: String, _ registration: RelayHostRegistration) {
-        guard extraPlatformRelays[node] === registration else { return }
-        extraPlatformTasks.removeValue(forKey: node)?.cancel()
-        extraPlatformRelays[node] = nil
-        let epoch = platformRelayEpoch
-        let bridge = services.account.bridge
-        Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch) }
-    }
-
-    private func stopPlatformRelay() {
-        let epoch = platformRelayEpoch
-        for task in extraPlatformTasks.values { task.cancel() }
-        extraPlatformTasks.removeAll()
-        for (node, registration) in extraPlatformRelays {
-            registration.stop()
-            if platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
-                let bridge = services.account.bridge
-                Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch) }
-            }
-        }
-        extraPlatformRelays.removeAll()
-        platformRelayStartup?.cancel()
-        platformRelayStartup = nil
-        platformRelay?.stop()
-        platformRelay = nil
-        platformRelayOnline = false
-        if let node = platformRelayNode, platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
-            let bridge = services.account.bridge
-            Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, relayEpoch: epoch) }
-        }
-        platformRelayNode = nil
-        platformRelayOwner = nil
-        platformRelayPort = nil
+        platformRelays.reconcile(services.account.snapshot, port: port)
     }
 
     private func monitorHostAddresses() {
@@ -3598,7 +3435,7 @@ final class DeskModel: ObservableObject, Identifiable {
         cancelAccountApproval()
         accountHost.stopSharing()
         services.reverseDirectHost.stopAll()
-        stopPlatformRelay()
+        platformRelays.stop()
         hostDatagramListener = nil
         hostNetworkMonitor?.cancel()
         hostNetworkMonitor = nil
@@ -3917,7 +3754,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return }
                 let exchange = accountHost.beginExchange()
                 let owner = AccountInstallationBinding(snapshot: services.account.snapshot)
-                let relay = platformRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
+                let relay = platformRelays.registrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
                     !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) } &&
                     !services.reverseDirectHost.ownsLocalEndpoint(connection.endpoint)
@@ -4092,7 +3929,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let history = trafficHistoryStore
         let mapping = mappingServer
         let files = fileTransferIngress
-        let platformRegistrations = self.platformRegistrations
+        let platformRegistrations = platformRelays.registrations
         let relayRegistrations = relayHostRegistrations + platformRegistrations
         let credentialStore = approvedConnectionStore
         let access = services.account.managedHostAccess

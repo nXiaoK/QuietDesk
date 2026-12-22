@@ -2790,7 +2790,8 @@ details[open] > summary .monitor-name::before {
     overflow: hidden;
     clip-path: inset(50%);
   }
-  .list-table td {
+  .list-table td,
+  .session-log .responsive-table td {
     height: auto;
   }
   .responsive-table tr {

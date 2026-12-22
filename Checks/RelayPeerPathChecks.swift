@@ -762,6 +762,19 @@ func runRelayPeerPathChecks() {
         try check(mediaLossNet.viewer.agent.state == .relayFaster && mediaLossNet.host.agent.selected == nil,
                   "Sustained video fragment loss on P2P did not fall back to clean relay: \(mediaLossNet.viewer.states)")
     }
+    run("Automatic selection never abandons working P2P based on a stale relay reply") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.announce(); network.run(for: 2)
+        try check(network.bothDirect, "Direct path did not establish")
+        network.dropNextRelayPackets = 100
+        network.directLatency = 0.16
+        network.run(for: 9)
+        try check(network.bothDirect && network.sendVideo(Data([4])), "Expired relay RTT retired a working direct path")
+        network.dropNextRelayPackets = 0
+        network.run(for: 8)
+        try check(network.viewer.agent.state == .relayFaster && network.host.agent.selected == nil,
+                  "Current faster relay samples did not restart the sustained comparison")
+    }
     run("A dead direct path falls back to the warm relay within a second and retries later") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         network.announce(); network.run(for: 2)

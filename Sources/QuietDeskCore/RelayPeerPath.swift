@@ -488,6 +488,7 @@ public final class RelayPeerAgent {
     private var lastAttemptSent: TimeInterval = -.infinity
     private var lastKeepalive: TimeInterval = 0
     private var lastRelayProbe: TimeInterval = -.infinity
+    private var lastRelayReply: TimeInterval = -.infinity
     private var candidatesChanged: TimeInterval = -.infinity
     private var degradedSince: TimeInterval?
     private var mediaLossSample: (loss: Double, at: TimeInterval)?
@@ -620,6 +621,8 @@ public final class RelayPeerAgent {
     public func networkChanged(now: TimeInterval) -> [Action] {
         failures = 0; candidatesChanged = now
         guard side == 0, mode != .off else { return [] }
+        resetRelayComparison()
+        pending = pending.filter { $0.value.target != nil }
         switch phase {
         case .idle, .relayPreferred: phase = .idle(next: now + 1)
         default: break
@@ -687,7 +690,9 @@ public final class RelayPeerAgent {
             guard let id = Self.transaction(payload), let entry = pending.removeValue(forKey: id) else { return (nil, []) }
             let roundTrip = max(0.0005, now - entry.sent)
             guard let target = entry.target else {
+                guard source == nil else { return (nil, []) }
                 if state == .checking { round.relayReplies += 1 }
+                lastRelayReply = now
                 relayRoundTrip = Self.smooth(relayRoundTrip, roundTrip); Self.record(&relaySamples, true, limit: 20)
                 return (nil, [])
             }
@@ -769,9 +774,10 @@ public final class RelayPeerAgent {
                let direct = best.roundTrip {
                 let settled = now - firstSuccess >= timing.grace || remotes.allSatisfy { $0.roundTrip != nil }
                 let fastLAN = best.kind == .host && IPv4Address(best.address.host)?.isPrivateLAN == true && direct <= 0.05
-                let relayKnown = fastLAN || relayRoundTrip != nil || mode == .on || now - firstSuccess >= timing.relayWait
+                let recentRelay = recentRelayRTT(now)
+                let relayKnown = fastLAN || recentRelay != nil || mode == .on || now - firstSuccess >= timing.relayWait
                 guard settled, relayKnown else { return actions }
-                if mode == .automatic, !fastLAN, let relay = relayRoundTrip, Self.slower(direct, than: relay) {
+                if mode == .automatic, !fastLAN, let relay = recentRelay, Self.slower(direct, than: relay) {
                     // With a single candidate, allSatisfy is true on the first reply. Let later
                     // probes correct startup jitter before committing to the relay retry interval.
                     if remotes.count == 1, now - firstSuccess < timing.grace { return actions }
@@ -815,6 +821,7 @@ public final class RelayPeerAgent {
     private func startAttempt(_ now: TimeInterval) -> [Action] {
         guard !remotes.isEmpty else { phase = .idle(next: nil); return [] }
         reschedule(now); pending.removeAll(); selected = nil
+        resetRelayComparison()
         phase = .checking(started: now, firstSuccess: nil)
         lastAttemptSent = now
         // Ask the host to punch toward us at the same time; one-sided checks cannot open port-restricted NATs.
@@ -840,8 +847,20 @@ public final class RelayPeerAgent {
         return actions + fail(now)
     }
 
+    private func resetRelayComparison() {
+        lastRelayReply = -.infinity
+        lastRelayProbe = -.infinity
+        relayRoundTrip = nil
+        relaySamples.removeAll(keepingCapacity: true)
+        degradedSince = nil
+    }
+
+    private func recentRelayRTT(_ now: TimeInterval) -> TimeInterval? {
+        now - lastRelayReply <= 3 * timing.relayProbe ? relayRoundTrip : nil
+    }
+
     private func degraded(_ now: TimeInterval) -> Bool {
-        guard let direct = directRoundTrip, let relay = relayRoundTrip else { degradedSince = nil; return false }
+        guard let direct = directRoundTrip, let relay = recentRelayRTT(now) else { degradedSince = nil; return false }
         let directLoss = Self.loss(directSamples), relayLoss = Self.loss(relaySamples)
         let probeLossy = directSamples.count >= 10 && relaySamples.count >= 5 && directLoss >= 0.1 && directLoss > relayLoss + 0.05
         let mediaLoss = mediaLossSample.flatMap { now - $0.at <= 3 ? $0.loss : nil } ?? 0

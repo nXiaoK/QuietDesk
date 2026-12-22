@@ -59,3 +59,31 @@ struct MobileRelayQuality {
         return true
     }
 }
+
+/// The peer state describes a UDP bridge which can stay alive alongside TCP.
+/// Use the last committed transport for the label, account summary and bitrate.
+struct MobileRelayVideo {
+    let path: MediaSession.DiagnosticVideoPath
+    let peer: RelayPeerPathState
+    var privateLAN = false
+
+    var media: DiagnosticRoute.Media { path.diagnosticMedia(relayControl: true, directPeer: peer.isDirect) }
+    var punched: Bool { media == .punchedUDP }
+
+    var label: String {
+        switch media {
+        case .relayTCP: return "中继 TCP 视频"
+        case .relayCompatibleTCP: return "中继 TCP 兼容模式"
+        case .punchedUDP: return peer == .direct(.host) && privateLAN ? "打洞直连 · 局域网" : "打洞直连 · P2P UDP"
+        case .relayUDP:
+            switch peer {
+            case .checking: return "中继 UDP · 正在打洞"
+            case .relayFaster: return "中继 UDP · 中继更优"
+            case .unreachable: return "中继 UDP · 直连暂不可用"
+            default: return "中继 UDP 视频"
+            }
+        case .directUDP: return "UDP 视频"
+        default: return "中继 · 正在准备视频"
+        }
+    }
+}

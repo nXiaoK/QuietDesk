@@ -18,6 +18,7 @@ struct MobileAccountChecks {
         try await checkRelaySwitch()
         try checkDesktopRelayAssist()
         try checkRelayQuality()
+        try checkRelayVideo()
         try await checkAccountFileRequest()
         try checkHistory()
         try await checkDownloads(in: root)
@@ -39,6 +40,27 @@ struct MobileAccountChecks {
             }
         }
         print("PASS same-account desktop relay assist respects TCP-only, proxy, node and legacy plans")
+    }
+
+    private static func checkRelayVideo() throws {
+        let states: [RelayPeerPathState] = [.relay, .checking, .direct(.host), .direct(.srflx), .direct(.prflx), .relayFaster, .unreachable]
+        for peer in states {
+            let tcp = MobileRelayVideo(path: .committed(.tcp, relayedUDP: false), peer: peer)
+            let shared = MobileRelayVideo(path: .committed(.shared, relayedUDP: false), peer: peer)
+            let trial = MobileRelayVideo(path: .trialUDP(relayed: true), peer: peer)
+            try require(tcp.media == .relayTCP && !tcp.punched && tcp.label == "中继 TCP 视频" &&
+                        shared.media == .relayCompatibleTCP && !shared.punched && shared.label == "中继 TCP 兼容模式" &&
+                        trial.media == .udpTrial && !trial.punched && !trial.label.contains("直连"),
+                        "An outer peer event promoted a reliable stream or an uncommitted trial")
+            let udp = MobileRelayVideo(path: .committed(.udp, relayedUDP: true), peer: peer)
+            try require(udp.punched == peer.isDirect && udp.label.hasPrefix("打洞直连") == peer.isDirect,
+                        "Committed UDP label disagrees with current peer selection")
+        }
+        let udp = MediaSession.DiagnosticVideoPath.committed(.udp, relayedUDP: true)
+        try require(MobileRelayVideo(path: udp, peer: .direct(.host)).label == "打洞直连 · P2P UDP" &&
+                    MobileRelayVideo(path: udp, peer: .direct(.host), privateLAN: true).label == "打洞直连 · 局域网",
+                    "Interface type alone mislabeled a public address as LAN")
+        print("PASS mobile committed TCP, compatibility, UDP trials, peer nomination and return to relay")
     }
 
     private static func checkRelayQuality() throws {

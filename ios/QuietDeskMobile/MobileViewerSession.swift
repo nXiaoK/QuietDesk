@@ -283,7 +283,7 @@ public final class MobileViewerSession: ObservableObject {
         case .lan, .publicDirect: return AccountConnectionPath.direct.title
         case .line: return accountLinePath?.title
         case .relay:
-            if mediaPathLabel.hasPrefix("打洞直连") { return AccountConnectionPath.relay.summary(video: .p2p) }
+            if relayVideo.punched { return AccountConnectionPath.relay.summary(video: .p2p) }
             return AccountConnectionPath.relay.title
         }
     }
@@ -405,7 +405,10 @@ public final class MobileViewerSession: ObservableObject {
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
     private var relayQuality: MobileRelayQuality?
-    private var committedVideoPath: MediaSession.Path?
+    private var committedVideoPath: MediaSession.DiagnosticVideoPath = .preparing
+    private var relayVideo: MobileRelayVideo {
+        .init(path: committedVideoPath, peer: relayPeerPathState, privateLAN: relayBridge?.isDirectPrivateLAN == true)
+    }
     public var desiredSettings: StreamSettings { relayQuality?.policy.preferred ?? tuning?.desired ?? appliedSettings }
     public var desiredCodec: VideoCodec { tuning?.desiredCodec ?? appliedCodec }
     public var desiredChroma: VideoChromaSubsampling { tuning?.desiredChroma ?? appliedChroma }
@@ -2018,6 +2021,7 @@ public final class MobileViewerSession: ObservableObject {
                 diagnosticExport?.connected(hello: hello)
                 diagnosticVideo = nil
                 diagnosticExport?.update {
+                    $0.mediaRoute = .negotiating
                     $0.routeSelectionReason = accountRouteSelectionReason
                     $0.controlRoute = activeAccountRoute?.diagnosticControlRoute ?? (activeTailnetBridge != nil ? .tailnet : usingRelayTransport ? .relay : .direct)
                 }
@@ -2205,11 +2209,18 @@ public final class MobileViewerSession: ObservableObject {
                             activeRelayBridge?.receiveDirectPeerCandidates(datagramID: id, candidates: cands)
                         }
                     }
-                    media.onState = { [weak self] state in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.attemptGeneration == generation else { return }
+                    media.onDiagnosticVideoPath = { [weak self, weak media] path in
+                        guard case .committed = path else { return }
+                        DispatchQueue.main.async {
+                            guard let self, let media, self.mediaSession === media, self.attemptGeneration == generation else { return }
+                            self.commitVideoPath(path)
+                        }
+                    }
+                    media.onState = { [weak self, weak media] state in
+                        DispatchQueue.main.async {
+                            guard let self, let media, self.mediaSession === media, self.attemptGeneration == generation else { return }
                             if self.usingRelayTransport {
-                                self.refreshRelayPathLabel(baseMediaState: state)
+                                if self.committedVideoPath == .preparing { self.mediaPathLabel = "中继 · " + state }
                             } else {
                                 self.mediaPathLabel = self.directProxy == nil ? state : "出站代理 · 代理端 DNS · " + state
                             }
@@ -2285,7 +2296,10 @@ public final class MobileViewerSession: ObservableObject {
                     self.clipboardCoordinator?.bindMediaSession(media)
                     media.start()
                 } else {
-                    mediaPathLabel = directProxy == nil ? "TLS 控制通道兼容流" : "出站代理 · 代理端 DNS · TLS 控制通道"
+                    commitVideoPath(.committed(.shared, relayedUDP: false))
+                    if !usingRelayTransport {
+                        mediaPathLabel = directProxy == nil ? "TLS 控制通道兼容流" : "出站代理 · 代理端 DNS · TLS 控制通道"
+                    }
                 }
 
                 synchronizeScenePause()
@@ -2790,14 +2804,6 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func bindRelayQuality(_ media: MediaSession, generation: UInt64) {
-        media.onDiagnosticVideoPath = { [weak self] path in
-            guard case .committed(let selected, _) = path else { return }
-            DispatchQueue.main.async {
-                guard let self, self.attemptGeneration == generation else { return }
-                self.committedVideoPath = selected
-                self.syncRelayBudget()
-            }
-        }
         media.onPathSwitch = { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self, self.attemptGeneration == generation else { return }
@@ -2821,7 +2827,7 @@ public final class MobileViewerSession: ObservableObject {
         media.onSample = { [weak self] sample in
             DispatchQueue.main.async {
                 guard let self, self.attemptGeneration == generation else { return }
-                let peer = self.committedVideoPath == .udp && self.relayPeerPathState.isDirect
+                let peer = self.relayVideo.punched
                 self.relayBridge?.observeMediaLoss(peer ? sample.measuredLoss : nil)
                 if let next = self.relayQuality?.policy.observe(sample, now: SessionClock.now) {
                     self.applyRelayQuality(next)
@@ -2831,7 +2837,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func syncRelayBudget() {
-        if let next = relayQuality?.updateRoute(committedUDP: committedVideoPath == .udp,
+        if let next = relayQuality?.updateRoute(committedUDP: committedVideoPath.usesRelayDatagrams,
             direct: relayPeerPathState.isDirect, ticketKbps: relayBridge?.ticketRateLimitKbps, now: SessionClock.now) {
             applyRelayQuality(next)
         }
@@ -2845,23 +2851,22 @@ public final class MobileViewerSession: ObservableObject {
         tuning = videoTuning
     }
 
-    private func refreshRelayPathLabel(baseMediaState: String? = nil) {
-        switch relayPeerPathState {
-        case .direct(.host):
-            mediaPathLabel = "打洞直连 · 局域网"
-        case .direct(.srflx), .direct(.prflx):
-            mediaPathLabel = "打洞直连 · P2P UDP"
-        case .checking:
-            mediaPathLabel = "中继 UDP · 正在打洞"
-        case .relayFaster:
-            mediaPathLabel = "中继 UDP · 速率更优"
-        case .relay, .unreachable:
-            if let base = baseMediaState {
-                mediaPathLabel = base.hasPrefix("中继") ? base : "中继 \(base)"
-            } else if !mediaPathLabel.hasPrefix("中继") && !mediaPathLabel.hasPrefix("打洞") {
-                mediaPathLabel = "中继 UDP 视频"
-            }
+    private func commitVideoPath(_ path: MediaSession.DiagnosticVideoPath) {
+        committedVideoPath = path
+        if usingRelayTransport {
+            syncRelayBudget()
+            refreshRelayPathLabel()
+        } else {
+            let tailnet = activeTailnetBridge != nil || activeAccountRoute?.kind == .line
+            diagnosticExport?.update { $0.mediaRoute = path.diagnosticMedia(relayControl: false, directPeer: false, tailnet: tailnet) }
         }
+    }
+
+    private func refreshRelayPathLabel() {
+        guard usingRelayTransport, case .committed = committedVideoPath else { return }
+        let video = relayVideo
+        mediaPathLabel = video.label
+        diagnosticExport?.update { $0.mediaRoute = video.media }
     }
 
     @Published private(set) var cellularPath = false
@@ -2960,7 +2965,7 @@ public final class MobileViewerSession: ObservableObject {
         activeTailnetBridge = nil
         tuning = nil
         relayQuality = nil
-        committedVideoPath = nil
+        committedVideoPath = .preparing
         queuedQualityPresetID = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil

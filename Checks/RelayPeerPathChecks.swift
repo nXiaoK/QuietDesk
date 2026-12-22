@@ -1027,7 +1027,17 @@ func runRelayPeerPathChecks() {
         queue.sync { pipe.enableAssist(secret: Data(repeating: 7, count: 32)) }
         let first = published.read()
         try check(first.count == 1 && first[0].contains { $0.kind == .host }, "No interface candidate was published: \(first)")
-        queue.sync { pipe.networkPathChanged(); pipe.networkPathChanged() }
+        let transport = LocalNetworkPath.Transport(NWPathMonitor().currentPath)
+        let route = RelayAssistedPipe.MonitoredRoute(transport: transport, preferredInterface: 1, gateways: [])
+        let gateway = RelayAssistedPipe.MonitoredRoute(transport: transport, preferredInterface: 1,
+                                                       gateways: [.hostPort(host: "192.0.2.1", port: 1)])
+        let moved = RelayAssistedPipe.MonitoredRoute(transport: transport, preferredInterface: 2, gateways: gateway.gateways)
+        let resets = queue.sync {
+            _ = pipe.refreshNetworkPath(route)
+            return [route, gateway, gateway, moved, moved].map { pipe.refreshNetworkPath($0) }
+        }
+        try check(resets == [false, true, false, true, false],
+                  "Only a changed gateway or interface should interrupt video retry backoff: \(resets)")
         let after = published.read()
         queue.sync { pipe.close() }
         try check(after.count == 1, "An unchanged network replaced the candidate ports: \(after)")

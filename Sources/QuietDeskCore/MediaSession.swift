@@ -168,23 +168,6 @@ public final class MediaSession: @unchecked Sendable {
         var completesOriginals = false
         var submittedPrefix = 0
     }
-    private struct PathFingerprint: Equatable {
-        let status: NWPath.Status
-        let wifi: Bool
-        let ethernet: Bool
-        let cellular: Bool
-        let loopback: Bool
-        let other: Bool
-        let ipv4: Bool
-        let ipv6: Bool
-
-        init(_ path: NWPath) {
-            status = path.status; wifi = path.usesInterfaceType(.wifi)
-            ethernet = path.usesInterfaceType(.wiredEthernet); cellular = path.usesInterfaceType(.cellular)
-            loopback = path.usesInterfaceType(.loopback); other = path.usesInterfaceType(.other)
-            ipv4 = path.supportsIPv4; ipv6 = path.supportsIPv6
-        }
-    }
     private let queue = DispatchQueue(label: "quietdesk.media-session", qos: .userInteractive)
     private let control: Peer
     private let key: PairingKey
@@ -297,7 +280,7 @@ public final class MediaSession: @unchecked Sendable {
     private var pendingAuxiliary: [ObjectIdentifier: Peer] = [:]
     private var timer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
-    private var pathFingerprint: PathFingerprint?
+    private var pathFingerprint: LocalNetworkPath.Transport?
     private var policy: MediaPathPolicy
     private var active: (stream: MediaStreamID, path: Path, localNetwork: Bool)?
     private var transaction: Transaction?
@@ -403,7 +386,7 @@ public final class MediaSession: @unchecked Sendable {
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 guard let self, !self.stopped else { return }
-                let fingerprint = PathFingerprint(path)
+                let fingerprint = LocalNetworkPath.Transport(path)
                 if let previous = self.pathFingerprint, previous != fingerprint { self.networkPathChanged() }
                 self.pathFingerprint = fingerprint
             }

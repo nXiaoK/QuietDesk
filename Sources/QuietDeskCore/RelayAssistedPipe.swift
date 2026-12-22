@@ -112,7 +112,12 @@ final class RelayAssistedPipe {
     private var keepalive: DispatchSourceTimer?
     private var ticker: DispatchSourceTimer?
     private var monitor: NWPathMonitor?
-    private var monitorPrimed = false
+    struct MonitoredRoute: Equatable {
+        let transport: LocalNetworkPath.Transport
+        let preferredInterface: Int?
+        let gateways: Set<NWEndpoint>
+    }
+    private var monitoredRoute: MonitoredRoute?
 
     /// Without `interfaceCandidates` only the node-observed mapping is tried; no interface address is shared.
     init(endpoint: RelayEndpoint, id: Data, key: Data, side: UInt8, mode: RelayPeerAssistMode, queue: DispatchQueue,
@@ -307,21 +312,31 @@ final class RelayAssistedPipe {
         }
         ticker = timer; timer.resume()
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] _ in
+        monitor.pathUpdateHandler = { [weak self] path in
             guard let self, !self.closed else { return }
-            guard self.monitorPrimed else { self.monitorPrimed = true; return }
-            self.networkPathChanged()
+            let route = MonitoredRoute(transport: LocalNetworkPath.Transport(path),
+                                       preferredInterface: path.availableInterfaces.first?.index,
+                                       gateways: Set(path.gateways))
+            if self.refreshNetworkPath(route), let agent = self.agent {
+                self.perform(agent.networkChanged(now: SessionClock.now))
+            }
         }
         self.monitor = monitor; monitor.start(queue: queue)
     }
 
-    func networkPathChanged() {
-        guard !closed, mode != .off, let agent else { return }
+    /// Returns whether a new route justifies resetting the peer's retry delay.
+    func refreshNetworkPath(_ route: MonitoredRoute) -> Bool {
+        let previous = monitoredRoute
+        monitoredRoute = route
+        guard !closed, mode != .off, let previous else { return false }
         mappingRefresh = RelayMappingRefresh()
         // Refresh the node's view of our mapping right away rather than at the next 15-second keepalive.
         sendRelay(Data(), observeMappings: true)
+        // NWPathMonitor can repeat an unchanged route. Refresh our mapping
+        // and candidates, but don't cancel a failed video's retry delay.
+        let oldAddresses = localCandidateAddresses
         refreshLocalCandidates(rebuildSockets: true)
-        perform(agent.networkChanged(now: SessionClock.now))
+        return previous != route || oldAddresses != localCandidateAddresses
     }
 
     private func refreshLocalCandidates(rebuildSockets: Bool) {

@@ -3,6 +3,24 @@ import Network
 
 /// Confirms a directly attached physical subnet from the connected path, never from latency or private address ranges.
 public enum LocalNetworkPath {
+    struct Transport: Equatable {
+        let status: NWPath.Status
+        let wifi: Bool
+        let ethernet: Bool
+        let cellular: Bool
+        let loopback: Bool
+        let other: Bool
+        let ipv4: Bool
+        let ipv6: Bool
+
+        init(_ path: NWPath) {
+            status = path.status; wifi = path.usesInterfaceType(.wifi)
+            ethernet = path.usesInterfaceType(.wiredEthernet); cellular = path.usesInterfaceType(.cellular)
+            loopback = path.usesInterfaceType(.loopback); other = path.usesInterfaceType(.other)
+            ipv4 = path.supportsIPv4; ipv6 = path.supportsIPv6
+        }
+    }
+
     public struct InterfaceAddress {
         public let address: NWEndpoint.Host
         public let netmask: Data

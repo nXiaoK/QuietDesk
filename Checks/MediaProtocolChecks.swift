@@ -36,6 +36,23 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         events.compactMap { if case .terminal(_, let sequence, _) = $0 { return sequence }; return nil }
     }
 
+    run("Media buffer clocks reject invalid starts and ignore backward and nonfinite samples independently") {
+        try rejects { _ = try MediaFrameReassembler(stream: stream, clock: { .nan }) }
+        try rejects { _ = try MediaRetransmissionCache(stream: stream, clock: { .infinity }) }
+        try rejects { _ = try MediaFrameReassembler(stream: stream, firstFrameID: .max) }
+        try rejects { _ = try MediaRetransmissionCache(stream: stream, firstFrameID: .max) }
+        let source = MediaCheckClock()
+        var receive = try MediaBufferClock { source.now }
+        var send = try MediaBufferClock { source.now }
+        source.now = 7
+        try require(receive.now() == 7, "Receive time did not advance")
+        for sample in [2.0, .nan, .infinity, -.infinity] {
+            source.now = sample
+            try require(receive.now() == 7 && send.now() == 2, "Media buffer time escaped its domain")
+        }
+        source.now = 9
+        try require(receive.now() == 9 && send.now() == 9, "Valid clock sample was ignored")
+    }
     run("Reference refresh stays within a decoded stream and cannot skip an outstanding decode or restart a new epoch") {
         try rejects { try MediaControl(.stats, sessionID: session, encodeMilliseconds: 3, referenceRefreshV1: true).validate() }
         let first = try frame(1, idr: true), next = try frame(3)

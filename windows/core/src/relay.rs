@@ -38,6 +38,7 @@ pub use android_trust::install_android_relay_system_anchors;
 mod budget;
 mod candidates;
 mod mux;
+mod path_quality;
 mod sockets;
 mod udp;
 #[cfg(windows)]
@@ -1280,6 +1281,7 @@ pub struct RelayPeerAgent {
     remotes: Vec<RemoteEntry>,
     cursor: usize,
     pending: HashMap<u64, PendingProbe>,
+    quality: path_quality::PathQuality,
     failures: usize,
     host_checks_until_s: f64,
     last_direct_recv_s: f64,
@@ -1319,6 +1321,7 @@ impl RelayPeerAgent {
             remotes: Vec::new(),
             cursor: 0,
             pending: HashMap::new(),
+            quality: Default::default(),
             failures: 0,
             host_checks_until_s: 0.0,
             last_direct_recv_s: 0.0,
@@ -1495,6 +1498,9 @@ impl RelayPeerAgent {
                 };
                 let rtt = (now_s - entry.sent_s).max(0.0005);
                 let Some(target) = entry.target else {
+                    if normalized_src.is_none() {
+                        self.quality.record(false, Some(rtt), now_s);
+                    }
                     return (None, Vec::new());
                 };
                 if normalized_src.is_none() {
@@ -1503,6 +1509,7 @@ impl RelayPeerAgent {
                 self.last_direct_check_recv_s = now_s;
                 if entry.keepalive {
                     if Some(target) == self.selected {
+                        self.quality.record(true, Some(rtt), now_s);
                         self.last_direct_recv_s = now_s;
                     }
                 } else if let Some(idx) = self.index_for_verified(target, now_s) {
@@ -1551,6 +1558,7 @@ impl RelayPeerAgent {
                     self.last_direct_recv_s = now_s;
                     self.last_keepalive_s = now_s;
                     self.last_renominate_s = now_s;
+                    self.quality.selected(self.remotes.iter().find(|r| r.addr == target).and_then(|r| r.rtt_s));
                     return (None, self.set_state(RelayPeerPathState::Direct(kind)));
                 }
                 (None, Vec::new())
@@ -1578,7 +1586,13 @@ impl RelayPeerAgent {
     }
 
     pub fn tick(&mut self, now_s: f64) -> Vec<PeerAction> {
-        self.pending.retain(|_, p| now_s - p.sent_s <= 1.0);
+        self.pending.retain(|_, p| {
+            let fresh = now_s - p.sent_s <= 1.0;
+            if !fresh && p.keepalive && self.side == 0 {
+                self.quality.record(p.target.is_some(), None, now_s);
+            }
+            fresh
+        });
         if self.mode == RelayPeerAssistMode::Off {
             return Vec::new();
         }
@@ -1603,19 +1617,26 @@ impl RelayPeerAgent {
                         actions.push(PeerAction::SendViaRelay(pkt));
                     }
                 }
+                if self.quality.due(now_s, true) {
+                    actions.extend(self.send_check(None, now_s, true));
+                }
                 if let Some(first_ok) = first_ok_s
                     && let Some(best) =
                         self.remotes.iter().filter(|r| r.rtt_s.is_some()).min_by(|a, b| a.rtt_s.unwrap().partial_cmp(&b.rtt_s.unwrap()).unwrap())
                 {
-                    let settled = (now_s - first_ok >= 0.15) || self.remotes.iter().all(|r| r.rtt_s.is_some());
-                    if settled {
-                        let tx_id = self.next_tx_id();
-                        let target = best.addr;
-                        let kind = best.kind;
-                        self.phase = PeerPhase::Nominating { target, kind, tx_id, started_s: now_s, next_send_s: now_s };
-                        actions.extend(self.viewer_tick(now_s));
-                        return actions;
+                    let settled = self.remotes.iter().all(|r| r.rtt_s.is_some());
+                    match self.quality.choice(self.mode, best, settled, first_ok, now_s) {
+                        path_quality::Choice::Wait => return actions,
+                        path_quality::Choice::PreferRelay => actions.extend(self.prefer_relay(now_s)),
+                        path_quality::Choice::Nominate => {
+                            let tx_id = self.next_tx_id();
+                            let target = best.addr;
+                            let kind = best.kind;
+                            self.phase = PeerPhase::Nominating { target, kind, tx_id, started_s: now_s, next_send_s: now_s };
+                            actions.extend(self.viewer_tick(now_s));
+                        }
                     }
+                    return actions;
                 }
                 if now_s - started_s >= 5.0 {
                     actions.extend(self.fail(now_s));
@@ -1643,6 +1664,14 @@ impl RelayPeerAgent {
                 if now_s - self.last_keepalive_s >= 0.25 {
                     self.last_keepalive_s = now_s;
                     actions.extend(self.send_check(Some(sel), now_s, true));
+                }
+                if self.quality.due(now_s, false) {
+                    actions.extend(self.send_check(None, now_s, true));
+                }
+                if self.mode == RelayPeerAssistMode::Automatic && self.quality.degraded(now_s) {
+                    actions.extend(self.release_notice());
+                    actions.extend(self.prefer_relay(now_s));
+                    return actions;
                 }
                 // A one-way outage can expire the host's selection while the viewer
                 // still receives video. Checks alone never authorize the host to resume.
@@ -1695,6 +1724,7 @@ impl RelayPeerAgent {
         self.reschedule(now_s);
         self.pending.clear();
         self.selected = None;
+        self.quality = Default::default();
         self.phase = PeerPhase::Checking { started_s: now_s, first_ok_s: None };
         self.last_attempt_sent_s = now_s;
         let mut actions = self.seal(QdpKind::Attempt, &[], true).map(|pkt| vec![PeerAction::SendViaRelay(pkt)]).unwrap_or_default();
@@ -1712,7 +1742,13 @@ impl RelayPeerAgent {
         self.set_state(RelayPeerPathState::Unreachable)
     }
 
-    fn lost(&mut self, now_s: f64, since_s: f64) -> Vec<PeerAction> {
+    fn prefer_relay(&mut self, now_s: f64) -> Vec<PeerAction> {
+        self.selected = None;
+        self.phase = PeerPhase::Idle { next_s: Some(now_s + 60.0) };
+        self.set_state(RelayPeerPathState::RelayFaster)
+    }
+
+    fn release_notice(&mut self) -> Vec<PeerAction> {
         let mut actions = Vec::new();
         if let Some(pkt) = self.seal(QdpKind::Release, &[], true) {
             actions.push(PeerAction::SendViaRelay(pkt));
@@ -1722,6 +1758,11 @@ impl RelayPeerAgent {
         {
             actions.push(PeerAction::SendDirect(pkt, sel));
         }
+        actions
+    }
+
+    fn lost(&mut self, now_s: f64, since_s: f64) -> Vec<PeerAction> {
+        let mut actions = self.release_notice();
         if now_s - since_s >= 300.0 {
             self.failures = 0;
         }

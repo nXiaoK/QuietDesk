@@ -57,6 +57,9 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
     private let start = SessionClock.now
     private let lock = NSLock()
     private var report: Report
+    // A closing P2P pipe restores its relay binding. Keep that change in
+    // the timeline without replacing the last decoded transport.
+    private var committedVideo = false
     private var lastSubmission: Task<Void, Never>?
     private var checkpoint: Task<Void, Never>?
 
@@ -137,7 +140,7 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
         lock.withLock {
             guard report.reason == nil else { return }
             report.controlRoute = export.controlRoute
-            if let route = export.mediaRoute, route != previousRoute, route != report.mediaRoute {
+            if !committedVideo, let route = export.mediaRoute, route != previousRoute, route != report.mediaRoute {
                 report.mediaRoute = route
                 scheduleCheckpoint()
             }
@@ -166,7 +169,8 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
                 report.droppedMedia &+= 1
             }
             report.mediaTransitions.append(.init(event, atMs: elapsed))
-            if let path = event.committedPath {
+            if event.phase == .committed, let path = event.committedPath {
+                committedVideo = true
                 report.mediaRoute = path.diagnosticMedia(relayControl: report.controlRoute == .relay,
                                                         directPeer: event.directPeer, tailnet: report.controlRoute == .tailnet)
             }

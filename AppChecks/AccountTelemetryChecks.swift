@@ -96,6 +96,12 @@ private struct AccountTelemetryChecks {
                 retryMilliseconds: nil, retryAttempt: nil, pongAge: 12, videoAge: nil, decodeAge: nil, feedbackAge: nil,
                 repairAge: nil, expiredAge: nil, incompleteRepair: false, settledFragments: 0, lostFragments: 0, lossPermille: nil))
         }
+        // A relay-to-peer or peer-to-relay change at teardown is not a decoded keyframe.
+        export.recordMediaPath(.init(connectionID: 123, phase: .outerChanged, epoch: 70, path: .udp,
+            relayedUDP: true, directPeer: true, samePath: false, cause: nil, failure: nil,
+            retryMilliseconds: nil, retryAttempt: nil, pongAge: 12, videoAge: nil, decodeAge: nil, feedbackAge: nil,
+            repairAge: nil, expiredAge: nil, incompleteRepair: false, settledFragments: 0, lostFragments: 0, lossPermille: nil))
+        export.route(.init(control: .relay, media: .punchedUDP, node: "private.address.invalid"))
         export.update { $0.roundTripMilliseconds = 13 }
         _ = DiagnosticExportRecorder.begin(platform: .iOS)
         export.finishReporting(.local, traffic: .init(sentBytes: 12, receivedBytes: 765))
@@ -112,7 +118,8 @@ private struct AccountTelemetryChecks {
         let final = viewers.last!
         let media = final["mediaTransitions"] as! [[String: Any]]
         let probes = final["peerObservations"] as! [[String: Any]]
-        precondition(media.count == 64 && media[0]["epoch"] as? Int == 7 && final["droppedMedia"] as? Int == 6)
+        precondition(media.count == 64 && media[0]["epoch"] as? Int == 8 && final["droppedMedia"] as? Int == 7)
+        precondition(media.last?["phase"] as? Int == 7 && media.last?["directPeer"] as? Bool == true)
         precondition(probes.count == 32 && probes[31]["peerTrace"] as? Int == 456 && final["droppedPeer"] as? Int == 38)
         precondition(final["mediaRoute"] as? String == "relayUDP" && final["receivedBytes"] as? Int == 765)
         precondition(final["firstFrameMs"] != nil && final["roundTripMs"] as? Int == 13)

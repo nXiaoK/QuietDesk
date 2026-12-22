@@ -177,7 +177,9 @@ impl State {
         let tailnet = report.control_route == Some(Control::Tailnet);
         let relayed_udp = observation.path == 1 && relay;
         let direct_peer = relayed_udp && self.direct;
-        if matches!(observation.phase, 2 | 7) {
+        // Retiring a direct pipe can change the outer route during shutdown.
+        // Only video commits should replace the last decoded transport.
+        if observation.phase == 2 {
             report.media_route = Some(match observation.path {
                 1 if direct_peer => "punchedUDP",
                 1 if relay => "relayUDP",
@@ -468,7 +470,7 @@ mod tests {
         assert!(valid_revision(end["reportID"].as_str().unwrap()));
         assert_eq!(start["result"], "connecting");
         assert_eq!(end["result"], "ended");
-        assert_eq!(end["mediaRoute"], "relayUDP");
+        assert_eq!(end["mediaRoute"], "punchedUDP");
         assert_eq!(end["roundTripMs"], 16);
         assert_eq!(end["videoKbps"], 10_000);
         assert_eq!(end["mediaTransitions"].as_array().unwrap().len(), 64);

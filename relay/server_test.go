@@ -711,8 +711,9 @@ func silent(t *testing.T, conn net.Conn, wait time.Duration) {
 
 func TestAssistedLeaseExchangesCandidatesOnlyAfterBothConsent(t *testing.T) {
 	f := newFixture(t, Config{})
+	owner := randomKey(t)
 	registration := f.dial(t)
-	write(t, registration, Message{Op: "register", AccessKey: f.access, DeviceID: deviceA, OwnerKey: randomKey(t), Assist: true})
+	write(t, registration, Message{Op: "register", AccessKey: f.access, DeviceID: deviceA, OwnerKey: owner, Assist: true})
 	read(t, registration, "registered")
 	lease := f.dial(t)
 	write(t, lease, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access, Assist: true})
@@ -791,6 +792,42 @@ func TestAssistedLeaseExchangesCandidatesOnlyAfterBothConsent(t *testing.T) {
 	read(t, lease, "pong")
 	write(t, registration, Message{Op: "ping"})
 	read(t, registration, "pong")
+
+	// The viewer changes its mapping during a registration outage. No extra
+	// assist request or binding change should be needed to deliver it on resume.
+	registration.Close()
+	until(t, func() bool { return f.server.Snapshot().OnlineDevices == 0 })
+	moved := dialUDP()
+	send(moved, 0, viewer.DatagramKey)
+	expectedHost[0].Port = port(moved)
+	until(t, func() bool {
+		f.server.mu.RLock()
+		defer f.server.mu.RUnlock()
+		entry := f.server.datagrams[id]
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return int(entry.addresses[0].Port()) == port(moved) && len(entry.notify) == 0
+	})
+	resumed := f.dial(t)
+	write(t, resumed, Message{Op: "register", AccessKey: f.access, DeviceID: deviceA, OwnerKey: owner, Assist: true})
+	read(t, resumed, "registered")
+	update := read(t, resumed, "peerCandidates")
+	if !bytes.Equal(update.DatagramID, id[:]) || candidateKey(update.Candidates) != candidateKey(expectedHost) {
+		t.Fatalf("resumed host missed the current viewer mapping: %v", update.Candidates)
+	}
+	send(moved, 0, viewer.DatagramKey)
+	silent(t, resumed, 100*time.Millisecond)
+	silent(t, lease, 100*time.Millisecond)
+	resumed.Close()
+	until(t, func() bool { return f.server.Snapshot().OnlineDevices == 0 })
+	disabled, _ := f.register(t, deviceA, owner)
+	send(viewerSocket, 0, viewer.DatagramKey)
+	silent(t, disabled, 1200*time.Millisecond)
+	write(t, lease, Message{Op: "ping"})
+	read(t, lease, "pong")
 }
 
 func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {

@@ -114,6 +114,7 @@ type host struct {
 	registration string
 	conn         net.Conn
 	writeMu      sync.Mutex
+	registered   chan struct{}
 	done         chan struct{}
 	assist       bool
 	ticket       bool
@@ -824,7 +825,8 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 	if err != nil {
 		return
 	}
-	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist, ticket: ticketAuth}
+	h := &host{id: message.DeviceID, registration: registration, conn: conn, registered: make(chan struct{}),
+		done: make(chan struct{}), assist: message.Assist, ticket: ticketAuth}
 	var code string
 	if ticketAuth {
 		code = s.addTicketHost(h)
@@ -887,10 +889,12 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 			go func() { defer s.wg.Done(); s.releaseOrphans(h) }()
 		}
 	}()
-	if h.send(Message{Op: "registered", Registration: registration,
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if WriteMessage(conn, Message{Op: "registered", Registration: registration,
 		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil {
 		return
 	}
+	close(h.registered)
 	for {
 		conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		request, err := ReadMessage(conn)
@@ -942,6 +946,17 @@ func (s *Server) adoptOrphans(h *host) {
 	for _, lease := range s.datagrams {
 		if orphan(lease.host) {
 			lease.host = h
+			lease.mu.Lock()
+			// Delivery to the previous control stream says nothing about the new one.
+			lease.announced[1] = ""
+			if !h.assist {
+				lease.consent[1] = false
+				lease.local[1] = nil
+			}
+			if lease.assist && lease.consent[0] && lease.consent[1] && !lease.closed {
+				lease.wake()
+			}
+			lease.mu.Unlock()
 		}
 	}
 }
@@ -1018,33 +1033,54 @@ func (s *Server) announce(id [16]byte, lease *datagramLease) bool {
 		return false
 	}
 	lease.mu.Lock()
-	if !lease.consent[0] || !lease.consent[1] {
+	if lease.closed || !lease.assist || !lease.consent[0] || !lease.consent[1] {
 		lease.mu.Unlock()
 		s.mu.RUnlock()
 		return false
 	}
 	var lists [2][]Candidate
-	var changed [2]bool
+	var keys [2]string
 	for side := range lists {
 		list := lease.peerCandidates(1 - side)
 		key := candidateKey(list)
 		if len(list) > 0 && key != lease.announced[side] {
-			lists[side], changed[side], lease.announced[side] = list, true, key
+			lists[side], keys[side] = list, key
 		}
 	}
 	h := lease.host
 	lease.mu.Unlock()
 	s.mu.RUnlock()
-	if changed[0] {
-		lease.writeViewer(Message{Op: "peerCandidates", DatagramID: id[:], Candidates: lists[0]})
+	// The notification worker serializes sends and coalesces new mappings. Do
+	// not hold either lock over I/O or acknowledge an obsolete registration.
+	for side, list := range lists {
+		if len(list) == 0 {
+			continue
+		}
+		send := lease.writeViewer
+		if side == 1 {
+			send = h.send
+		}
+		if send(Message{Op: "peerCandidates", DatagramID: id[:], Candidates: list}) != nil {
+			continue
+		}
+		s.mu.RLock()
+		if s.datagrams[id] == lease && (side == 0 || lease.host == h) {
+			lease.mu.Lock()
+			lease.announced[side] = keys[side]
+			lease.mu.Unlock()
+		}
+		s.mu.RUnlock()
 	}
-	if changed[1] {
-		h.send(Message{Op: "peerCandidates", DatagramID: id[:], Candidates: lists[1]})
-	}
-	return changed[0] || changed[1]
+	return keys[0] != "" || keys[1] != ""
 }
 
 func (h *host) send(message Message) error {
+	// A new circuit or retained lease can see the host before its first reply.
+	select {
+	case <-h.registered:
+	case <-h.done:
+		return net.ErrClosed
+	}
 	h.writeMu.Lock()
 	defer h.writeMu.Unlock()
 	h.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))

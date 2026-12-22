@@ -177,6 +177,42 @@ func (lease *datagramLease) wake() {
 	}
 }
 
+// Incomplete first lists can consume the next mapping on both NATs before
+// either peer has the two observations needed to predict it. Only delay the
+// first candidate publication, never consent, media forwarding or a rebind.
+func (lease *datagramLease) waitForCandidateUpdate(first bool) bool {
+	var deadline <-chan time.Time
+	for {
+		select {
+		case <-lease.done:
+			return false
+		case <-deadline:
+			return true
+		case <-lease.notify:
+		}
+		if !first || lease.probePort == 0 || lease.mappingsReady() {
+			return true
+		}
+		if deadline == nil {
+			// Bound the wait even if the auxiliary port is blocked or a peer
+			// never probes it. Further notifications cannot extend the window.
+			deadline = time.After(300 * time.Millisecond)
+		}
+	}
+}
+
+func (lease *datagramLease) mappingsReady() bool {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	for side, primary := range lease.addresses {
+		same, _ := lease.probeMappings(side)
+		if !primary.IsValid() || !same.IsValid() {
+			return false
+		}
+	}
+	return true
+}
+
 func (lease *datagramLease) writeViewer(message Message) error {
 	lease.viewerMu.Lock()
 	defer lease.viewerMu.Unlock()
@@ -1263,12 +1299,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	defer meter.activeChange(-1)
 	if lease.assist {
 		go func() {
-			for {
-				select {
-				case <-lease.notify:
-				case <-lease.done:
-					return
-				}
+			for first := true; lease.waitForCandidateUpdate(first); first = false {
 				if !s.announce(id, lease) {
 					continue
 				}
@@ -1348,13 +1379,18 @@ func (lease *datagramLease) observeProbe(side byte, observed netip.AddrPort) boo
 	return true
 }
 
+// Called with lease.mu held, just like peerCandidates.
+func (lease *datagramLease) probeMappings(side int) (same, other netip.AddrPort) {
+	if lease.addresses[side].Addr().Is6() {
+		return lease.probeIPv6[side], lease.probeIPv4[side]
+	}
+	return lease.probeIPv4[side], lease.probeIPv6[side]
+}
+
 func (lease *datagramLease) peerCandidates(side int) []Candidate {
 	list := make([]Candidate, 0, MaxPeerCandidates)
 	primary := lease.addresses[side]
-	same, other := lease.probeIPv4[side], lease.probeIPv6[side]
-	if primary.Addr().Is6() {
-		same, other = other, same
-	}
+	same, other := lease.probeMappings(side)
 	for _, address := range [...]netip.AddrPort{primary, same, other} {
 		if candidate, ok := ReflexiveCandidate(address); ok && !slices.Contains(list, candidate) {
 			list = append(list, candidate)

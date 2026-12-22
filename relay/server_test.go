@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -707,7 +708,7 @@ func silent(t *testing.T, conn net.Conn, wait time.Duration) {
 	t.Helper()
 	conn.SetReadDeadline(time.Now().Add(wait))
 	if message, err := ReadMessage(conn); err == nil {
-		t.Fatalf("unexpected %s before consent", message.Op)
+		t.Fatalf("unexpected %s during quiet interval", message.Op)
 	} else if e, ok := err.(net.Error); !ok || !e.Timeout() {
 		t.Fatalf("connection failed while waiting: %v", err)
 	}
@@ -858,6 +859,42 @@ func TestAssistedLeaseExchangesCandidatesOnlyAfterBothConsent(t *testing.T) {
 	read(t, lease, "pong")
 }
 
+func TestInitialCandidateWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lease := &datagramLease{notify: make(chan struct{}, 1), done: make(chan struct{})}
+		lease.addresses = [2]netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:4000"), netip.MustParseAddrPort("[2001:db8::2]:5000")}
+		check := func(first bool, want time.Duration, ok bool) {
+			t.Helper()
+			lease.wake()
+			start := time.Now()
+			got := lease.waitForCandidateUpdate(first)
+			if got != ok || time.Since(start) != want {
+				t.Fatalf("candidate wake=%v after %s, want %v after %s", got, time.Since(start), ok, want)
+			}
+		}
+		check(true, 0, true) // No auxiliary listener.
+		lease.probePort = 7444
+		check(false, 0, true) // Subsequent changes keep their existing pacing.
+		lease.observeProbe(0, lease.addresses[0])
+		lease.observeProbe(1, netip.MustParseAddrPort("192.0.2.2:5001"))
+		// The other family is useful but cannot complete a pair. Repeated
+		// notifications must not move the deadline if this port is blocked.
+		time.AfterFunc(250*time.Millisecond, lease.wake)
+		check(true, 300*time.Millisecond, true)
+		time.AfterFunc(50*time.Millisecond, func() {
+			lease.mu.Lock()
+			lease.observeProbe(1, lease.addresses[1])
+			lease.mu.Unlock()
+			lease.wake()
+		})
+		check(true, 50*time.Millisecond, true)
+		check(true, 0, true) // Two equal mappings are still two observations.
+		lease.probeIPv4[0] = netip.AddrPort{}
+		time.AfterFunc(time.Millisecond, func() { close(lease.done) })
+		check(true, time.Millisecond, false)
+	})
+}
+
 func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -927,9 +964,17 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	write(t, lease, Message{Op: "assist", DatagramID: id[:]})
 	silent(t, lease, 40*time.Millisecond)
 	write(t, registration, Message{Op: "assist", DatagramID: id[:]})
+	// The viewer's auxiliary observation reaches the relay just after consent.
+	// A premature list would consume the next port on both endpoint-dependent NATs.
+	silent(t, lease, 40*time.Millisecond)
+	viewerProbe := dial(probeAddress)
+	send(viewerProbe, 0, 1, nil, viewer.DatagramKey)
 	viewerCandidates := read(t, lease, "peerCandidates").Candidates
-	read(t, registration, "peerCandidates")
+	hostCandidates := read(t, registration, "peerCandidates").Candidates
 	port := func(conn *net.UDPConn) int { return conn.LocalAddr().(*net.UDPAddr).Port }
+	if len(hostCandidates) != 2 || hostCandidates[0].Port != port(viewerMain) || hostCandidates[1].Port != port(viewerProbe) {
+		t.Fatalf("host got a partial first list: %v", hostCandidates)
+	}
 	expected := []Candidate{{"srflx", "127.0.0.1", port(hostMain)}, {"srflx", "127.0.0.1", port(hostProbe)}}
 	if candidateKey(viewerCandidates) != candidateKey(expected) {
 		t.Fatalf("expected two mappings in observation order, got %v", viewerCandidates)

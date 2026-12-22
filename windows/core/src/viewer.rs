@@ -1733,6 +1733,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
                 ViewerMediaEvent::Committed(stream) => {
+                    self.datagrams.media_committed(self.media.as_ref().and_then(ViewerMedia::committed_path) == Some(MediaPath::Udp));
                     if self.cursor.commit(stream) {
                         self.platform.event(ViewerEvent::Cursor(Arc::new(self.cursor.clone())));
                     }
@@ -1743,8 +1744,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
             }
         }
-        if self.datagrams.verified() && self.media.as_ref().is_some_and(|media| !media.udp_verified()) {
-            self.datagrams.retire();
+        if self.datagrams.verified()
+            && let Some(media) = self.media.as_ref().filter(|media| !media.udp_verified())
+        {
+            if media.lost_udp_playback() {
+                self.datagrams.playback_interrupted();
+            } else {
+                self.datagrams.retire();
+            }
         }
         self.receive_datagrams(after_commit)?;
         // The host must receive committed before a request that interrupts capture to change cursor mode.

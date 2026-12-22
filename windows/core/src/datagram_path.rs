@@ -3,7 +3,7 @@ mod retry;
 use crate::datagram_transport::{self, DatagramEvent, DatagramSender, DatagramTransport};
 use crate::media::{MediaControl, MediaOperation};
 use openssl::rand::rand_bytes;
-use retry::Recovery;
+use retry::{Evidence, Failure, Recovery};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -32,6 +32,7 @@ struct Challenge {
     last_size: usize,
     received: bool,
     last_pong: Option<Instant>,
+    evidence: Option<Evidence>,
 }
 
 impl Challenge {
@@ -65,11 +66,16 @@ impl Challenge {
             return None;
         }
         self.last_pong = Some(now);
+        if let Some(evidence) = &mut self.evidence {
+            evidence.record(sent, now, bytes.len() == MEDIA_PROBE_SIZE);
+        }
         Some(elapsed.max(Duration::from_millis(1)))
     }
 
     fn verified(&self, now: Instant) -> bool {
-        self.received && self.last_pong.is_some_and(|seen| now.duration_since(seen) < NONCE_LIFETIME)
+        self.received
+            && self.last_pong.is_some_and(|seen| now.duration_since(seen) < NONCE_LIFETIME)
+            && self.evidence.as_ref().is_none_or(|proof| proof.ready(now))
     }
 }
 
@@ -177,7 +183,8 @@ impl DatagramPath {
         let (paused, pause_events) = watch::channel(self.paused);
         let (rtt, measured_rtt) = watch::channel(self.rtt);
         let (fresh_probe, probes) = watch::channel(None);
-        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe));
+        let recovering = media_probe && !host && self.recovery.deadline().is_some();
+        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe, recovering));
         self.driver = Some(PathDriver { send, events: received, paused, fresh_probe, rtt: measured_rtt, task });
         true
     }
@@ -204,19 +211,33 @@ impl DatagramPath {
     }
 
     pub fn retire(&mut self) {
+        self.retire_after(Failure::Other);
+    }
+
+    pub fn playback_interrupted(&mut self) {
+        self.retire_after(Failure::Interrupted);
+    }
+
+    pub fn media_committed(&mut self, udp: bool) {
+        if self.credentials.is_some_and(|ep| !ep.host && ep.media_probe) {
+            self.recovery.relay_committed(udp, Instant::now());
+        }
+    }
+
+    fn retire_after(&mut self, cause: Failure) {
         if self.driver.take().is_some() {
-            self.schedule_probe(Instant::now());
+            self.schedule_probe(Instant::now(), cause);
         }
         self.probe_by = None;
         self.verified = false;
     }
 
-    fn schedule_probe(&mut self, now: Instant) {
+    fn schedule_probe(&mut self, now: Instant, cause: Failure) {
         if self.credentials.is_some_and(|endpoint| endpoint.host) {
             // Dropping the DTLS task releases its socket on the runtime. Re-bind for the viewer's next attempt.
             self.listen_after = Some(now + PROBE_INTERVAL);
         } else {
-            self.recovery.failed(now);
+            self.recovery.failed(now, cause);
         }
     }
 
@@ -265,7 +286,7 @@ impl DatagramPath {
                     if target.host {
                         self.listen_after = Some(Instant::now() + Duration::from_secs(2));
                     } else {
-                        self.schedule_probe(Instant::now());
+                        self.schedule_probe(Instant::now(), Failure::Other);
                     }
                 }
                 continue;
@@ -290,7 +311,7 @@ impl DatagramPath {
                     return PathEvent::Verified;
                 }
                 None | Some(PathEvent::Lost) => {
-                    self.retire();
+                    self.retire_after(Failure::Liveness);
                     return PathEvent::Lost;
                 }
                 Some(event) => return event,
@@ -306,8 +327,9 @@ async fn drive(
     mut probes: watch::Receiver<Option<uuid::Uuid>>,
     measured_rtt: watch::Sender<Duration>,
     media_probe: bool,
+    recovering: bool,
 ) {
-    let mut challenge = Challenge::default();
+    let mut challenge = Challenge { evidence: recovering.then(Evidence::default), ..Challenge::default() };
     let mut resumed = Instant::now();
     let mut next_ping = resumed;
     let mut ready = false;
@@ -331,7 +353,7 @@ async fn drive(
                 paused = *pause_events.borrow_and_update();
                 resumed = Instant::now();
                 next_ping = resumed;
-                challenge = Challenge::default();
+                challenge = Challenge { evidence: (recovering && !verified).then(Evidence::default), ..Challenge::default() };
                 continue;
             }
             _ = tokio::time::sleep_until(next_ping), if ready && !paused => {
@@ -386,6 +408,7 @@ async fn drive(
                 }
                 if !paused && !verified && challenge.verified(now) {
                     verified = true;
+                    challenge.evidence = None;
                     log::info!("media UDP path verified");
                     if events.send(PathEvent::Verified).await.is_err() {
                         return;
@@ -400,6 +423,35 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relayed_recovery_waits_for_sustained_full_sized_dtls_echoes() {
+        let address = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let offer = MediaControl {
+            operation: MediaOperation::Offer,
+            session_id: Some(uuid::Uuid::new_v4()),
+            datagram_key: Some(vec![7; 32]),
+            media_probe_v1: Some(true),
+            path: Some("udp".into()),
+            ..crate::media::ViewerMedia::request()
+        };
+        let mut host = DatagramPath::new(Some(address));
+        let mut viewer = DatagramPath::new(Some(address));
+        viewer.request_relay_probes(&mut crate::media::ViewerMedia::request(), true);
+        viewer.recovery.failed(Instant::now(), Failure::Other);
+        assert!(host.offer(&offer, true));
+        let start = Instant::now();
+        assert!(viewer.offer(&offer, false));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            assert!(matches!(host.next().await, PathEvent::Verified));
+            assert!(matches!(viewer.next().await, PathEvent::Verified));
+            assert!(start.elapsed() >= Duration::from_millis(600));
+            assert!(viewer.send(vec![3, 123]));
+            assert!(matches!(host.next().await, PathEvent::Record(3, bytes) if bytes == [3, 123]));
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn a_slow_capture_worker_cannot_starve_the_media_path_challenges() {

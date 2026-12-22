@@ -24,7 +24,11 @@ impl UdpTrials {
         if self.interrupted.back().is_none_or(|at| now.saturating_duration_since(*at) >= Duration::from_millis(250)) {
             self.interrupted.push_back(now);
         }
-        self.interrupted.len() < 3
+        !self.playback_failed()
+    }
+
+    pub fn playback_failed(&self) -> bool {
+        self.interrupted.len() >= 3
     }
 }
 

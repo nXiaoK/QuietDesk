@@ -1156,6 +1156,14 @@ impl ViewerMedia {
         self.active.map(|route| route.stream)
     }
 
+    pub(crate) fn committed_path(&self) -> Option<MediaPath> {
+        self.active.map(|route| route.path)
+    }
+
+    pub(crate) fn lost_udp_playback(&self) -> bool {
+        !self.udp_verified && self.udp_trials.playback_failed()
+    }
+
     pub(crate) fn udp_verified(&self) -> bool {
         self.udp_verified
     }
@@ -1183,7 +1191,9 @@ impl ViewerMedia {
             return Ok(Vec::new());
         }
         self.udp_verified = verified;
-        self.udp_trials = UdpTrials::default();
+        if verified {
+            self.udp_trials = UdpTrials::default();
+        }
         if !verified && self.frame_path() == MediaPath::Udp {
             self.restart(now)
         } else if verified && self.transaction.is_none() && self.frame_path() != MediaPath::Udp {

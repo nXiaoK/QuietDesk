@@ -14,7 +14,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case clipboardCompleted, clipboardFailed, clipboardEchoSuppressed
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters
         case performanceDiagnosticsChanged, performanceWindow
-        case relayRegistration, mediaRouteChanged, mediaPathSwitch, mediaPathProgress, peerPathChanged, peerProbeCompleted
+        case relayRegistration, mediaRouteChanged, mediaPathSwitch, mediaPathProgress, peerPathChanged, peerProbeCompleted, peerProbeStatus
         case reverseDirect
         case updateCheck, updatePreferenceChanged, autoUpdatePreferenceChanged, updateDownload, updateInstall, updateCancelled
     }
@@ -36,6 +36,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case pongAgeMs, videoAgeMs, decodeAgeMs, feedbackAgeMs, repairAgeMs, expiredAgeMs
         case incompleteRepair, settledFragments, lostFragments
         case qualityCause, computeMicroseconds, videoCodec
+        case peerTrace, peerReason
         case peerTargets, observedIPv4, observedIPv6, checksIssued, checksSent, checksReceived
         case directReplies, relayReplies, nomination, auxiliaryOffered, refreshRequested
         case remoteMapping, remotePortStep, predictedTargets, targetsIPv6
@@ -217,6 +218,12 @@ final class DiagnosticLog: @unchecked Sendable {
             .targetsIPv6: probe.targetsIPv6, .checksReceivedIPv6: probe.checksReceivedIPv6,
             .unlistedSourceChecks: probe.checksFromUnlistedSources, .directRepliesIPv6: probe.directRepliesIPv6
         ]
+        values[.peerReason] = probe.reason.rawValue
+        values[.peerTrace] = probe.peerTrace
+        if probe.statusOnly {
+            record(.peerProbeStatus, role: role, values: values.filter { [.peerPath, .peerReason, .peerTrace].contains($0.key) })
+            return
+        }
         if let step = probe.remotePortStep { values[.remotePortStep] = step }
         record(.peerProbeCompleted, role: role, values: values)
     }

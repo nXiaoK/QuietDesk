@@ -32,6 +32,7 @@ private final class SimulatedPeerNetwork {
     var dropNextRelayPackets = 0
     var blackhole = false
     var dropViewerToHost = false
+    var dropNominationAck = false
     var sameLAN = false
     var clockStep = 10
     private(set) var milliseconds = 0
@@ -111,6 +112,7 @@ private final class SimulatedPeerNetwork {
     }
 
     func send(_ data: Data, from sender: Endpoint, to destination: RelayPeerAddress) {
+        if dropNominationAck, data.count > 5, data[5] == RelayPeerAgent.Kind.nominateAck.rawValue { return }
         let peer = sender === viewer ? host : viewer
         let source: RelayPeerAddress
         if destination == peer.privateAddress {
@@ -501,6 +503,48 @@ func runRelayPeerPathChecks() {
         network.run(for: 5)
         try check(network.viewer.states.filter { $0 == .checking }.count == 2, "Backoff never retried")
     }
+    run("Peer probe diagnostics separate missing authorization and candidates from actual attempts") {
+        let queue = DispatchQueue(label: "checks.relay-peer-status")
+        var timing = RelayPeerAgent.Timing()
+        timing.attempt = 0.1
+        let pipe = try RelayAssistedPipe(endpoint: RelayEndpoint(address: "tls://127.0.0.1:9"), id: Data(repeating: 3, count: 16),
+            key: Data(repeating: 5, count: 32), side: 0, mode: .automatic, queue: queue,
+            counter: RelayPeerTrafficCounter(), serverAssistSupported: false, timing: timing)
+        defer { queue.sync { pipe.close() } }
+        let history = Box([RelayPeerProbeSummary]())
+        let ready = DispatchSemaphore(value: 0), waited = DispatchSemaphore(value: 0)
+        pipe.onProbeSummary = { summary in
+            history.update { $0.append(summary) }
+            if summary.reason == .noCandidates { waited.signal() }
+        }
+        pipe.onReady = { ready.signal() }
+        queue.sync { pipe.start() }
+        try check(ready.wait(timeout: .now() + 2) == .success, "Pipe did not start")
+        queue.sync {
+            pipe.setMode(.off)
+            pipe.enableAssist(secret: Data(repeating: 7, count: 32))
+            pipe.setPeerControlSupported(false)
+            pipe.setMode(.on)
+            pipe.setPeerControlSupported(true)
+        }
+        try check(waited.wait(timeout: .now() + 2) == .success, "Missing quiet no-candidate status")
+        let summaries = history.read()
+        try check(summaries.map(\.reason) == [.waitingForAuthorization, .disabled, .notNegotiated, .notStarted, .noCandidates] &&
+                  summaries.allSatisfy { $0.peerTrace == 1326419176 && $0.statusOnly && $0.checksIssued == 0 },
+                  "Gate status counted as a failed round or lost lease correlation")
+    }
+    run("Peer probe diagnostics distinguish one-way checks and missing nomination acknowledgement") {
+        let oneWay = try SimulatedPeerNetwork(viewerNAT: .fullCone, hostNAT: .fullCone)
+        oneWay.dropViewerToHost = true
+        oneWay.announce()
+        oneWay.run(for: 7)
+        try check(oneWay.viewer.agent.lastProbeSummary?.reason == .incomingChecksOnly, "No direct reply despite incoming checks")
+        let noAck = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        noAck.dropNominationAck = true
+        noAck.announce()
+        noAck.run(for: 3)
+        try check(noAck.viewer.agent.lastProbeSummary?.reason == .nominationUnconfirmed, "A missing final acknowledgement was counted as no reply")
+    }
     run("Probe summaries distinguish unreturned checks, relay replies and nomination per round") {
         let net = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         net.blackhole = true
@@ -509,7 +553,7 @@ func runRelayPeerPathChecks() {
         guard let failed = net.viewer.agent.lastProbeSummary, let host = net.host.agent.lastProbeSummary else {
             throw CheckFailure("Missing completed probe summaries")
         }
-        try check(failed.outcome == .unreachable && host.outcome == .relay && failed.observedIPv4 == 1 &&
+        try check(failed.reason == .noReply && failed.outcome == .unreachable && host.outcome == .relay && failed.observedIPv4 == 1 &&
                   failed.observedIPv6 == 1 && failed.targets == 3 && failed.checksIssued > 0 && host.checksIssued > 0 &&
                   failed.checksReceived == 0 && failed.directReplies == 0 && failed.relayReplies > 0 && !failed.nomination,
                   "A blocked peer was mistaken for a successful handshake")
@@ -519,7 +563,7 @@ func runRelayPeerPathChecks() {
         net.blackhole = false
         net.run(for: 27)
         guard let good = net.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing recovered probe summary") }
-        try check(net.bothDirect && good.directReplies > 0 && good.nomination && good.checksIssued < failed.checksIssued,
+        try check(net.bothDirect && good.reason == .direct && good.directReplies > 0 && good.nomination && good.checksIssued < failed.checksIssued,
                   "Counters leaked across attempts or missed the acknowledgement")
         try check(good.directRepliesIPv6 == 0 && good.checksFromUnlistedSources == 0, "An IPv4 srflx reply was attributed to another class")
     }
@@ -735,7 +779,7 @@ func runRelayPeerPathChecks() {
         let automatic = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         automatic.directLatency = 0.15; automatic.relayLatency = 0.03
         automatic.announce(); automatic.run(for: 3)
-        try check(automatic.viewer.agent.state == .relayFaster && !automatic.bothDirect, "A slower direct path replaced a faster relay")
+        try check(automatic.viewer.agent.state == .relayFaster && automatic.viewer.agent.lastProbeSummary?.reason == .relayFaster && !automatic.bothDirect, "A slower direct path replaced a faster relay")
         let forced = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted, mode: .on)
         forced.directLatency = 0.15; forced.relayLatency = 0.03
         forced.announce(); forced.run(for: 3)

@@ -35,10 +35,33 @@ public enum RelayPeerPathState: Equatable, Sendable {
     }
 }
 
+/// Only locally observed facts. No reply does not identify the NAT type or
+/// imply that the remote device rejected the user's request.
+public enum RelayPeerProbeReason: Int, Sendable {
+    case notStarted = 1, disabled, waitingForAuthorization, notNegotiated, noCandidates
+    case sendFailed, noReply, incomingChecksOnly, noNomination, nominationUnconfirmed
+    case direct, relayFaster, localNetworkBlocked, directLost
+}
+
 /// Local, numeric observations for one check round. No addresses, ports,
 /// device IDs, lease identifiers or packet contents are retained here.
 public struct RelayPeerProbeSummary: Equatable, Sendable {
     public fileprivate(set) var outcome: RelayPeerPathState = .relay
+    public fileprivate(set) var peerTrace: Int?
+    public fileprivate(set) var statusOnly = false
+    fileprivate var observation: RelayPeerProbeReason?
+
+    public var reason: RelayPeerProbeReason {
+        if let observation { return observation }
+        if outcome.isDirect { return .direct }
+        if outcome == .relayFaster { return .relayFaster }
+        if targets == 0 { return .noCandidates }
+        if nomination { return .nominationUnconfirmed }
+        if directReplies > 0 { return .noNomination }
+        if checksReceived > 0 { return .incomingChecksOnly }
+        return checksIssued == 0 ? .notStarted : .noReply
+    }
+
     public fileprivate(set) var targets = 0
     public fileprivate(set) var observedIPv4 = 0
     public fileprivate(set) var observedIPv6 = 0
@@ -1440,6 +1463,10 @@ final class RelayAssistedPipe {
     var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     var onPathState: ((RelayPeerPathState) -> Void)?
     var onProbeSummary: ((RelayPeerProbeSummary) -> Void)?
+    private var lastPeerStatus: RelayPeerProbeReason?
+    private var lastPeerState = RelayPeerPathState.relay
+    private var attempted = false
+    private let peerTrace: Int
     private var sentChecks = 0
     private var requestedRefresh = false
     var onPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
@@ -1519,6 +1546,10 @@ final class RelayAssistedPipe {
         self.shortDatagrams = shortDatagrams
         self.endpoint = endpoint; self.id = id; self.key = key; self.side = side; self.mode = mode
         self.queue = queue; self.counter = counter; self.interfaceCandidates = interfaceCandidates; self.timing = timing
+        // Both ends share a random per-lease ID. Only its short domain-separated
+        // trace enters diagnostics, never a credential or a stable identifier.
+        let prefix = SHA256.hash(data: Data("QuietDesk peer trace v1/".utf8) + id).prefix(4)
+        peerTrace = max(1, prefix.reduce(0) { ($0 << 8) | Int($1) } & 0x7fff_ffff)
         self.serverAssistSupported = serverAssistSupported
         self.probePort = serverAssistSupported ? probePort : nil
     }
@@ -1570,6 +1601,7 @@ final class RelayAssistedPipe {
         keepalive = timer; timer.resume()
         onReady?()
         activateIfAllowed()
+        reportPeerGate()
     }
 
     func send(_ payload: Data, completion: @escaping (Bool) -> Void) {
@@ -1593,6 +1625,7 @@ final class RelayAssistedPipe {
         guard !closed, secret.count == 32 else { return }
         self.secret = secret
         activateIfAllowed()
+        reportPeerGate()
     }
 
     var isSelectedPrivateLAN: Bool { agent?.isSelectedPrivateLAN == true }
@@ -1622,6 +1655,7 @@ final class RelayAssistedPipe {
         // The first publication may have happened before the control channel was ready.
         if supported, mode != .off, let lastDirectCandidates { onDirectCandidates?(id, lastDirectCandidates) }
         reportPathDiagnostic()
+        reportPeerGate()
     }
 
     private func updateRemoteCandidates() {
@@ -1648,12 +1682,14 @@ final class RelayAssistedPipe {
             activateIfAllowed()
         }
         if newMode == .off {
+            attempted = false
             mappingRefresh = RelayMappingRefresh()
             closeLANSockets()
             pendingRelayPackets.removeAll()
             lastConsent = nil; lastDirectCandidates = nil; localNetworkBlocked = false
         }
         reportPathDiagnostic()
+        reportPeerGate()
     }
 
     func close() { finish(RelayTransportError.cancelled) }
@@ -1940,7 +1976,11 @@ final class RelayAssistedPipe {
             case .sendViaRelay(let data): sendRelay(data)
             case .state(let state):
                 let renew = mappingRefresh.observe(state, now: SessionClock.now)
+                let previous = lastPeerState
+                lastPeerState = state
                 if state == .checking {
+                    attempted = true
+                    lastPeerStatus = nil
                     sentChecks = 0
                     requestedRefresh = renew && serverAssistSupported && relayChoices.count == 1
                     if requestedRefresh { refreshObservedMappings() }
@@ -1948,7 +1988,15 @@ final class RelayAssistedPipe {
                     summary.checksSent = sentChecks
                     summary.auxiliaryOffered = probePort != nil
                     summary.refreshRequested = requestedRefresh
+                    summary.peerTrace = peerTrace
+                    if mode == .off { summary.observation = .disabled }
+                    else if !state.isDirect, state != .relayFaster, summary.directReplies == 0 {
+                        if localNetworkBlocked { summary.observation = .localNetworkBlocked }
+                        else if sentChecks == 0, summary.checksIssued > 0 { summary.observation = .sendFailed }
+                    }
                     onProbeSummary?(summary)
+                } else if previous.isDirect, !state.isDirect, mode != .off {
+                    reportPeerStatus(state == .relayFaster ? .relayFaster : .directLost)
                 }
                 switch state {
                 case .checking, .direct: localNetworkBlocked = false
@@ -1958,6 +2006,37 @@ final class RelayAssistedPipe {
                 reportPathDiagnostic()
             }
         }
+    }
+
+    // A lease can spend its entire life without a check round. Keep gate
+    // observations separate from round totals and suppress repeated statuses.
+    private func reportPeerGate(afterWait: Bool = false) {
+        guard !closed, ready else { return }
+        if mode == .off { reportPeerStatus(.disabled) }
+        else if secret == nil { reportPeerStatus(.waitingForAuthorization) }
+        else if !attempted {
+            if !serverAssistSupported, peerControlSupported == false { reportPeerStatus(.notNegotiated) }
+            else if afterWait, agent != nil, relayCandidates.isEmpty, directCandidates.isEmpty {
+                reportPeerStatus(.noCandidates)
+            } else { reportPeerStatus(.notStarted) }
+        }
+    }
+
+    private func reportPeerStatus(_ reason: RelayPeerProbeReason) {
+        guard lastPeerStatus != reason else { return }
+        lastPeerStatus = reason
+        if reason == .notStarted {
+            queue.asyncAfter(deadline: .now() + timing.attempt) { [weak self] in
+                guard let self, self.lastPeerStatus == .notStarted else { return }
+                self.reportPeerGate(afterWait: true)
+            }
+        }
+        var summary = RelayPeerProbeSummary()
+        summary.peerTrace = peerTrace
+        summary.statusOnly = true
+        summary.observation = reason
+        summary.outcome = lastPeerState
+        onProbeSummary?(summary)
     }
 
     private func reportPathDiagnostic() {

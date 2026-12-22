@@ -2975,20 +2975,18 @@ async fn run_host_udp_lease(
     crate::datagram_transport::tune_media_socket((&local_udp).into());
     local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
 
-    let mut qdr_seq: u64 = 1;
+    let mut qdr_seq: u64 = 0;
     let mut qdr_replay = RelayReplayWindow::default();
     let started_at = Instant::now();
     let mut peer_agent: Option<RelayPeerAgent> = None;
     let mut cached_candidates: Vec<RelayCandidate> = Vec::new();
     let mut pending_relay_qdp: VecDeque<Vec<u8>> = VecDeque::new();
 
-    // Immediately announce side=1 UDP binding to the relay node so viewer's initial DTLS ClientHello can flow downstream.
-    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
-        let _ = net_udp.send_to(&initial, relay_udp_addr).await;
-    }
-
-    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
-    keepalive.tick().await;
+    // The node waits only six seconds for the host binding. Legacy nodes do not
+    // acknowledge empty packets, so bound retries even when the viewer stays idle.
+    let mut binding_retries = [150, 400, 800].into_iter();
+    let mut announce_at = started_at;
+    let mut registered = false;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut local_buf = [0u8; 2048];
     let mut net_buf = [0u8; 2048];
@@ -3123,6 +3121,10 @@ async fn run_host_udp_lease(
                         if dgram.payload.is_empty() {
                             continue;
                         }
+                        if !registered {
+                            registered = true;
+                            announce_at = Instant::now() + Duration::from_secs(15);
+                        }
                         if RelayPeerAgent::is_peer_packet(&dgram.payload) {
                             if let Some(agent) = &mut peer_agent {
                                 let (_, actions) = agent.receive(&dgram.payload, None, now_s);
@@ -3162,11 +3164,15 @@ async fn run_host_udp_lease(
                     }
                 }
             }
-            _ = keepalive.tick() => {
+            _ = tokio::time::sleep_until(announce_at) => {
                 qdr_seq += 1;
                 if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
                     let _ = net_udp.send_to(&ka, relay_udp_addr).await;
                 }
+                announce_at = match binding_retries.next() {
+                    Some(ms) if !registered => started_at + Duration::from_millis(ms),
+                    _ => Instant::now() + Duration::from_secs(15),
+                };
             }
             _ = peer_tick.tick(), if peer_agent.is_some() => {
                 if let Some(agent) = &mut peer_agent {
@@ -3192,6 +3198,52 @@ async fn run_host_udp_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn host_binding_retries_loss_with_fresh_sequences_until_verified_downlink() {
+        for short in [false, true] {
+            let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let desktop = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let cfg = RelayHostConfig {
+                endpoint: RelayEndpoint::parse(&format!("tls://{}", node.local_addr().unwrap())).unwrap(),
+                device_id: Uuid::new_v4(),
+                owner_key: [2; 32],
+                credential: RelayCredential::AccessKey([1; 32]),
+                trust: RelayTrust::System,
+                local_port: desktop.local_addr().unwrap().port(),
+                peer_assist: RelayPeerAssistMode::Off,
+                on_status: None,
+                on_peer_path: None,
+            };
+            let (_lease, lease_rx) = mpsc::unbounded_channel();
+            let (tx, _ctrl) = mpsc::unbounded_channel();
+            let (stop, rx) = watch::channel(false);
+            let key = LeaseKey { key: [3; 32], short };
+            let id = [4; 16];
+            let task = tokio::spawn(run_host_udp_lease(cfg, id, key, false, lease_rx, tx, rx));
+            let mut buf = [0; 2048];
+            let mut binding = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            for sequence in 1..=if short { 2 } else { 4 } {
+                let (n, src) = tokio::time::timeout_at(deadline, node.recv_from(&mut buf)).await.unwrap().unwrap();
+                assert_eq!(*binding.get_or_insert(src), src);
+                assert_eq!(RelayDatagram::is_short(&buf[..n]), short);
+                let packet = RelayDatagram::decode(&buf[..n], &key).unwrap();
+                assert_eq!(packet, RelayDatagram { side: 1, downstream: false, sequence, id, payload: vec![] });
+                if sequence == 1 {
+                    node.send_to(b"QDR1invalid", src).await.unwrap();
+                } else if short {
+                    let reply = RelayDatagram { side: 1, downstream: true, sequence: 1, id, payload: vec![42] };
+                    node.send_to(&reply.encode_for(&key).unwrap(), src).await.unwrap();
+                    assert_eq!(tokio::time::timeout_at(deadline, desktop.recv(&mut buf)).await.unwrap().unwrap(), 1);
+                    assert_eq!(buf[0], 42);
+                }
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(750), node.recv_from(&mut buf)).await.is_err());
+            stop.send(true).unwrap();
+            task.await.unwrap().unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn route_watch_reports_only_a_route_from_another_address() {

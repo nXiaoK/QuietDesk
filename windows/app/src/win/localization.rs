@@ -210,6 +210,8 @@ messages! {
     anonymous_report: "匿名诊断报告…", "Diagnostic report…";
     local_incident: "最近一次异常", "Latest incident";
     clear_incident: "清除记录", "Clear record";
+    boot_reports: "无人值守诊断…", "Boot reports…";
+    boot_reports_failed: "未能确认设置。请检查开机无人值守服务、机器账号和服务器支持，退出远程控制后由本机管理员重试。", "Check the boot service, its machine account and server support. Try again locally as administrator after remote control ends.";
     connection_reports: "向当前账号服务器发送每次连接的诊断记录", "Send a diagnostic report for each connection";
     connection_reports_off: "默认关闭。开启后管理员可查看和导出此后每次连接的记录。", "Off by default. Admins can view and export future reports.";
     connection_reports_wait: "需登录支持逐次连接诊断的账号服务器。", "Sign in to a server that supports connection reports.";

@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::*;
 
+mod reports;
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Whether this process is the unattended host. Every other process keeps the user-desktop rules.
@@ -243,6 +245,8 @@ fn host() {
     slot.share_passwords().replace(&settings.share_passwords);
     let name = quietdesk_core::messages::device_display_name(&super::app::computer_name());
     let device = local_device_id();
+    let activity = Arc::new(HostActivity::default());
+    network_runtime().spawn(reports::serve(slot.clone(), activity.clone()));
     let mut last_error = None;
     loop {
         // The account helper restores the sign-in an administrator enrolled; without one nothing is offered.
@@ -287,7 +291,7 @@ fn host() {
                 None,
                 Arc::new(Mutex::new(options)),
                 queue,
-                Arc::new(HostActivity::default()),
+                activity.clone(),
                 slot.clone(),
                 None,
                 None,
@@ -300,6 +304,7 @@ fn host() {
 }
 
 pub(super) const SETUP: &str = "--unattended-setup";
+const REPORTS: &str = "connection-reports";
 const ENABLE: &str = "enable";
 const DISABLE: &str = "disable";
 
@@ -324,6 +329,7 @@ pub fn run_setup_if_requested() -> bool {
     log::info!(
         "unattended setup operation={}",
         match operation.as_deref() {
+            Some(REPORTS) => REPORTS,
             Some(ENABLE) => ENABLE,
             Some(DISABLE) => DISABLE,
             _ => "unknown",
@@ -339,6 +345,7 @@ pub fn run_setup_if_requested() -> bool {
         match (operation.as_deref(), arguments.next()) {
             (Some(ENABLE), Some(request)) => enable(std::path::Path::new(&request)),
             (Some(DISABLE), None) => disable(),
+            (Some(REPORTS), None) if crate::managed::unattended_enabled() => reports::edit(),
             _ => Err("invalid operation or arguments"),
         }
     };
@@ -599,4 +606,23 @@ pub(super) fn request_enable(window: windows::Win32::Foundation::HWND, link: &st
     let enabled = written && run_elevated(window, &format!("{SETUP} {ENABLE} \"{}\"", path.display()));
     let _ = std::fs::remove_file(&path);
     enabled
+}
+
+pub(super) fn report_prompt(server: &str) -> String {
+    use super::localization::english;
+    if english() {
+        format!(
+            "Send reports for future connections to {}?\n\nAdmins can view and export records linked to this account and device for up to 14 days. These include successful and failed attempts, times, app version, role, route changes, P2P checks, video quality and error categories.\n\nNo raw logs, addresses, screen content, input, clipboard or passwords are sent. Disable to stop reporting and clear pending records.",
+            server
+        )
+    } else {
+        format!(
+            "向 {} 上报此后每次连接的诊断记录？\n\n包括成功和失败的尝试、时间、版本、角色、线路切换、打洞探测、画面质量和错误分类。管理员可按账号和设备查看、导出，最多保留 14 天。\n\n不含原始日志、连接地址、屏幕、输入、剪贴板或密码。关闭后停止发送并清除待发记录。",
+            server
+        )
+    }
+}
+
+pub(super) fn review_reports(window: windows::Win32::Foundation::HWND) -> bool {
+    crate::managed::unattended_enabled() && run_elevated(window, &format!("{SETUP} {REPORTS}"))
 }

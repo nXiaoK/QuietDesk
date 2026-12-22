@@ -120,6 +120,7 @@ pub(super) const TELEMETRY: usize = 1375;
 pub(super) const TELEMETRY_STATUS: usize = 1376;
 pub(super) const CONNECTION_REPORTS: usize = 1378;
 pub(super) const CONNECTION_REPORTS_STATUS: usize = 1379;
+pub(super) const BOOT_REPORTS: usize = 1380;
 pub(super) const SHARE_PASSWORD: usize = 1381;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
@@ -1061,6 +1062,7 @@ impl Workspace {
                 (value, 0, L::pairing_storage.text(), 14, 196, -151, 23),
                 (Button, PRIVACY_SHARING, L::open_sharing.text(), -137, 192, 123, 31),
                 (Button, APP_LANGUAGE, L::language.text(), 178, 239, 190, 31),
+                (Button, BOOT_REPORTS, L::boot_reports.text(), 378, 239, -14, 31),
                 (Button, DIAGNOSTIC_EXPORT, L::anonymous_report.text(), 14, 239, 153, 31),
                 (group, 0, L::local_incident.text(), 4, 286, -4, 21),
                 (value, INCIDENT_STATUS, "", 14, 325, -156, 24),
@@ -1322,6 +1324,11 @@ impl Workspace {
     pub(super) fn select(&self, page: Page) {
         if page == Page::Background {
             self.refresh_unattended();
+        } else if page == Page::Privacy
+            && let Ok(button) = unsafe { GetDlgItem(Some(self.window), BOOT_REPORTS as i32) }
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+            let _ = unsafe { EnableWindow(button, crate::managed::unattended_enabled()) };
         }
         let closed_modal = self.more_tools_open.replace(false);
         if self.page.replace(page) == page {
@@ -2940,7 +2947,7 @@ impl Workspace {
             | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED
             | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
-            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | BOOT_REPORTS | CLEAR_INCIDENT => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | MACHINE_UNATTENDED => {
                 ButtonKind::Secondary
             }

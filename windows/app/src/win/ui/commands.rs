@@ -204,6 +204,17 @@ impl Main {
                 self.refresh_device_list();
             }
             (DIAGNOSTIC_EXPORT, BN_CLICKED) => crate::win::diagnostic_export::preview(self.window),
+            (BOOT_REPORTS, BN_CLICKED) => {
+                let Some(_consent) = self.host_activity.begin_account_consent() else {
+                    return self.alert(L::telemetry_busy.text());
+                };
+                if DesktopLease::acquire().initial_status().is_err() {
+                    return self.alert(L::telemetry_local.text());
+                }
+                if !crate::win::unattended::review_reports(self.window) {
+                    self.alert(L::boot_reports_failed.text());
+                }
+            }
             (id @ (TELEMETRY | CONNECTION_REPORTS), BN_CLICKED) => self.toggle_telemetry(id),
             (CLEAR_INCIDENT, BN_CLICKED) => {
                 crate::win::crash_report::clear();

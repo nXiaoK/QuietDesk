@@ -345,6 +345,11 @@ impl Snapshot {
         self.revoked_at.get(&peer).copied().unwrap_or_else(|| i64::from(self.revoked.contains(&peer)))
     }
 
+    pub(super) fn diagnostic_preference(&self, revision: &str) -> Option<Value> {
+        let owner = self.membership()?;
+        Some(json!({"enabled":revision.is_empty(), "server":owner.server, "accountID":owner.account, "deviceUUID":owner.device, "revision":revision}))
+    }
+
     pub fn membership(&self) -> Option<Membership> {
         if self.phase != Phase::LoggedIn {
             return None;

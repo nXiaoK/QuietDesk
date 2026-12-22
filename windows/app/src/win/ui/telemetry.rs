@@ -57,7 +57,6 @@ impl Main {
             self.refresh_telemetry(None);
             return;
         };
-        let Some(profile) = state.account.as_ref() else { return };
         let (operation, revision, supported) = match id {
             TELEMETRY => ("account.telemetry.set", &state.telemetry_revision, state.server.features.client_incidents),
             CONNECTION_REPORTS => ("account.connectionReports.set", &state.connection_report_revision, state.server.features.connection_reports),
@@ -76,17 +75,7 @@ impl Main {
                 return self.alert(L::telemetry_local.text());
             }
             let prompt = if id == CONNECTION_REPORTS {
-                if english() {
-                    format!(
-                        "Send reports for future connections to {}?\n\nAdmins can view and export records linked to this account and device for up to 14 days. These include successful and failed attempts, times, app version, role, route changes, P2P checks, video quality and error categories.\n\nNo raw logs, addresses, screen content, input, clipboard or passwords are sent. Disable to stop reporting and clear pending records.",
-                        state.server.url
-                    )
-                } else {
-                    format!(
-                        "向 {} 上报此后每次连接的诊断记录？\n\n包括成功和失败的尝试、时间、版本、角色、线路切换、打洞探测、画面质量和错误分类。管理员可按账号和设备查看、导出，最多保留 14 天。\n\n不含原始日志、连接地址、屏幕、输入、剪贴板或密码。关闭后停止发送并清除待发记录。",
-                        state.server.url
-                    )
-                }
+                crate::win::unattended::report_prompt(&state.server.url)
             } else if english() {
                 format!(
                     "Enable failure reports on this device for {}?\n\nFuture connection failures and the last incident after a restart may send version, build, architecture, role, stage, error category and a numeric code location to the signed-in account server. The server authenticates this device and keeps daily counts for 14 days. No raw logs, screen content, clipboard, keys or connection targets are sent. You can turn this off at any time.",
@@ -102,7 +91,7 @@ impl Main {
                 return;
             }
         }
-        let params = json!({"enabled":enable,"server":state.server.url,"accountID":profile.id,"deviceUUID":state.device.uuid,"revision":revision});
+        let Some(params) = state.diagnostic_preference(revision) else { return };
         self.account_ui.begin(account, operation, params, Action::Telemetry(owner));
         let _ = unsafe { EnableWindow(self.item(id), false) };
     }

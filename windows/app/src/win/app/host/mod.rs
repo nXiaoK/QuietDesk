@@ -814,6 +814,7 @@ pub(in crate::win) async fn serve_host_with_account(
                 let input_suspended = input_suspended.clone();
                 let shared_capture = shared_capture.clone();
                 let entry = match grant.as_ref().map(|g| &g.origin) {
+                    _ if crate::win::unattended::active() => ReportEntry::Unattended,
                     Some(GrantOrigin::Code(..) | GrantOrigin::TrustedId(_)) => ReportEntry::Id,
                     Some(GrantOrigin::Account | GrantOrigin::Organization(_)) => ReportEntry::Account,
                     _ => ReportEntry::Incoming,

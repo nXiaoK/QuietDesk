@@ -65,9 +65,22 @@ def tap(node):
     l, t, r, b = map(int, re.findall(r"\d+", node.get("bounds")))
     shell("input", "tap", (l+r)//2, (t+b)//2)
 
-def hit(label):
+def hit(label, *alternatives):
     print("UI step: " + label, file=sys.stderr, flush=True)
-    tap(locate(lambda node: text_matches(node, label), label))
+    tap(locate(lambda node: any(text_matches(node, s) for s in (label, *alternatives)), label))
+
+def rotate(rotation):
+    # A previous case can leave the next activity in landscape until relayout.
+    shell("cmd", "window", "user-rotation", "free")
+    shell("cmd", "window", "user-rotation", "lock", rotation)
+
+def viewport(landscape):
+    def matches(node):
+        if node.get("class") != "android.widget.FrameLayout" or not node.get("bounds", "").startswith("[0,0]"):
+            return False
+        _, _, width, height = map(int, re.findall(r"\d+", node.get("bounds")))
+        return width != height and (width > height) == landscape
+    return locate(matches, "landscape viewport" if landscape else "portrait viewport")
 
 def type_into(label, value):
     hit(label)
@@ -83,10 +96,14 @@ for port in [urlparse(cfg["url"]).port, int(cfg["relay"].rsplit(":", 1)[1])]:
     forwarded.append(port)
 if "Success" not in shell("pm", "clear", package):
     raise RuntimeError("Install the isolated local.quietdesk.mobile.rwp28 APK first")
-shell("cmd", "window", "user-rotation", "lock", "0")
+if int(shell("getprop", "ro.build.version.sdk").strip()) >= 33:
+    # Keep adb's synthetic ASCII URL and login input out of composing IMEs.
+    shell("cmd", "locale", "set-app-locales", package, "--locales", "en-US")
 shell("am", "start", "-W", "-n", package + "/local.quietdesk.mobile.MainActivity")
-hit("设置")
-hit("账号")
+rotate("0")
+viewport(landscape=False)
+hit("设置", "Settings")
+hit("账号", "Account")
 type_into("https://", cfg["url"])
 hit("连接服务器")
 locate(lambda n: cfg["pin"] in n.get("text", "").replace(":", "").lower(), "fixture certificate pin")
@@ -105,10 +122,8 @@ else:
     emit(assigned.split()[-1])
 wait_prefix("等待求助者在现场同意观看")
 if cfg["mode"] == "viewing":
-    before = nodes()[0].get("bounds")
-    shell("cmd", "window", "user-rotation", "lock", "1")
-    locate(lambda n: n.get("bounds") not in (None, before) and n.get("class") == "android.widget.FrameLayout"
-           and n.get("bounds").startswith("[0,0]"), "rotated viewport")
+    rotate("1")
+    viewport(landscape=True)
     wait_prefix("等待求助者在现场同意观看")
     print("UI retained the approval state after rotation", file=sys.stderr, flush=True)
 emit("waiting")
@@ -117,8 +132,8 @@ if cfg["mode"] == "denial":
     emit("denial")
     sys.exit()
 wait_prefix("仅观看。")
-viewport = nodes()[0]
-tap(viewport)
+screen = nodes()[0]
+tap(screen)
 shell("input", "keyevent", "KEYCODE_A")
 emit("viewing")
 if cfg["mode"] == "background":
@@ -131,7 +146,9 @@ tap(button)
 shell("input", "text", "a")
 emit("control")
 wait_prefix("仅观看。")
-tap(viewport)
+tap(screen)
 emit("withdrawn")
 locate(lambda n: text_matches(n, "生成邀请"), "returned to invite form")
+rotate("0")
+viewport(landscape=False)
 emit("ended")

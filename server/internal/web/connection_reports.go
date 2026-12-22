@@ -254,13 +254,23 @@ func (row connectionReportRow) LastMedia() string {
 	}[row.Report.MediaRoute]
 }
 func (row connectionReportRow) Picture() string {
-	report := row.Report
+	return formatPicture(row.Report.ConnectionPicture)
+}
+
+func formatPicture(report wire.ConnectionPicture) string {
 	var details []string
 	if report.Width > 0 && report.Height > 0 {
 		details = append(details, fmt.Sprintf("%d × %d", report.Width, report.Height))
 	}
 	if report.Codec != "" {
-		details = append(details, strings.ToUpper(report.Codec))
+		codec := strings.ToUpper(report.Codec)
+		switch report.Chroma {
+		case "yuv444":
+			codec += " 4:4:4"
+		case "yuv420":
+			codec += " 4:2:0"
+		}
+		details = append(details, codec)
 	}
 	if report.FPS != 0 {
 		details = append(details, fmt.Sprintf("%d fps", report.FPS))

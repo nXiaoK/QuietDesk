@@ -131,6 +131,11 @@ func reportTimeline(r wire.ConnectionReport) []connectionLogEvent {
 		if m.IncompleteRepair {
 			notes = append(notes, "分片修复未完成")
 		}
+		if m.Picture != nil {
+			if picture := formatPicture(*m.Picture); picture != "" {
+				notes = append(notes, "事发时 "+picture)
+			}
+		}
 		reason := codeText(mediaReasons[:], m.Cause)
 		if m.Failure != 0 {
 			reason = strings.TrimPrefix(reason+" · "+codeText(mediaFailures[:], m.Failure), " · ")

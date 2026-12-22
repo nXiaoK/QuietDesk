@@ -1,9 +1,34 @@
 package wire
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
+
+func TestConnectionReportPictureBeforeAdaptation(t *testing.T) {
+	const input = `{
+		"reportID":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","version":"1.0.0","role":"viewer","result":"connected",
+		"startedAt":1,"durationMs":5900,"codec":"hevc","width":2560,"height":1440,"chroma":"yuv420","videoKbps":3000,
+		"mediaTransitions":[{"atMs":4000,"connectionID":42,"phase":1,"cause":15,"path":1,
+			"picture":{"codec":"hevc","chroma":"yuv444","width":3200,"height":1800,"fps":30,"videoKbps":15000}}]
+	}`
+	var report ConnectionReport
+	if err := json.Unmarshal([]byte(input), &report); err != nil || !report.Valid() || report.Width != 2560 || report.Chroma != "yuv420" ||
+		len(report.Media) != 1 || report.Media[0].Picture == nil || report.Media[0].Picture.VideoKbps != 15000 {
+		t.Fatal("lost the current or original picture", err)
+	}
+	for _, pair := range [][2]string{
+		{"yuv444", "host@example.test"}, {"yuv420", "other"}, {"hevc", "h264"},
+		{"3200", "65537"}, {"1800", "65537"}, {"15000", "10000001"}, {`"fps":30`, `"fps":1001`},
+		{`"phase":1`, `"phase":2`}, {`"cause":15`, `"cause":10`},
+	} {
+		var invalid ConnectionReport
+		if err := json.Unmarshal([]byte(strings.Replace(input, pair[0], pair[1], 1)), &invalid); err != nil || invalid.Valid() {
+			t.Fatal("unexpected picture validation", pair, err)
+		}
+	}
+}
 
 func TestConnectionReportBoundaries(t *testing.T) {
 	var ms uint64 = 500

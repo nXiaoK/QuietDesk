@@ -37,22 +37,22 @@ func reportCSVRow(row connectionReportRow) []string {
 		fmt.Sprint(row.PeerTrace), fmt.Sprint(len(r.Media)), fmt.Sprint(len(r.Peers)), strconv.FormatBool(row.RelayAttempted)}
 	video := row.VideoSummary()
 	fields = append(fields, video.FramePath, reportMetric(video.FrameAt), video.Changes, reportMetric(video.ProbeFailedAt))
-	// Both peers repeat the trigger code when committing or aborting the
-	// new stream. Those samples measure recovery, not the original stall.
+	fields = append(fields, r.Chroma)
 	last := -1
 	for i, m := range r.Media {
-		if m.Phase != 1 && m.Phase != 6 { // only switch requests and scheduled retries
-			continue
-		}
-		if m.Cause >= 14 && m.Cause <= 16 && (last < 0 || m.AtMS >= r.Media[last].AtMS) {
+		if m.Disruption() && (last < 0 || m.AtMS >= r.Media[last].AtMS) {
 			last = i
 		}
 	}
 	if last < 0 {
-		return append(fields, "", "", "", "")
+		return append(fields, "", "", "", "", "")
 	}
 	m := r.Media[last]
-	return append(fields, fmt.Sprint(m.AtMS), codeText(mediaReasons[:], m.Cause), reportMetric(m.PongAgeMS), reportMetric(m.VideoAgeMS))
+	var picture string
+	if m.Picture != nil {
+		picture = formatPicture(*m.Picture)
+	}
+	return append(fields, picture, fmt.Sprint(m.AtMS), codeText(mediaReasons[:], m.Cause), reportMetric(m.PongAgeMS), reportMetric(m.VideoAgeMS))
 }
 
 func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Request, s *Session, f reportQuery, format string) {
@@ -87,7 +87,7 @@ func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Requ
 		writer = csv.NewWriter(response)
 		if err := writer.Write([]string{"记录", "开始 UTC", "接收 UTC", "账号", "设备名称", "设备 ID", "平台", "版本", "角色", "入口", "结果", "原因", "对端平台", "控制线路", "视频线路", "P2P", "中继 UDP 已确认关键帧", "TCP", "时长 ms", "接通 ms", "首帧 ms", "往返 ms", "编码", "宽", "高", "目标帧率", "目标码率 kbps", "发送字节", "接收字节", "媒体跟踪号", "打洞跟踪号", "媒体事件数", "打洞事件数", "已尝试中继 UDP",
 			"最后确认的关键帧路径", "关键帧确认偏移 ms", "之后的 UDP 路径变化", "最近一次 P2P 视频包验证失败偏移 ms",
-			"最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms"}); err != nil {
+			"最后上报的 HEVC 色度", "事发时画面配置", "最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms"}); err != nil {
 			return
 		}
 	} else {

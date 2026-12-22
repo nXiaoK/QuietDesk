@@ -31,7 +31,7 @@
     <div><dt>媒体跟踪号</dt><dd>{{or .ConnectionID "—"}}</dd></div>
     <div><dt>打洞跟踪号</dt><dd>{{or .PeerTrace "—"}}</dd></div>
     <div><dt>上行 / 下行字节</dt><dd>{{with $r.SentBytes}}{{.}}{{else}}—{{end}} / {{with $r.ReceivedBytes}}{{.}}{{else}}—{{end}}</dd></div>
-    <div><dt>画面配置</dt><dd>{{or .Picture "—"}}</dd></div>
+    <div><dt>最后上报的画面配置</dt><dd>{{or .Picture "—"}}</dd></div>
     {{with $video}}
     {{if .FrameAt}}<div><dt>最后确认的关键帧路径</dt><dd>{{.FramePath}} · +{{.FrameAt}} ms</dd></div>{{end}}
     {{if .ProbeFailedAt}}<div><dt>最近一次 P2P 视频包验证失败</dt><dd>+{{.ProbeFailedAt}} ms</dd></div>{{end}}

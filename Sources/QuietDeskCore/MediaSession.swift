@@ -1741,7 +1741,10 @@ public final class MediaSession: @unchecked Sendable {
         if side == .host, hostAssist == nil, let peer = udpPeer, let binding = hostDatagramBinding?(peer.endpoint) {
             hostAssist = binding
             udpRelayed = true
-            if active?.path == .udp { onState?(stateLabel(.udp)) }
+            if let active, active.path == .udp {
+                trace(.outerChanged, path: .udp, epoch: active.stream.transportEpoch)
+                onState?(stateLabel(.udp))
+            }
         }
         refreshInteractiveDatagramAvailability()
         if udpRelayed, let peer = udpPeer, assistAnnouncedPeer !== peer, let datagramKey, let sessionID {
@@ -3202,16 +3205,19 @@ public final class MediaSession: @unchecked Sendable {
         let now = SessionClock.now
         func age(_ at: TimeInterval?) -> Int? { MediaPathDiagnostic.milliseconds(at.map { now - $0 }) }
         let relay = path == .udp && (udpRelayed || initialDatagramRelayed)
+        var loss = lossWindow
         onPathDiagnostic(MediaPathDiagnostic(
             connectionID: MediaPathDiagnostic.connectionID(for: sessionID), phase: phase,
             epoch: epoch, path: path, relayedUDP: relay, directPeer: relay && udpDirectPeer,
+            samePath: phase == .requested && active?.path == path,
             cause: cause, failure: failure, retryMilliseconds: MediaPathDiagnostic.milliseconds(retry),
             retryAttempt: retry != nil && policy.recoveryAttempt > 0 ? policy.recoveryAttempt : nil,
             pongAge: age(progress.pong), videoAge: age(lastVideoAt > 0 ? lastVideoAt : nil),
             decodeAge: age(lastDecodedAt), feedbackAge: age(progress.feedback),
             repairAge: age(progress.repair), expiredAge: age(progress.expired),
             incompleteRepair: receiver?.hasIncompleteRepair == true,
-            settledFragments: sampleSettledFragments, lostFragments: sampleLostFragments))
+            settledFragments: sampleSettledFragments, lostFragments: sampleLostFragments,
+            lossPermille: loss.fraction(at: now).map { Int(($0 * 1000).rounded()) }))
     }
 
     private func recordTransport(_ pending: Transaction) {

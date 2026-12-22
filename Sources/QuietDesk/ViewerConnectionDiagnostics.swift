@@ -234,22 +234,8 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     }
 
     private func updateVideoRoute() {
-        let media: DiagnosticRoute.Media
-        var usesNode = controlRelayed
-        switch videoPath {
-        case .preparing: media = .negotiating
-        case .trialUDP(let relayed):
-            media = .udpTrial
-            usesNode = usesNode || relayed
-        case .committed(.shared, _): media = tailnet ? .tailnetCompatibleTCP : (controlRelayed ? .relayCompatibleTCP : .directCompatibleTCP)
-        case .committed(.tcp, _): media = tailnet ? .tailnetTCP : (controlRelayed ? .relayTCP : .directTCP)
-        case .committed(.udp, let relayed):
-            usesNode = usesNode || relayed
-            if relayed {
-                if case .direct = peerPath { media = .punchedUDP }
-                else { media = .relayUDP }
-            } else { media = tailnet ? .tailnetUDP : .directUDP }
-        }
+        let media = videoPath.diagnosticMedia(relayControl: controlRelayed, directPeer: peerPath.isDirect, tailnet: tailnet)
+        let usesNode = controlRelayed || videoPath.usesRelayDatagrams
         changeRoute(DiagnosticRoute(control: tailnet ? .tailnet : (controlRelayed ? .relay : .direct),
             media: paused ? .paused : media, node: usesNode ? node : nil, tailnetPath: tailnetPath,
             tailnetSource: tailnetSource, accountLineName: accountLineName, selectionReason: selectionReason))

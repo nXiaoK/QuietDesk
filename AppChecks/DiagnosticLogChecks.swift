@@ -1,5 +1,5 @@
 import Foundation
-import QuietDeskCore
+@testable import QuietDeskCore
 
 private struct LogCheckFailure: Error, CustomStringConvertible {
     let description: String
@@ -31,6 +31,39 @@ private struct DiagnosticLogChecks {
                 try await body(folder)
                 passed += 1; print("PASS \(name)")
             } catch { failed += 1; print("FAIL \(name): \(error)") }
+        }
+
+        await run("Media logs distinguish committed peer video, reliable transport and uncommitted probes") { folder in
+            let log = DiagnosticLog(directory: folder.appendingPathComponent("logs"))
+            let session = UUID()
+            let trace = MediaPathDiagnostic.connectionID(for: session)
+            func report(_ phase: MediaPathDiagnostic.Phase, path: MediaSession.Path, peer: Bool) {
+                let observation = MediaPathDiagnostic(connectionID: trace, phase: phase, epoch: 9, path: path,
+                    relayedUDP: path == .udp, directPeer: peer, samePath: false, cause: .policy(.noPong),
+                    failure: nil, retryMilliseconds: 5000, retryAttempt: 1, pongAge: 1010,
+                    videoAge: 1020, decodeAge: 1050, feedbackAge: nil, repairAge: 2900, expiredAge: nil,
+                    incompleteRepair: false, settledFragments: 302, lostFragments: 2, lossPermille: 7)
+                log.recordMediaPath(observation, role: .viewer, relayControl: true)
+            }
+            report(.committed, path: .udp, peer: true)
+            report(.requested, path: .tcp, peer: false)
+            report(.committed, path: .tcp, peer: true)
+            report(.retryScheduled, path: .udp, peer: true)
+            report(.outerChanged, path: .udp, peer: false)
+            let output = folder.appendingPathComponent("export.txt")
+            try require(log.flush() == nil, "Failed to flush route changes")
+            try await log.export(to: output)
+            let rows = try entries(at: output).filter { ($0["event"] as? String)?.hasPrefix("media") == true }
+            let values = rows.compactMap { $0["values"] as? [String: Int] }
+            try require(rows.count == 5 && rows.allSatisfy { $0["connectionID"] as? Int == trace } &&
+                        values.count == 5 && values.allSatisfy { $0["transportEpoch"] == 9 && $0["switchCause"] == 14 },
+                        "The trace lost identity, epoch or reason")
+            try require(values.map { $0["relayVideo"] } == [0, nil, 1, nil, 1] &&
+                        values.map { $0["directPeer"] } == [1, nil, 0, nil, 0] &&
+                        values[3]["retryMilliseconds"] == 5000 && values[3]["pongAgeMs"] == 1010 &&
+                        values[3]["feedbackAgeMs"] == nil, "Inaccurate media progress")
+            try require(!String(contentsOf: output, encoding: .utf8).lowercased().contains(session.uuidString.lowercased()),
+                        "Raw media session leaked")
         }
 
         await run("Auto logs include environment and retain complete structured entries") { folder in

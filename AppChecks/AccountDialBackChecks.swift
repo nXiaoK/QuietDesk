@@ -239,6 +239,15 @@ private struct AccountDialBackChecks {
                     AccountRouteRunner.dialBackMediaLabel("正在准备视频") == "正在准备视频" &&
                     AccountRouteRunner.dialBackMediaLabel("中继 UDP 视频") == "中继 UDP 视频",
                     "Dial-back media labels lost the selected path or masked a separate relay")
+        let tcp = SessionMediaRoute(path: .committed(.tcp, relayedUDP: false), relayed: true, dialBack: false)
+        let assisted = SessionMediaRoute(path: .committed(.udp, relayedUDP: true), relayed: true, dialBack: false)
+        let dialing = SessionMediaRoute(path: .committed(.udp, relayedUDP: false), relayed: false, dialBack: true)
+        let lineTCP = SessionMediaRoute(path: .committed(.tcp, relayedUDP: false), relayed: false, dialBack: false, line: "VPN")
+        try require(tcp.label(peer: .direct(.host)) == "中继 TCP 视频" &&
+                    assisted.label(peer: .direct(.srflx)) == "P2P UDP 视频" &&
+                    assisted.label(peer: .relay) == "中继 UDP 视频" &&
+                    dialing.label(peer: .relay) == QuietDeskText.text("UDP 回拨") &&
+                    lineTCP.label(peer: .relay) == "VPN TCP 视频", "Peer assist masked the committed video transport")
         try await eventually("The line the offer travelled over was not released") { await bridge.operations.contains("account.line.close") }
 
         let greeted = Locked("")

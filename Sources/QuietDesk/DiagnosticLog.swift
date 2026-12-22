@@ -14,7 +14,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case clipboardCompleted, clipboardFailed, clipboardEchoSuppressed
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters
         case performanceDiagnosticsChanged, performanceWindow
-        case relayRegistration, mediaRouteChanged, mediaPathSwitch, peerPathChanged, peerProbeCompleted
+        case relayRegistration, mediaRouteChanged, mediaPathSwitch, mediaPathProgress, peerPathChanged, peerProbeCompleted
         case reverseDirect
         case updateCheck, updatePreferenceChanged, autoUpdatePreferenceChanged, updateDownload, updateInstall, updateCancelled
     }
@@ -32,6 +32,9 @@ final class DiagnosticLog: @unchecked Sendable {
         case pendingBytes, retryAttempt, maximumDimension
         case tcpAckStretchingDisabled
         case relayControl, relayVideo, videoPath, switchCause, peerPath, candidateKind, lossPermille
+        case transition, transportEpoch, switchFailure, retryMilliseconds, directPeer
+        case pongAgeMs, videoAgeMs, decodeAgeMs, feedbackAgeMs, repairAgeMs, expiredAgeMs
+        case incompleteRepair, settledFragments, lostFragments
         case qualityCause, computeMicroseconds, videoCodec
         case peerTargets, observedIPv4, observedIPv6, checksIssued, checksSent, checksReceived
         case directReplies, relayReplies, nomination, auxiliaryOffered, refreshRequested
@@ -141,10 +144,10 @@ final class DiagnosticLog: @unchecked Sendable {
 
     // Only enumerated events, numeric measurements and sanitized error codes may enter the log.
     func record(_ event: Event, role: Role? = nil, state: State? = nil,
-                values: [Field: Int] = [:], error: Error? = nil) {
+                values: [Field: Int] = [:], error: Error? = nil, connectionID: Int? = nil) {
         enqueue(Entry(timestamp: Date(), event: event, role: role, state: state,
                       values: values.isEmpty ? nil : Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) }),
-                      error: error.map(SafeError.init), environment: event == .applicationStarted ? Metadata() : nil))
+                      error: error.map(SafeError.init), environment: event == .applicationStarted ? Metadata() : nil, connectionID: connectionID))
     }
 
     /// 0 established; 1 disabled, 2 busy, 3 invalid, 4 unreachable and 5 proxy as the host answered;
@@ -158,6 +161,48 @@ final class DiagnosticLog: @unchecked Sendable {
         case .proxy: return 5
         case .invalid, nil: return 3
         }
+    }
+
+    /// The media trace ID is scoped to a fresh negotiated session. Performance
+    /// windows keep their separate process-local connection numbering.
+    func recordMediaPath(_ observation: MediaPathDiagnostic, role: Role, relayControl: Bool) {
+        var values: [Field: Int] = [
+            .relayControl: relayControl ? 1 : 0, .transition: observation.phase.rawValue,
+            .videoPath: observation.path == .udp ? 1 : observation.path == .tcp ? 2 : 3,
+            .incompleteRepair: observation.incompleteRepair ? 1 : 0,
+            .settledFragments: observation.settledFragments, .lostFragments: observation.lostFragments
+        ]
+        values[.transportEpoch] = observation.epoch.map { Int($0) }
+        values[.switchCause] = observation.cause?.diagnosticCode
+        values[.switchFailure] = observation.failure?.rawValue
+        values[.retryMilliseconds] = observation.retryMilliseconds
+        values[.retryAttempt] = observation.retryAttempt
+        values[.pongAgeMs] = observation.pongAge
+        values[.videoAgeMs] = observation.videoAge
+        values[.decodeAgeMs] = observation.decodeAge
+        values[.feedbackAgeMs] = observation.feedbackAge
+        values[.repairAgeMs] = observation.repairAge
+        values[.expiredAgeMs] = observation.expiredAge
+        values[.lossPermille] = observation.lossPermille
+        let event: Event, state: State
+        if let committed = observation.committedPath {
+            let video = committed.videoRoute(relayControl: relayControl, directPeer: observation.directPeer)
+            values[.relayVideo] = video == .relay ? 1 : 0
+            values[.directPeer] = video == .peer ? 1 : 0
+            event = .mediaRouteChanged
+            state = .ready
+        } else if observation.phase == .requested && !observation.samePath {
+            event = .mediaPathSwitch
+            state = .requested
+        } else {
+            event = .mediaPathProgress
+            switch observation.phase {
+            case .aborted: state = observation.failure == .cancelled ? .cancelled : .failed
+            case .probeFailed: state = .failed
+            default: state = .requested
+            }
+        }
+        record(event, role: role, state: state, values: values, connectionID: observation.connectionID)
     }
 
     func recordPeerProbe(_ probe: RelayPeerProbeSummary, role: Role) {

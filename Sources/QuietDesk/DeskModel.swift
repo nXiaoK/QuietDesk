@@ -512,7 +512,7 @@ final class DeskModel: ObservableObject, Identifiable {
     var mediaRouteSummary: String { mediaLoss.isEmpty ? mediaTransportStatus : mediaTransportStatus + " · " + mediaLoss }
     /// UDP loss at the level adaptive quality counts as congestion once delay grows with it; the full-screen status shows it in red.
     var mediaLossHigh: Bool { (mediaLossFraction ?? 0) >= MediaPathSample.corroboratedLoss }
-    private var mediaRouteValue = ""
+    private var committedMediaRoute: SessionMediaRoute?
     private var relayAutoSwitch = RelayAutoSwitchPolicy()
     @Published var relayAutoSwitchEnabled = UserDefaults.standard.object(forKey: "relayAutoSwitchEnabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(relayAutoSwitchEnabled, forKey: "relayAutoSwitchEnabled") }
@@ -4783,11 +4783,18 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         media.onBytes = { channel.recordBytes($0) }
                         media.onFrameSent = { channel.recordFrame() }
-                        media.onState = { [weak self, weak host] value in
+                        media.onPathDiagnostic = { [weak self, weak host, relayed = host.usesRelayControl] event in
+                            DiagnosticLog.shared.recordMediaPath(event, role: .host, relayControl: relayed)
+                            guard let path = event.committedPath else { return }
                             DispatchQueue.main.async {
                                 guard let self, let host, self.hostSession === host else { return }
-                                self.setMediaRoute(Self.mediaRouteLabel(value, relayed: host.usesRelayControl, dialBack: dialledBack))
-                                self.recordMediaRoute(value, role: .host, relayed: host.usesRelayControl, dialBack: dialledBack)
+                                self.setMediaRoute(.init(path: path, relayed: relayed, dialBack: dialledBack))
+                            }
+                        }
+                        media.onState = { [weak self, weak host] value in
+                            DispatchQueue.main.async {
+                                guard let self, let host, self.hostSession === host, self.committedMediaRoute == nil else { return }
+                                self.mediaTransportStatus = value
                             }
                         }
                         media.start()
@@ -6351,13 +6358,8 @@ final class DeskModel: ObservableObject, Identifiable {
         media.acceptsScrollPatches = true
         media.acceptsReferenceRefresh = true
         media.diagnostics = performanceDiagnostics
-        media.onDiagnosticVideoPath = { [weak self, weak viewer, diagnostics = connectionDiagnostics] path in
+        media.onDiagnosticVideoPath = { [diagnostics = connectionDiagnostics] path in
             diagnostics?.setVideoPath(path, on: channel)
-            DispatchQueue.main.async {
-                guard let self, let viewer, self.viewerSession === viewer else { return }
-                viewer.videoPath = path
-                self.syncRelayTicketBitrateLimit(for: viewer)
-            }
         }
         if let diagnostics = connectionDiagnostics {
             media.onDiagnosticUDPRoundTrip = { diagnostics.recordVideoRTT($0, on: channel) }
@@ -6473,20 +6475,28 @@ final class DeskModel: ObservableObject, Identifiable {
             do { _ = try channel.receive(message) }
             catch { peer?.close(error.localizedDescription) }
         }
-        media.onState = { [weak self, weak viewer, dialBack = dialBackLink != nil] value in
+        media.onPathDiagnostic = { [weak self, weak viewer, relayed = viewer.usesRelayControl, dialBack = dialBackLink != nil] event in
+            DiagnosticLog.shared.recordMediaPath(event, role: .viewer, relayControl: relayed)
+            guard let path = event.committedPath else { return }
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
-                self.setMediaRoute(target.tailnetHost != nil
-                    ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " " + value
-                    : Self.mediaRouteLabel(value, relayed: viewer.usesRelayControl, dialBack: dialBack))
-                self.recordMediaRoute(value, role: .viewer, relayed: viewer.usesRelayControl, dialBack: dialBack)
+                viewer.videoPath = path
+                self.syncRelayTicketBitrateLimit(for: viewer)
+                let line = target.tailnetHost != nil ? (viewer.tailnetBridge?.source.title ?? "Tailscale") : nil
+                self.setMediaRoute(.init(path: path, relayed: relayed, dialBack: dialBack, line: line))
             }
         }
-        media.onPathSwitch = { [weak self, weak viewer] value, cause in
+        media.onState = { [weak self, weak viewer] value in
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer, self.committedMediaRoute == nil else { return }
+                self.mediaTransportStatus = target.tailnetHost != nil
+                    ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " " + value : value
+            }
+        }
+        media.onPathSwitch = { [weak self, weak viewer] _, _ in
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
                 viewer.mediaQuality?.resetObservation(now: SessionClock.now)
-                self.recordMediaPathSwitch(value, cause: cause, relayed: viewer.usesRelayControl)
             }
         }
         media.onLocalNetwork = { [weak self, weak viewer] local in
@@ -6589,14 +6599,6 @@ final class DeskModel: ObservableObject, Identifiable {
         media.start()
     }
 
-    private static func mediaRouteLabel(_ value: String, relayed: Bool, dialBack: Bool) -> String {
-        guard relayed else { return dialBack ? AccountRouteRunner.dialBackMediaLabel(value) : value }
-        switch value {
-        case "UDP 视频", "TCP 视频", "TCP 兼容模式": return "中继 " + value
-        default: return value
-        }
-    }
-
     private func observePeerPath(_ bridge: RelayViewerBridge, viewer: ViewerSession) {
         // Account, private and media-only bridges all forward on the same
         // boundary. The channel alone cannot distinguish punched UDP bytes.
@@ -6672,9 +6674,9 @@ final class DeskModel: ObservableObject, Identifiable {
         fraction > 0 && fraction < 0.001 ? "丢包 <0.1%" : String(format: "丢包 %.1f%%", fraction * 100)
     }
 
-    private func setMediaRoute(_ label: String) {
-        mediaRouteValue = label
-        let status = Self.peerRouteLabel(label, peerPath: peerPathState)
+    private func setMediaRoute(_ route: SessionMediaRoute) {
+        committedMediaRoute = route
+        let status = route.label(peer: peerPathState)
         if mediaTransportStatus != status { mediaTransportStatus = status }
         refreshRelayPeerStatus()
     }
@@ -6698,8 +6700,8 @@ final class DeskModel: ObservableObject, Identifiable {
             hostSession.media?.outerPeerPathChanged(direct: isDirect)
         }
         refreshRelayPeerStatus()
-        if !mediaRouteValue.isEmpty {
-            let status = Self.peerRouteLabel(mediaRouteValue, peerPath: state)
+        if let route = committedMediaRoute {
+            let status = route.label(peer: state)
             if mediaTransportStatus != status { mediaTransportStatus = status }
         }
         var values: [DiagnosticLog.Field: Int] = [.peerPath: state.diagnosticCode]
@@ -6722,7 +6724,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func refreshRelayPeerStatus() {
         let description: String
-        if mediaRouteValue != "中继 UDP 视频" {
+        if committedMediaRoute?.path.usesRelayDatagrams != true {
             description = ""
         } else if effectiveRelayPeerAssist == .off {
             description = "已关闭打洞，视频经中继"
@@ -6731,45 +6733,9 @@ final class DeskModel: ObservableObject, Identifiable {
         } else if peerPathState == .relay, peerPathDiagnostic == .peerAndRelayUnsupported {
             description = "对端与中继节点版本较旧，未启用打洞辅助（视频经中继）"
         } else {
-            description = Self.peerPathDescription(peerPathState)
+            description = SessionMediaRoute.peerPathDescription(peerPathState)
         }
         if relayPeerStatus != description { relayPeerStatus = description }
-    }
-
-    private static func peerRouteLabel(_ label: String, peerPath: RelayPeerPathState) -> String {
-        guard label == "中继 UDP 视频", case .direct = peerPath else { return label }
-        return "P2P UDP 视频"
-    }
-
-    private static func peerPathDescription(_ state: RelayPeerPathState) -> String {
-        switch state {
-        case .relay: return "视频经中继"
-        case .checking: return "正在尝试打洞…"
-        case .direct(.host): return "P2P 已打通 · 网卡地址"
-        case .direct(.srflx): return "P2P 已打通 · 公网映射"
-        case .direct(.prflx): return "P2P 已打通 · 对端映射"
-        case .relayFaster: return "中继延迟或丢包更低，视频保持中继"
-        case .unreachable: return "未能打通或 P2P 中断，视频经中继，稍后重试"
-        }
-    }
-
-    private static func mediaPathCode(_ value: String) -> Int? {
-        switch value { case "UDP 视频", "中继 UDP 视频": return 1; case "TCP 视频": return 2; case "TCP 兼容模式": return 3; default: return nil }
-    }
-
-    private func recordMediaRoute(_ value: String, role: DiagnosticLog.Role, relayed: Bool, dialBack: Bool) {
-        guard relayEnabled || relayed || dialBack, let path = Self.mediaPathCode(value) else { return }
-        DiagnosticLog.shared.record(.mediaRouteChanged, role: role, state: .ready,
-                                    values: [.relayControl: relayed ? 1 : 0, .relayVideo: relayed || value == "中继 UDP 视频" ? 1 : 0, .videoPath: path])
-    }
-
-    // Route changes are rare; their cause explains UDP/TCP alternation that route snapshots alone cannot.
-    private func recordMediaPathSwitch(_ value: String, cause: MediaSwitchCause, relayed: Bool) {
-        guard let path = Self.mediaPathCode(value) else { return }
-        var values: [DiagnosticLog.Field: Int] = [.relayControl: relayed ? 1 : 0, .videoPath: path, .switchCause: cause.diagnosticCode]
-        // UDP loss just before leaving UDP explains many fallbacks; absent when the previous path was TCP.
-        if let mediaLossFraction { values[.lossPermille] = Int((mediaLossFraction * 1000).rounded()) }
-        DiagnosticLog.shared.record(.mediaPathSwitch, role: .viewer, state: .requested, values: values)
     }
 
     private func applyAutomaticMediaSettings(_ settings: StreamSettings) {
@@ -8278,7 +8244,7 @@ final class DeskModel: ObservableObject, Identifiable {
             default: return nil
             }
         }
-        if mediaRouteValue == "中继 UDP 视频" {
+        if committedMediaRoute?.path.usesRelayDatagrams == true {
             if case .direct = peerPathState {
                 return (reliableInputOverDatagrams ? AccountConnectionPath.p2p : control).summary(video: .p2p)
             }
@@ -12503,7 +12469,7 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.closeTailnetBridge?()
         controlTransportStatus = "尚未连接"
         mediaTransportStatus = "TCP 兼容模式"
-        mediaRouteValue = ""; peerPathState = .relay; reliableInputOverDatagrams = false; peerPathDiagnostic = nil; relayPeerStatus = ""
+        committedMediaRoute = nil; peerPathState = .relay; reliableInputOverDatagrams = false; peerPathDiagnostic = nil; relayPeerStatus = ""
         mediaLoss = ""; mediaLossFraction = nil
         automaticQualityNote = ""
         localNetworkQuality = false

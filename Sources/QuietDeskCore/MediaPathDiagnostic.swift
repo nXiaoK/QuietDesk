@@ -17,6 +17,7 @@ public struct MediaPathDiagnostic: Sendable, Equatable {
     public let path: MediaSession.Path
     public let relayedUDP: Bool
     public let directPeer: Bool
+    public let samePath: Bool
     public let cause: MediaSwitchCause?
     public let failure: Failure?
     public let retryMilliseconds: Int?
@@ -30,6 +31,7 @@ public struct MediaPathDiagnostic: Sendable, Equatable {
     public let incompleteRepair: Bool
     public let settledFragments: Int
     public let lostFragments: Int
+    public let lossPermille: Int?
 
     public static func connectionID(for sessionID: UUID) -> Int {
         let data = Data(("QuietDesk media trace v1/" + sessionID.uuidString.lowercased()).utf8)
@@ -48,4 +50,32 @@ struct MediaProgress {
     var feedback: TimeInterval?
     var repair: TimeInterval?
     var expired: TimeInterval?
+}
+
+public extension MediaPathDiagnostic {
+    var committedPath: MediaSession.DiagnosticVideoPath? {
+        guard phase == .committed || phase == .outerChanged else { return nil }
+        return .committed(path, relayedUDP: relayedUDP)
+    }
+}
+
+public extension MediaSession.DiagnosticVideoPath {
+    var usesRelayDatagrams: Bool {
+        switch self {
+        case .trialUDP(true), .committed(.udp, true): return true
+        default: return false
+        }
+    }
+
+    func diagnosticMedia(relayControl: Bool, directPeer: Bool, tailnet: Bool = false) -> DiagnosticRoute.Media {
+        switch self {
+        case .preparing: return .negotiating
+        case .trialUDP: return .udpTrial
+        case .committed(.shared, _): return tailnet ? .tailnetCompatibleTCP : (relayControl ? .relayCompatibleTCP : .directCompatibleTCP)
+        case .committed(.tcp, _): return tailnet ? .tailnetTCP : (relayControl ? .relayTCP : .directTCP)
+        case .committed(.udp, let relayed):
+            if relayed { return directPeer ? .punchedUDP : .relayUDP }
+            return tailnet ? .tailnetUDP : .directUDP
+        }
+    }
 }

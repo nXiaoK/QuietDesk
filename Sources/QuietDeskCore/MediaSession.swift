@@ -1452,7 +1452,8 @@ public final class MediaSession: @unchecked Sendable {
         let now = SessionClock.uptime
         lastPingAt = now
         let overdue = mediaTime - max(challenges.lastPongAt, livenessResumedAt) >= 0.36
-        let testMedia = mediaProbeNegotiated && (!udpVerified || policy.phase == .probingRecovery || overdue)
+        let testMedia = mediaProbeNegotiated
+            && (!udpVerified || policy.phase == .probingRecovery || policy.checkingDirectRetry || overdue)
         guard let payload = challenges.request(nonce: nonce, testMedia: testMedia) else { return }
         if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime, bytes: payload.count) }
     }
@@ -2738,8 +2739,13 @@ public final class MediaSession: @unchecked Sendable {
                     }
                     let retry = retryPath
                     retryAt = 0; retryPath = nil
-                    if retry == .udp, udpVerified { beginSwitch(.udp, cause: .retry) }
-                    else { beginReliableSwitch(cause: .retry) }
+                    if retry == .udp, udpVerified {
+                        // A whole retry interval has elapsed. Recheck the node if
+                        // only small echoes still fit, otherwise let P2P recover.
+                        let actions = policy.stalledDirectRetry(now: mediaTime)
+                        if actions.isEmpty { beginSwitch(.udp, cause: .retry) }
+                        else { handleActions(actions) }
+                    } else { beginReliableSwitch(cause: .retry) }
                 } else if active == nil {
                     startInitialVideoIfReady(now: now)
                 }

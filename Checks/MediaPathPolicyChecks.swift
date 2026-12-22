@@ -511,6 +511,56 @@ func runMediaPathPolicyChecks() {
                   "Stalled recovery went straight to TCP")
     }
 
+    run("The final P2P retry rechecks relay UDP only after sustained small-only replies") {
+        var path = try udp(relayRecovery: true)
+        path.hasDirectMediaBridge = true
+        try check(!path.checkingDirectRetry, "Ordinary P2P playback probed extra sizes")
+        try check(path.mediaFailed(epoch: path.epoch, now: 4) == [.retryUDP] && path.checkingDirectRetry,
+                  "A failed keyframe did not preserve the lower-rate retry")
+        func smallReplies(_ p: inout MediaPathPolicy) {
+            for t in [5.0, 5.4, 5.8] { p.recoveryEcho(sent: t, received: t + 0.2, full: false) }
+        }
+        smallReplies(&path)
+        try check(path.stalledDirectRetry(now: 6.1).isEmpty, "Skipped the first retry")
+        try check(path.mediaFailed(epoch: path.epoch, now: 6.2) == [.retryUDP], "Skipped the last probe interval")
+        try check(path.stalledDirectRetry(now: 7.2).isEmpty, "A stale burst suppressed the final retry")
+        for t in [6.2, 6.6, 7.0] { path.recoveryEcho(sent: t, received: t + 0.1, full: false) }
+        var reordered = path
+        reordered.recoveryEcho(sent: 6.8, received: 7.15, full: true)
+        try check(reordered.stalledDirectRetry(now: 7.2).isEmpty, "Reordered full reply was ignored")
+        var healed = path
+        healed.recoveryEcho(sent: 7.1, received: 7.2, full: true)
+        try check(healed.stalledDirectRetry(now: 7.3).isEmpty, "A working media-sized probe suppressed the last P2P retry")
+        _ = healed.mediaBecameUsable(epoch: healed.epoch, path: .udp, now: 7.4)
+        try check(!healed.checkingDirectRetry, "Successful keyframe left direct probes armed")
+        var paused = path
+        _ = paused.setPaused(true, now: 7.2)
+        _ = paused.setPaused(false, now: 7.3)
+        try check(paused.stalledDirectRetry(now: 7.4).isEmpty, "Pause retained pre-pause evidence")
+        let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]
+        try check(path.stalledDirectRetry(now: 7.2) == attempt && !path.checkingDirectRetry,
+                  "Only small pongs kept failed P2P on a third full keyframe")
+        try check(path.stalledDirectRetry(now: 7.3).isEmpty, "Duplicate relay request")
+        try check(path.mediaRecoveryTimedOut(now: 7.4, interrupted: true) ==
+                  [.selectPath(.tcp, epoch: path.epoch, reason: .mediaTimeout)], "Unavailable relay blocked TCP")
+    }
+
+    run("Initial UDP, legacy peers and ordinary relays keep all keyframe attempts") {
+        var initial = MediaPathPolicy(capable: true, now: 0)
+        initial.enableRelayRecovery()
+        _ = initial.tick(now: 0)
+        guard let id = initial.probeID else { throw CheckFailure("No initial UDP probe") }
+        _ = initial.probeSucceeded(id: id, now: 0.1)
+        initial.hasDirectMediaBridge = true
+        var legacy = try udp()
+        legacy.hasDirectMediaBridge = true
+        for var path in [initial, legacy, try udp(relayRecovery: true)] {
+            for t in [4.0, 5.0] { _ = path.mediaFailed(epoch: path.epoch, now: t) }
+            for t in [5.1, 5.5, 5.9] { path.recoveryEcho(sent: t, received: t + 0.1, full: false) }
+            try check(!path.checkingDirectRetry && path.stalledDirectRetry(now: 6.1).isEmpty, "Ineligible retry was shortened")
+        }
+    }
+
     run("P2P video restored after TCP can try the relay again without an outer path change") {
         var path = try udp()
         path.hasDirectMediaBridge = true

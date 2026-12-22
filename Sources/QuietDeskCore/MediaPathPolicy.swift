@@ -324,27 +324,39 @@ package struct UDPRecoveryWindow {
 // Only fresh echoes to this recovery probe count. A burst of delayed responses,
 // a single working size or one lucky large packet cannot displace reliable video.
 package struct RelayRecoveryEvidence: Sendable {
+    private static let sampleLifetime: TimeInterval = 1.5
     private let started: TimeInterval
+    private var lastFullAt: TimeInterval = -.infinity
     private var replies: [(sent: TimeInterval, received: TimeInterval, full: Bool)] = []
 
     package init(now: TimeInterval) { started = now }
 
     package mutating func record(sent: TimeInterval, received: TimeInterval, full: Bool) {
         guard sent >= started, received >= sent, received - sent < 1 else { return }
+        // A late, authenticated full reply cannot promote a new path by
+        // itself, but it still rules out a small-only path.
+        if full { lastFullAt = max(lastFullAt, received) }
         if let last = replies.last {
             guard sent > last.sent, received >= last.received else { return }
             if received - last.received > 0.65 { replies.removeAll(keepingCapacity: true) }
         }
-        replies.removeAll { received - $0.received > 1.5 }
+        replies.removeAll { received - $0.received > Self.sampleLifetime }
         if replies.count == 32 { replies.removeFirst() }
         replies.append((sent, received, full))
     }
 
+    private func sustained(at now: TimeInterval) -> Bool {
+        guard replies.count >= 3, let first = replies.first, let last = replies.last else { return false }
+        return now >= last.received && now - last.received <= 0.45
+            && last.sent - first.sent >= 0.6 && last.received - first.received >= 0.6
+    }
+
     package func ready(at now: TimeInterval) -> Bool {
-        guard replies.count >= 3, let first = replies.first, let last = replies.last,
-              now >= last.received, now - last.received <= 0.45,
-              last.sent - first.sent >= 0.6, last.received - first.received >= 0.6 else { return false }
-        return replies.lazy.filter(\.full).prefix(2).count == 2
+        sustained(at: now) && replies.lazy.filter(\.full).prefix(2).count == 2
+    }
+
+    func smallOnly(at now: TimeInterval) -> Bool {
+        now - started >= 1.6 && now - lastFullAt > Self.sampleLifetime && sustained(at: now)
     }
 }
 
@@ -410,14 +422,27 @@ public struct MediaPathPolicy: Sendable {
     private var relayTrialUsed = false
     package var directMediaCanUseRelay: Bool { hasDirectMediaBridge && !relayTrialUsed }
 
+    // Only a committed P2P path with a failed keyframe can use the remaining
+    // retry delay to check delivery. No extra probes or new wire sizes.
+    package var checkingDirectRetry: Bool {
+        !paused && activePath == .udp && targetPath == .udp && directMediaCanUseRelay
+            && udpMediaFailures > 0 && recoveryEvidence != nil
+    }
+
+    package mutating func stalledDirectRetry(now: TimeInterval) -> [MediaPathAction] {
+        guard checkingDirectRetry, udpMediaFailures == Self.udpMediaFailureLimit - 1,
+              recoveryEvidence?.smallOnly(at: now) == true else { return [] }
+        return mediaRecoveryTimedOut(now: now, interrupted: true)
+    }
+
     package mutating func enableRelayRecovery() { relayRecovery = true }
 
     mutating func resetRecoveryEvidence(now: TimeInterval) {
-        if phase == .probingRecovery, relayRecovery { recoveryEvidence = RelayRecoveryEvidence(now: now) }
+        recoveryEvidence = phase == .probingRecovery && relayRecovery ? RelayRecoveryEvidence(now: now) : nil
     }
 
     package mutating func recoveryEcho(sent: TimeInterval, received: TimeInterval, full: Bool) {
-        guard phase == .probingRecovery, !paused else { return }
+        guard !paused, phase == .probingRecovery || checkingDirectRetry else { return }
         recoveryEvidence?.record(sent: sent, received: received, full: full)
     }
 
@@ -486,6 +511,7 @@ public struct MediaPathPolicy: Sendable {
     mutating func mediaConfigurationChanged(now: TimeInterval) {
         guard accept(now), phase != .stopped else { return }
         udpInterruptions.removeAll()
+        if targetPath == .udp { recoveryEvidence = nil }
     }
 
     // The coordinator calls this only after an actual media attempt fails. A capture
@@ -493,6 +519,9 @@ public struct MediaPathPolicy: Sendable {
     public mutating func mediaFailed(epoch: UInt32, now: TimeInterval) -> [MediaPathAction] {
         guard accept(now), !paused, self.epoch == epoch, targetPath == .udp,
               phase == .trialUDP || phase == .udp else { return [] }
+        if relayRecovery, activePath == .udp, directMediaCanUseRelay, udpMediaFailures == 0 {
+            recoveryEvidence = RelayRecoveryEvidence(now: now)
+        }
         return udpMediaFailed(now: now, abandonAttempt: false)
     }
 
@@ -551,6 +580,7 @@ public struct MediaPathPolicy: Sendable {
             return false
         }
         if path == .udp {
+            recoveryEvidence = nil
             udpMediaFailures = 0
             relayTrialUsed = false
         }
@@ -601,6 +631,7 @@ public struct MediaPathPolicy: Sendable {
         udpInterruptions.removeAll()
         if value {
             pausedAt = now
+            recoveryEvidence = nil
             relayInterruptionAt = nil
             if let id = probeID {
                 resumeProbeIsInitial = phase == .probingUDP
@@ -669,6 +700,7 @@ public struct MediaPathPolicy: Sendable {
 
     private mutating func fallBack(now: TimeInterval, reason: MediaPathReason, interrupted: Bool = false) -> [MediaPathAction] {
         guard targetPath == .udp else { return [] }
+        recoveryEvidence = nil
         if directMediaCanUseRelay, activePath == .udp, reason == .mediaTimeout || reason == .networkDegraded {
             relayTrialUsed = true
             udpInterruptions.removeAll()

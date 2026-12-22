@@ -1,0 +1,84 @@
+{{define "report-paths"}}
+{{if .P2P}}<span class="badge badge-ok">P2P</span>{{end}}
+{{if .RelayUDP}}<span class="badge badge-info">中继 UDP</span>{{end}}
+{{if .TCP}}<span class="badge badge-warn">TCP</span>{{end}}
+{{if not (or .P2P .RelayUDP .TCP)}}{{if .Report.MediaRoute}}{{.Report.MediaRoute}}{{else}}—{{end}}{{end}}
+{{end}}
+
+{{define "connection-reports"}}{{$d:=.Data}}{{$q:=$d.Query}}
+{{with $d.Detail}}{{$r:=.Report}}
+<div class="action-row report-actions">
+  <a class="btn btn-ghost" href="{{ $d.Link "" "" }}">返回筛选结果</a>
+  <a class="btn" href="?id={{.ID}}&amp;format=json">导出本次 JSON</a>
+  {{if .ConnectionID}}<a class="btn btn-ghost" href="?trace={{.ConnectionID}}">查找相同媒体跟踪号</a>{{end}}
+  {{if .PeerTrace}}<a class="btn btn-ghost" href="?trace={{.PeerTrace}}">查找相同打洞跟踪号</a>{{end}}
+</div>
+<section class="panel">
+  <div class="panel-head"><div><h2>{{.Device}} · {{.Role}} <span class="badge badge-neutral">{{.Result}}</span></h2>
+    <p class="panel-sub">{{.Account}} · {{nid .NID}} · {{.Platform}} v{{$r.Version}}{{with $r.PeerPlatform}} · 对端 {{.}}{{end}}</p></div><div class="action-row">{{template "report-paths" .}}</div></div>
+  <dl class="report-facts">
+    <div><dt>开始时间</dt><dd>{{.Start}}</dd></div>
+    <div><dt>最后上报</dt><dd>{{.Received}}</dd></div>
+    <div><dt>记录时长</dt><dd>{{.Duration}}</dd></div>
+    <div><dt>结束原因</dt><dd>{{or .Reason "—"}}</dd></div>
+    <div><dt>接通耗时</dt><dd>{{with $r.ConnectedMS}}{{.}} ms{{else}}—{{end}}</dd></div>
+    <div><dt>首帧耗时</dt><dd>{{with $r.FirstFrameMS}}{{.}} ms{{else}}—{{end}}</dd></div>
+    <div><dt>往返延时</dt><dd>{{with $r.RoundTripMS}}{{.}} ms{{else}}—{{end}}</dd></div>
+    <div><dt>控制线路</dt><dd>{{or .Route "—"}}</dd></div>
+    <div><dt>媒体跟踪号</dt><dd>{{or .ConnectionID "—"}}</dd></div>
+    <div><dt>打洞跟踪号</dt><dd>{{or .PeerTrace "—"}}</dd></div>
+    <div><dt>上行 / 下行字节</dt><dd>{{with $r.SentBytes}}{{.}}{{else}}—{{end}} / {{with $r.ReceivedBytes}}{{.}}{{else}}—{{end}}</dd></div>
+    <div><dt>画面配置</dt><dd>{{or .Picture "—"}}</dd></div>
+  </dl>
+  <p class="panel-sub">跟踪号用于关联两端记录，请结合时间和角色核对。横线表示该端未提供此项。</p>
+</section>
+<section class="record-panel">
+  <div class="panel-head"><div><h2>连接时间线</h2><p class="panel-sub">按连接开始后的时间排序。心跳和画面时间分别显示距上次收到该类数据的间隔。</p>
+  {{if or $r.DroppedMedia $r.DroppedPeer}}<p class="panel-sub">已省略 {{$r.DroppedMedia}} 条媒体事件、{{$r.DroppedPeer}} 条打洞事件。</p>{{end}}</div></div>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="连接时间线"><table>
+    <thead><tr><th>相对时间</th><th>事件</th><th>路径</th><th>原因</th><th>观测数据</th></tr></thead>
+    <tbody>{{range $d.Timeline}}<tr>
+      <td class="mono nowrap">{{.Offset}}</td><td class="nowrap">{{.Event}}</td><td>{{if .Path}}<span class="badge badge-neutral">{{.Path}}</span>{{end}}</td>
+      <td>{{.Reason}}</td><td class="report-detail">{{.Detail}}</td>
+    </tr>{{else}}<tr><td colspan="5"><div class="empty-hint">本次未记录媒体或打洞事件</div></td></tr>{{end}}</tbody>
+  </table></div>
+</section>
+{{else}}
+<form method="get" class="filters">
+  <label>账号<input name="account" maxlength="128" value="{{$q.Get "account"}}" placeholder="用户名或账号 UUID"></label>
+  <label>设备<input name="device" maxlength="128" value="{{$q.Get "device"}}" placeholder="设备 ID 或名称"></label>
+  {{range $d.Selects}}{{$value:=$q.Get .Field}}
+  <label>{{.Label}}<select name="{{.Field}}"><option value="">全部</option>{{range .Options}}<option value="{{.Value}}"{{if eq $value .Value}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
+  {{end}}
+  <label>跟踪号<input name="trace" inputmode="numeric" maxlength="10" value="{{$q.Get "trace"}}" placeholder="媒体或打洞"></label>
+  <label>自（UTC）<input type="date" name="from" value="{{$q.Get "from"}}"></label>
+  <label>至（UTC）<input type="date" name="to" value="{{$q.Get "to"}}"></label>
+  <div class="filter-actions"><button class="btn">查询</button><a href="/admin/connection-reports" class="btn btn-ghost">重置</a></div>
+</form>
+<div class="monitor-stats">
+  <div class="panel"><div>匹配记录<strong>{{$d.Paging.Total}}</strong></div><span class="stat-icon">{{template "icon-sessions"}}</span></div>
+  <div class="panel"><div>建立过 P2P<strong>{{$d.Direct}}</strong></div><span class="stat-icon">{{template "icon-connection"}}</span></div>
+  <div class="panel"><div>使用过中继 UDP<strong>{{$d.Relay}}</strong></div><span class="stat-icon">{{template "icon-relays"}}</span></div>
+  <div class="panel"><div>使用过 TCP<strong>{{$d.TCP}}</strong></div><span class="stat-icon">{{template "icon-traffic"}}</span></div>
+</div>
+<section class="session-log record-panel">
+  <div class="panel-head"><div><h2>连接记录{{if $d.Failed}} <span class="badge badge-warn">失败、中断或拒绝 {{$d.Failed}}</span>{{end}}</h2>
+    <p class="panel-sub">按上报端分别计数，路径可能重叠。每台设备最多保留 512 条，最长 {{$d.RetainDays}} 天。</p></div>
+    {{if $d.Rows}}<div class="action-row"><a class="btn btn-ghost" href="{{$d.Link "format" "csv"}}">导出筛选结果 CSV</a>
+      <a class="btn" href="{{$d.Link "format" "json"}}">导出含日志的 JSON</a></div>{{end}}
+  </div>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="逐次连接诊断"><table>
+    <thead><tr><th>开始时间 / 时长</th><th>上报设备 / 账号</th><th>角色 / 平台</th><th>控制线路</th><th>视频路径</th><th>结果</th><th>跟踪号</th><th>操作</th></tr></thead>
+    <tbody>{{range $d.Rows}}<tr>
+      <td class="mono nowrap">{{.Start}}<small>{{.Duration}}</small></td>
+      <td><strong>{{.Device}}</strong><small>{{.Account}} · {{nid .NID}}</small></td>
+      <td>{{.Role}}<small class="nowrap">{{.Platform}} v{{.Report.Version}}</small></td>
+      <td>{{or .Route "—"}}</td><td>{{template "report-paths" .}}</td>
+      <td><span class="badge {{if or (eq .Report.Result "interrupted") (eq .Report.Result "failed") (eq .Report.Result "denied")}}badge-danger{{else if eq .Report.Result "connected"}}badge-ok{{else}}badge-neutral{{end}}">{{.Result}}</span>{{with .Reason}}<small>{{.}}</small>{{end}}</td>
+      <td class="mono">{{if .ConnectionID}}<a href="?trace={{.ConnectionID}}">{{.ConnectionID}}</a>{{else if .PeerTrace}}<a href="?trace={{.PeerTrace}}">{{.PeerTrace}}</a>{{else}}—{{end}}</td>
+      <td><a class="btn btn-sm btn-ghost" href="{{$d.Link "id" .DetailID}}">详情</a></td>
+    </tr>{{else}}<tr><td colspan="8"><div class="empty-hint">{{template "icon-diagnostics"}}没有匹配的记录。请检查设备是否已开启连接诊断。</div></td></tr>{{end}}</tbody>
+  </table></div>
+  {{template "pagination" $d.Paging}}
+</section>
+{{end}}{{end}}

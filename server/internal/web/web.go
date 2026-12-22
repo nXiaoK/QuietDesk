@@ -161,6 +161,8 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "查看中继节点的运行状态、版本和连接能力。"
 		case "traffic":
 			return "按 UTC 自然日查看中继转发、公共线路和设备上报的直连会话流量。"
+		case "connection-reports":
+			return "仅显示主动开启诊断的设备。控制连接与视频路径分别记录，时间均为 UTC。"
 		case "sessions":
 			if admin {
 				return "查询设备 ID 连接和同账号设备连接的记录，查看结果或结束进行中的 ID 会话。"
@@ -306,6 +308,7 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	mux.Handle("GET /node-enrollment/headscale-config", security(http.HandlerFunc(w.nodeHeadscaleConfig)))
 	mux.Handle("GET /node-enrollment/relay-keys", security(http.HandlerFunc(w.nodeRelayKeys)))
 	w.protect(mux, "GET /admin/sessions", "admin", w.adminSessions)
+	w.protect(mux, "GET "+connectionReportsPath, "admin", w.connectionReports)
 	w.protect(mux, "POST /admin/sessions", "admin", w.adminSessions)
 	w.protect(mux, "GET /admin/invites", "admin", w.invites)
 	w.protect(mux, "POST /admin/invites", "admin", w.invites)

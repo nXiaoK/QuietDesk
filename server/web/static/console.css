@@ -2848,3 +2848,34 @@ details[open] > summary .monitor-name::before {
     scroll-behavior: auto !important;
   }
 }
+
+.report-actions {
+  margin-bottom: 14px;
+}
+.report-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px 24px;
+  padding: 4px 0;
+}
+@media (max-width: 1100px) {
+  .report-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+}
+.report-facts dt {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.report-facts dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.table-wrap td.report-detail {
+  min-width: 260px;
+  max-width: 66ch;
+  white-space: normal;
+  line-height: 1.7;
+}

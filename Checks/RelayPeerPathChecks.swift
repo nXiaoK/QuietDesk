@@ -6,7 +6,7 @@ import Network
 private final class SimulatedPeerNetwork {
     enum NAT: Equatable {
         case fullCone, portRestricted, symmetric
-        case linearSymmetric(step: UInt16)
+        case linearSymmetric(step: Int)
     }
     final class Endpoint {
         let agent: RelayPeerAgent
@@ -50,7 +50,7 @@ private final class SimulatedPeerNetwork {
 
     func mapping(_ endpoint: Endpoint, toward destination: RelayPeerAddress) -> RelayPeerAddress {
         let key: String
-        let step: UInt16
+        let step: Int
         switch endpoint.nat {
         case .fullCone, .portRestricted:
             key = "*"; step = 1
@@ -60,7 +60,10 @@ private final class SimulatedPeerNetwork {
             key = destination.description; step = portStep
         }
         let port = endpoint.mappings[key] ?? { () -> UInt16 in
-            let port = endpoint.nextPort; endpoint.nextPort += step; endpoint.mappings[key] = port; return port
+            let port = endpoint.nextPort
+            endpoint.nextPort = UInt16(clamping: Int(port) + step)
+            endpoint.mappings[key] = port
+            return port
         }()
         endpoint.permissions.insert("\(port)|\(destination.host)|\(destination.port)")
         return RelayPeerAddress(host: endpoint.publicIP, port: port)
@@ -603,7 +606,7 @@ func runRelayPeerPathChecks() {
     }
     run("Two observed mappings predict the linear symmetric NAT port and carry direct video") {
         for step: UInt16 in [1, 2, 4] {
-            let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .linearSymmetric(step: step))
+            let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .linearSymmetric(step: Int(step)))
             network.announce(includeInterfaceCandidates: false, includeProbe: true)
             network.run(for: 2)
             let predicted = RelayPeerAddress(host: network.host.publicIP, port: 30_000 + 2 * step)
@@ -614,6 +617,41 @@ func runRelayPeerPathChecks() {
             network.run(for: 0.1)
             try check(network.viewer.delivered == [video], "Predicted mapping did not carry the video payload unchanged")
         }
+    }
+    run("Both endpoint-dependent mappings get a simultaneous first check within the existing prediction budget") {
+        for (viewer, host) in [(1, 1), (4, 4), (16, 16), (-1, 4), (-4, -4), (64, -71), (-100, 101), (128, -128)] {
+            let net = try SimulatedPeerNetwork(viewerNAT: .linearSymmetric(step: viewer), hostNAT: .linearSymmetric(step: host))
+            net.announce(includeInterfaceCandidates: true, includeProbe: true, includeIPv6Mapping: true)
+            net.run(for: 3)
+            let video = Data([23, 254, 253])
+            try check(net.bothDirect && net.sendVideo(video), "First mapping was consumed too early for \(viewer)/\(host)")
+            net.run(for: 0.1)
+            try check(net.viewer.delivered == [video], "No direct payload for \(viewer)/\(host)")
+            guard let summary = net.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing summary") }
+            try check(summary.predictedTargets <= 4 && summary.checksIssued <= 100, "Prediction expanded the send budget")
+            if host < 0 || host > NATClassifier.maxLinearStep {
+                try check(summary.remoteMapping == .irregular, "A prediction was reported as a proven linear mapping")
+            }
+        }
+    }
+    run("An irregular NAT hint stays on a single public host and never wraps or adds prediction slots") {
+        let address = "203.0.113.5"
+        func checkHint(_ a: UInt16, _ b: UInt16, host: String = "203.0.113.5", expected: UInt16? = nil) throws {
+            let pair = [RelayPeerAddress(host: host, port: a), RelayPeerAddress(host: host, port: b)]
+            let hints = HolePunchingMatrix.orderedPredictions(observed: pair, type: NATClassifier.classify(mappedAddresses: pair))
+            let all = [hints.first].compactMap { $0 } + hints.rest
+            try check(hints.first?.port == expected && all.count <= 4 && Set(all).count == all.count &&
+                      all.allSatisfy { $0.host == host && $0.port >= 1024 && !pair.contains($0) }, "Invalid hint for \(a), \(b)")
+        }
+        try checkHint(40_000, 39_900, expected: 39_800)
+        try checkHint(40_000, 40_129)
+        try checkHint(40_000, 39_871)
+        try checkHint(40_000, 39_900, host: "192.168.1.2")
+        try checkHint(65_430, 65_530)
+        try checkHint(1_150, 1_050)
+        let pooled = [RelayPeerAddress(host: address, port: 40_000), RelayPeerAddress(host: "203.0.113.6", port: 40_004)]
+        let hints = HolePunchingMatrix.orderedPredictions(observed: pooled, type: .randomSymmetric)
+        try check(hints.first == nil && hints.rest.isEmpty, "Guessed across different public addresses")
     }
     run("Observed IPv6 mappings do not disrupt IPv4 NAT port prediction") {
         let viewer = try RelayPeerAgent(side: 0, leaseID: Data(count: 16), secret: Data(count: 32), mode: .on)

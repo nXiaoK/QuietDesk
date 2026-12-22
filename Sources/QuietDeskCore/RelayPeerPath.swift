@@ -210,6 +210,9 @@ public enum HolePunchingStrategy: Equatable, Sendable {
 }
 
 public enum HolePunchingMatrix {
+    // Two observations are a hint, not a NAT classification. At most one
+    // existing prediction slot may try the signed delta outside the linear model.
+    static let maximumObservedDelta = 128
     public static func strategy(local: NATType, remote: NATType) -> HolePunchingStrategy {
         switch (local, remote) {
         case (.blockedOrUnknown, _), (_, .blockedOrUnknown), (.randomSymmetric, .randomSymmetric):
@@ -243,6 +246,20 @@ public enum HolePunchingMatrix {
             return []
         }
         return ports.prefix(maxCount).map { RelayPeerAddress(host: host, port: UInt16($0)) }
+    }
+
+    static func orderedPredictions(observed: [RelayPeerAddress], type: NATType) -> (first: RelayPeerAddress?, rest: [RelayPeerAddress]) {
+        guard observed.count >= 2, let first = observed.first, let last = observed.last,
+              observed.allSatisfy({ $0.host == first.host && $0.port >= 1024 }) else { return (nil, []) }
+        var next = predictAddresses(base: last, remoteNAT: type).filter { !observed.contains($0) }
+        if case .linearSymmetric = type, !next.isEmpty { return (next.removeFirst(), next) }
+        guard observed.count == 2, !next.isEmpty, RelayPeerAgent.isPublicTarget(last) else { return (nil, next) }
+        let delta = Int(last.port) - Int(first.port)
+        let predicted = Int(last.port) + delta
+        guard delta != 0, abs(delta) <= maximumObservedDelta, (1024...65535).contains(predicted) else { return (nil, next) }
+        let hint = RelayPeerAddress(host: last.host, port: UInt16(predicted))
+        let remaining = next.count - 1
+        return (hint, Array(next.filter { $0 != hint }.prefix(remaining)))
     }
 }
 
@@ -517,8 +534,14 @@ public final class RelayPeerAgent {
                 if srflxAddresses.allSatisfy({ $0.host == first.host }) {
                     remotePortStep = max(-4096, min(4096, Int(latest.port) - Int(first.port)))
                 }
-                for address in HolePunchingMatrix.predictAddresses(base: latest, remoteNAT: remoteNAT)
-                    where merged.count < Self.maximumRemotes && !merged.contains(where: { $0.address == address }) {
+                let predictions = HolePunchingMatrix.orderedPredictions(observed: srflxAddresses, type: remoteNAT)
+                // With endpoint-dependent mappings, checking another destination first
+                // can consume the only port on which the peer is about to reach us.
+                if let address = predictions.first, !merged.contains(where: { $0.address == address }) {
+                    merged.insert(Remote(address: address, kind: .srflx, due: now), at: 0)
+                    predictedTargets += 1
+                }
+                for address in predictions.rest where merged.count < Self.maximumRemotes && !merged.contains(where: { $0.address == address }) {
                     merged.append(Remote(address: address, kind: .srflx, due: now))
                     predictedTargets += 1
                 }
@@ -877,7 +900,7 @@ public final class RelayPeerAgent {
         lastPreferredCheck = -.infinity; preferPublic = true
     }
 
-    private static func isPublicTarget(_ address: RelayPeerAddress) -> Bool {
+    fileprivate static func isPublicTarget(_ address: RelayPeerAddress) -> Bool {
         if let v4 = IPv4Address(address.host) {
             let ip = v4.rawValue
             return !v4.isPrivateLAN && !v4.isLoopback && ip[0] != 0 && ip[0] < 224 &&

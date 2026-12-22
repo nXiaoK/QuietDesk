@@ -36,6 +36,7 @@ mod android_trust;
 #[cfg(target_os = "android")]
 pub use android_trust::install_android_relay_system_anchors;
 mod budget;
+mod candidates;
 mod mux;
 #[cfg(windows)]
 mod windows_trust;
@@ -1338,22 +1339,9 @@ impl RelayPeerAgent {
     }
 
     pub fn update_candidates(&mut self, candidates: &[RelayCandidate], now_s: f64) -> Vec<PeerAction> {
-        let mut merged: Vec<RemoteEntry> = Vec::new();
-        for c in candidates.iter().take(MAX_PEER_CANDIDATES) {
-            if c.kind == RelayCandidateKind::Prflx || c.port == 0 {
-                continue;
-            }
-            let allow_lo = self.allow_loopback && c.kind == RelayCandidateKind::Srflx;
-            let Some(ip) = RelayCandidate::canonical_ip(&c.address, allow_lo) else {
-                continue;
-            };
-            let addr = SocketAddr::new(ip, c.port);
-            if !merged.iter().any(|r| r.addr == addr) {
-                merged.push(RemoteEntry { addr, kind: c.kind, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
-            }
-        }
+        let mut merged = candidates::signalled(candidates, now_s, self.allow_loopback);
         for learned in &self.remotes {
-            if learned.kind == RelayCandidateKind::Prflx && !merged.iter().any(|r| r.addr == learned.addr) && merged.len() < 24 {
+            if learned.kind == RelayCandidateKind::Prflx && !merged.iter().any(|r| r.addr == learned.addr) && merged.len() < candidates::MAX_REMOTES {
                 merged.push(learned.clone());
             }
         }
@@ -1762,8 +1750,8 @@ impl RelayPeerAgent {
         if let Some(pos) = self.remotes.iter().position(|r| r.addr == addr) {
             return Some(pos);
         }
-        if self.remotes.len() < 24 {
-            self.remotes.push(RemoteEntry { addr, kind: RelayCandidateKind::Prflx, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
+        if self.remotes.len() < candidates::MAX_REMOTES {
+            self.remotes.push(RemoteEntry::new(addr, RelayCandidateKind::Prflx, now_s));
             return Some(self.remotes.len() - 1);
         }
         None

@@ -67,6 +67,7 @@ impl MappingRefresh {
 }
 
 pub(super) struct DatagramLease {
+    pub reporter: super::diagnostics::Reporter,
     pub socket: RelaySockets,
     retries: std::vec::IntoIter<u64>,
     first_hello: Vec<u8>,
@@ -92,6 +93,7 @@ impl DatagramLease {
     pub fn new(socket: RelaySockets, side: u8, id: [u8; 16], key: LeaseKey, on_path: Option<PathHandler>) -> Self {
         let started = Instant::now();
         Self {
+            reporter: super::diagnostics::Reporter::new(id, side),
             socket,
             retries: Vec::new().into_iter(),
             first_hello: Vec::new(),
@@ -165,6 +167,7 @@ impl DatagramLease {
             return false;
         }
         let desktop = grant.subscribe(self.id);
+        self.reporter.authorized(self.support.enabled || desktop.is_some(), Instant::now());
         if !self.support.enabled && desktop.is_none() {
             return false;
         }
@@ -222,6 +225,7 @@ impl DatagramLease {
 
     pub async fn tick(&mut self) {
         if let Some(agent) = &mut self.agent {
+            self.reporter.waiting(Instant::now(), agent.remotes.is_empty());
             let actions = agent.tick(self.started.elapsed().as_secs_f64());
             self.dispatch(actions).await;
         }
@@ -231,12 +235,17 @@ impl DatagramLease {
         for action in actions {
             match action {
                 PeerAction::SendDirect(packet, addr) => {
-                    let _ = self.socket.send_to(&packet, addr).await;
+                    if self.socket.send_to(&packet, addr).await.is_ok() && packet.get(5) == Some(&(super::QdpKind::Check as u8)) {
+                        self.reporter.sent_check();
+                    }
                 }
                 PeerAction::SendViaRelay(packet) => {
                     let _ = self.send_relay(packet).await;
                 }
                 PeerAction::StateChanged(state) => {
+                    if let Some(agent) = &self.agent {
+                        self.reporter.transition(state, agent.round);
+                    }
                     if self.refresh.observe(state, Instant::now()) {
                         self.refresh_mapping().await;
                     }

@@ -38,8 +38,10 @@ pub use android_trust::install_android_relay_system_anchors;
 mod budget;
 mod candidates;
 mod desktop;
+mod diagnostics;
 pub(crate) use desktop::DesktopCandidates;
 pub use desktop::PeerGrant;
+pub use diagnostics::{PeerObserver, RelayPeerObservation};
 mod mux;
 mod path_quality;
 mod sockets;
@@ -777,6 +779,7 @@ type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
 /// session of their own so their loss recovery cannot stall signaling and control.
 #[derive(Clone, Default)]
 struct RelayLink {
+    peer_monitor: diagnostics::Monitor,
     session: RelaySession,
     bulk: RelaySession,
 }
@@ -784,7 +787,7 @@ struct RelayLink {
 impl RelayLink {
     /// The same link with requests placed on its bulk session.
     fn bulk(&self) -> Self {
-        Self { session: self.bulk.clone(), bulk: self.bulk.clone() }
+        Self { session: self.bulk.clone(), bulk: self.bulk.clone(), peer_monitor: self.peer_monitor.clone() }
     }
 
     async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {
@@ -1272,6 +1275,7 @@ enum PeerPhase {
 }
 
 pub struct RelayPeerAgent {
+    round: diagnostics::Round,
     side: u8,
     mode: RelayPeerAssistMode,
     state: RelayPeerPathState,
@@ -1315,6 +1319,7 @@ impl RelayPeerAgent {
             side,
             mode,
             state: RelayPeerPathState::Relay,
+            round: Default::default(),
             selected: None,
             lease_id,
             send_key,
@@ -1478,6 +1483,9 @@ impl RelayPeerAgent {
                 }
                 if let Some(src) = normalized_src {
                     self.last_direct_check_recv_s = now_s;
+                    if self.state == RelayPeerPathState::Checking {
+                        self.round.checks_received = self.round.checks_received.saturating_add(1);
+                    }
                     if !self.verified(src) && !self.pending.values().any(|p| p.target == Some(src)) {
                         return (None, self.send_check(Some(src), now_s, false));
                     }
@@ -1502,6 +1510,9 @@ impl RelayPeerAgent {
                 let rtt = (now_s - entry.sent_s).max(0.0005);
                 let Some(target) = entry.target else {
                     if normalized_src.is_none() {
+                        if self.state == RelayPeerPathState::Checking {
+                            self.round.relay_replies = self.round.relay_replies.saturating_add(1);
+                        }
                         self.quality.record(false, Some(rtt), now_s);
                     }
                     return (None, Vec::new());
@@ -1516,6 +1527,9 @@ impl RelayPeerAgent {
                         self.last_direct_recv_s = now_s;
                     }
                 } else if let Some(idx) = self.index_for_verified(target, now_s) {
+                    if self.state == RelayPeerPathState::Checking {
+                        self.round.direct_replies = self.round.direct_replies.saturating_add(1);
+                    }
                     self.remotes[idx].rtt_s = Some(self.remotes[idx].rtt_s.map_or(rtt, |old| old.min(rtt)));
                     self.remotes[idx].last_reply_s = now_s;
                     if let PeerPhase::Checking { started_s, first_ok_s: None } = self.phase {
@@ -1529,6 +1543,7 @@ impl RelayPeerAgent {
                 if self.side != 1 || self.mode == RelayPeerAssistMode::Off || payload.len() != 8 {
                     return (None, Vec::new());
                 }
+                self.round.nomination = true;
                 if !self.verified(src) {
                     if !self.pending.values().any(|p| p.target == Some(src)) {
                         return (None, self.send_check(Some(src), now_s, false));
@@ -1632,6 +1647,7 @@ impl RelayPeerAgent {
                         path_quality::Choice::Wait => return actions,
                         path_quality::Choice::PreferRelay => actions.extend(self.prefer_relay(now_s)),
                         path_quality::Choice::Nominate => {
+                            self.round.nomination = true;
                             let tx_id = self.next_tx_id();
                             let target = best.addr;
                             let kind = best.kind;
@@ -1819,6 +1835,9 @@ impl RelayPeerAgent {
         {
             self.pending.remove(&oldest_id);
         }
+        if target.is_some() && !keepalive && self.state == RelayPeerPathState::Checking {
+            self.round.checks_issued = self.round.checks_issued.saturating_add(1);
+        }
         self.pending.insert(tx_id, PendingProbe { target, sent_s: now_s, keepalive });
         match target {
             Some(addr) => vec![PeerAction::SendDirect(pkt, addr)],
@@ -1850,6 +1869,12 @@ impl RelayPeerAgent {
     fn set_state(&mut self, next: RelayPeerPathState) -> Vec<PeerAction> {
         if self.state == next {
             return Vec::new();
+        }
+        if next == RelayPeerPathState::Checking {
+            self.round = Default::default();
+        } else if self.state == RelayPeerPathState::Checking {
+            self.round.targets = self.remotes.len() as u32;
+            self.round.targets_ipv6 = self.remotes.iter().filter(|entry| entry.addr.is_ipv6()).count() as u32;
         }
         self.state = next;
         vec![PeerAction::StateChanged(next)]
@@ -2147,6 +2172,12 @@ impl RelayViewerBridge {
         self.last_error.lock().unwrap().clone()
     }
 
+    /// Subscribe only after this bridge was chosen by the connection attempt.
+    /// Passing None detaches the viewer before a reconnect.
+    pub fn observe_peer(&self, observer: Option<PeerObserver>) {
+        self.link.peer_monitor.observe(observer);
+    }
+
     pub fn enable_peer_assist(&self, secret: [u8; 32]) {
         self.authorize(secret.into());
     }
@@ -2323,6 +2354,7 @@ async fn run_viewer_udp_lease(
     let lease_key = LeaseKey { key: lease_key, short: ready.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2")) };
 
     let mut lease = udp::DatagramLease::new(net_udp, 0, lease_id, lease_key, cfg.on_peer_path.clone());
+    lease.reporter.begin(link.peer_monitor.clone(), cfg.peer_assist);
     let mut resume = state.grant.clone().map(LeaseSignal::EnableAssist);
     lease.register(&local_buf[..first_len], support).await?;
 
@@ -2916,6 +2948,7 @@ async fn run_host_udp_lease(
 
     let HostLease { id: lease_id, key: lease_key, support, desktop: local_udp } = route;
     let mut lease = udp::DatagramLease::new(net_udp, 1, lease_id, lease_key, cfg.on_peer_path.clone());
+    lease.reporter.begin(Default::default(), cfg.peer_assist);
     lease.register(&[], support).await?;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut local_buf = [0u8; 2048];

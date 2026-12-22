@@ -791,6 +791,7 @@ async fn each_desktop_has_its_own_authenticated_peer_lease_even_after_a_quick_re
             sleep(Duration::from_millis(20)).await;
         }
         let mut clients = Vec::new();
+        let mut traces = std::collections::HashSet::new();
         for i in 1..=3u8 {
             let mut cfg = viewer_config(endpoint.clone(), identity.pin(), viewer.clone(), host_id);
             let (tx, mut rx) = watch::channel(RelayPeerPathState::Relay);
@@ -799,6 +800,10 @@ async fn each_desktop_has_its_own_authenticated_peer_lease_even_after_a_quick_re
                 let _ = tx.send(path);
             }));
             let bridge = RelayViewerBridge::start(cfg).await.unwrap();
+            let (events, latest) = watch::channel(None);
+            bridge.observe_peer(Some(Arc::new(move |entry| {
+                events.send_replace(Some(entry));
+            })));
             let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             client.connect((Ipv4Addr::LOCALHOST, bridge.local_port())).await.unwrap();
             let mut buf = [0; 64];
@@ -821,6 +826,17 @@ async fn each_desktop_has_its_own_authenticated_peer_lease_even_after_a_quick_re
                 timeout(Duration::from_secs(3), rx.wait_for(|path| matches!(path, RelayPeerPathState::Direct(_)))).await.is_ok_and(|r| r.is_ok()),
                 "desktop {i} never completed nomination"
             );
+            let entry = latest.borrow().expect("direct path must publish a peer observation");
+            assert_eq!(entry.state, rx.borrow().label());
+            assert_eq!(entry.reason, 11);
+            assert!(!entry.status_only);
+            assert!(entry.peer_trace > 0 && traces.insert(entry.peer_trace));
+            let values = serde_json::to_value(entry).unwrap();
+            assert_eq!(values["nomination"], true);
+            for key in ["checksIssued", "checksSent", "targets", "directReplies"] {
+                assert!(values[key].as_u64().unwrap() > 0, "{key} missing from {values}");
+            }
+            bridge.observe_peer(None);
             if i == 1 {
                 bridge.stop();
                 sleep(Duration::from_millis(80)).await;

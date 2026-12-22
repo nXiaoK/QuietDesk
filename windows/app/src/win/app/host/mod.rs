@@ -850,6 +850,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let address = stream.get_ref().local_addr().ok();
                         let media_report = report.clone();
                         let connections = HostConnections {
+                            relay_assist: registration.map(|relay| Arc::new(move |peer, secret| relay.enable_peer_assist_for(peer,secret)) as host::RelayAssistObserver),
                             routed_auxiliary: Some(accepted),
                             deny_control,
                             datagram: address,
@@ -882,7 +883,6 @@ pub(in crate::win) async fn serve_host_with_account(
                         platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
                         platform.suspend_input_while(input_suspended.clone());
                         platform.enable_session_effects();
-                        let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
                         let notes = id_session.as_ref().and_then(|session| {
                             let (bridge, scope) = session.notes()?;
                             let label = grant.as_ref()?.origin.note_label()?;
@@ -892,7 +892,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let offered_note = std::sync::atomic::AtomicBool::new(false);
                         let streamed = std::sync::atomic::AtomicBool::new(false);
                         let mut note_request = JoinSet::new();
-                        let session = host::run_with_relay_assist(
+                        let session = host::run_with_auxiliary(
                             transport.0.clone(), incoming, &mut platform, current, queue,
                             |event| {
                                 if matches!(event, HostEvent::Streaming(_)) {
@@ -910,7 +910,7 @@ pub(in crate::win) async fn serve_host_with_account(
                                 }
                                 let _ = events.send((id, Some(event)));
                             },
-                            connections, relay_assist,
+                            connections,
                         );
                         tokio::pin!(session);
                         let mut checks = tokio::time::interval(Duration::from_millis(250));

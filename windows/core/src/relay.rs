@@ -2423,7 +2423,7 @@ pub struct RelayHostConfig {
 }
 
 enum HostControlSignal {
-    EnableAssist([u8; 32]),
+    EnableAssist { peer: Option<SocketAddr>, secret: [u8; 32] },
     SendAssist { lease_id: [u8; 16], candidates: Vec<RelayCandidate> },
     LeaseEnded([u8; 16]),
 }
@@ -2455,7 +2455,6 @@ impl RelayHostRegistration {
 
         tokio::spawn(async move {
             let mut backoff_ms: u64 = 1_000;
-            let mut latest_secret: Option<[u8; 32]> = None;
             let mut routes = HostRoutes::default();
             let link = RelayLink::default();
             let mut route = RouteWatch::new(&config.endpoint);
@@ -2470,7 +2469,6 @@ impl RelayHostRegistration {
                     &ctrl_sender,
                     &mut ctrl_rx,
                     &mut stop_rx,
-                    &mut latest_secret,
                     &status_ref,
                     &forward_endpoints,
                     &mut routes,
@@ -2528,8 +2526,16 @@ impl RelayHostRegistration {
         self.local_endpoints.lock().unwrap().contains(&address)
     }
 
+    /// Compatibility for a single active lease. Never cache this credential
+    /// for a future desktop or broadcast it to unrelated viewers.
     pub fn enable_peer_assist(&self, secret: [u8; 32]) {
-        let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist(secret));
+        let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist { peer: None, secret });
+    }
+
+    pub fn enable_peer_assist_for(&self, peer: SocketAddr, secret: [u8; 32]) {
+        if peer.ip().is_loopback() && peer.port() != 0 {
+            let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist { peer: Some(peer), secret });
+        }
     }
 
     pub fn stop(&self) {
@@ -2555,11 +2561,32 @@ fn report_host_status(slot: &Mutex<RelayHostStatus>, cb: Option<&Arc<dyn Fn(Rela
     }
 }
 
+struct HostLeaseControl {
+    local: SocketAddr,
+    tx: mpsc::UnboundedSender<HostLeaseSignal>,
+}
+
+struct HostLease {
+    id: [u8; 16],
+    key: LeaseKey,
+    support: udp::PeerSupport,
+    desktop: UdpSocket,
+}
+
+impl HostLease {
+    async fn open(port: u16, id: [u8; 16], key: LeaseKey, support: udp::PeerSupport) -> Result<Self> {
+        let desktop = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        crate::datagram_transport::tune_media_socket((&desktop).into());
+        desktop.connect((Ipv4Addr::LOCALHOST, port)).await?;
+        Ok(Self { id, key, support, desktop })
+    }
+}
+
 /// Forwards that may outlive one registration when the node advertises `retain`.
 #[derive(Default)]
 struct HostRoutes {
     tcp_circuits: JoinSet<()>,
-    udp_leases: HashMap<[u8; 16], mpsc::UnboundedSender<HostLeaseSignal>>,
+    udp_leases: HashMap<[u8; 16], HostLeaseControl>,
     retained_until: Option<tokio::time::Instant>,
     registered_at: Option<tokio::time::Instant>,
 }
@@ -2568,8 +2595,8 @@ impl HostRoutes {
     fn close(&mut self) {
         self.retained_until = None;
         self.tcp_circuits.abort_all();
-        for (_, tx) in self.udp_leases.drain() {
-            let _ = tx.send(HostLeaseSignal::Close);
+        for (_, lease) in self.udp_leases.drain() {
+            let _ = lease.tx.send(HostLeaseSignal::Close);
         }
     }
 }
@@ -2638,7 +2665,6 @@ async fn run_host_registration_once(
     ctrl_sender: &mpsc::UnboundedSender<HostControlSignal>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<HostControlSignal>,
     stop_rx: &mut watch::Receiver<bool>,
-    latest_secret: &mut Option<[u8; 32]>,
     status_slot: &Mutex<RelayHostStatus>,
     local_endpoints: &Arc<Mutex<HashSet<SocketAddr>>>,
     routes: &mut HostRoutes,
@@ -2708,10 +2734,14 @@ async fn run_host_registration_once(
             Some(_) = tcp_circuits.join_next(), if !tcp_circuits.is_empty() => {}
             maybe_sig = ctrl_rx.recv() => {
                 match maybe_sig {
-                    Some(HostControlSignal::EnableAssist(secret)) => {
-                        *latest_secret = Some(secret);
-                        for tx in udp_leases.values() {
-                            let _ = tx.send(HostLeaseSignal::EnableAssist(secret));
+                    Some(HostControlSignal::EnableAssist {peer,secret}) => {
+                        let lease=match peer {
+                            Some(peer)=>udp_leases.values().find(|lease| lease.local==peer),
+                            None if udp_leases.len()==1=>udp_leases.values().next(),
+                            None=>None,
+                        };
+                        if let Some(lease)=lease {
+                            let _=lease.tx.send(HostLeaseSignal::EnableAssist(secret));
                         }
                     }
                     Some(HostControlSignal::SendAssist { lease_id, candidates }) => {
@@ -2773,16 +2803,15 @@ async fn run_host_registration_once(
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
                                 let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
+                                let Ok(route)=HostLease::open(cfg.local_port, lease_id, lease_key, support).await else {continue};
+                                let Ok(local)=route.desktop.local_addr() else { continue };
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
-                                if let Some(sec) = *latest_secret {
-                                    let _ = lease_tx.send(HostLeaseSignal::EnableAssist(sec));
-                                }
-                                e.insert(lease_tx);
+                                e.insert(HostLeaseControl {local,tx:lease_tx});
                                 let c = cfg.clone();
                                 let back_tx = ctrl_sender.clone();
                                 let stop_sub = stop_rx.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_host_udp_lease(c, lease_id, lease_key, support, lease_rx, back_tx.clone(), stop_sub).await;
+                                    let _ = run_host_udp_lease(c, route, lease_rx, back_tx.clone(), stop_sub).await;
                                     let _ = back_tx.send(HostControlSignal::LeaseEnded(lease_id));
                                 });
                             }
@@ -2792,8 +2821,8 @@ async fn run_host_registration_once(
                         if let (Some(id_vec), Some(cands)) = (msg.datagram_id.filter(|v| v.len() == 16), msg.candidates) {
                             let mut lease_id = [0u8; 16];
                             lease_id.copy_from_slice(&id_vec);
-                            if let Some(tx) = udp_leases.get(&lease_id) {
-                                let _ = tx.send(HostLeaseSignal::PeerCandidates(cands));
+                            if let Some(lease) = udp_leases.get(&lease_id) {
+                                let _ = lease.tx.send(HostLeaseSignal::PeerCandidates(cands));
                             }
                         }
                     }
@@ -2801,8 +2830,8 @@ async fn run_host_registration_once(
                         if let Some(id_vec) = msg.datagram_id.filter(|v| v.len() == 16) {
                             let mut lease_id = [0u8; 16];
                             lease_id.copy_from_slice(&id_vec);
-                            if let Some(tx) = udp_leases.remove(&lease_id) {
-                                let _ = tx.send(HostLeaseSignal::Close);
+                            if let Some(lease) = udp_leases.remove(&lease_id) {
+                                let _ = lease.tx.send(HostLeaseSignal::Close);
                             }
                         }
                     }
@@ -2865,19 +2894,14 @@ async fn forward_host_tcp(
 
 async fn run_host_udp_lease(
     cfg: RelayHostConfig,
-    lease_id: [u8; 16],
-    lease_key: LeaseKey,
-    support: udp::PeerSupport,
+    route: HostLease,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let net_udp = sockets::RelaySockets::open(&cfg.endpoint, cfg.peer_assist != RelayPeerAssistMode::Off).await?;
 
-    let local_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    crate::datagram_transport::tune_media_socket((&local_udp).into());
-    local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
-
+    let HostLease { id: lease_id, key: lease_key, support, desktop: local_udp } = route;
     let mut lease = udp::DatagramLease::new(net_udp, 1, lease_id, lease_key, cfg.on_peer_path.clone());
     lease.register(&[], support).await?;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
@@ -2954,7 +2978,8 @@ mod tests {
             let (stop, rx) = watch::channel(false);
             let key = LeaseKey { key: [3; 32], short };
             let id = [4; 16];
-            let task = tokio::spawn(run_host_udp_lease(cfg, id, key, Default::default(), lease_rx, tx, rx));
+            let route = HostLease::open(cfg.local_port, id, key, Default::default()).await.unwrap();
+            let task = tokio::spawn(run_host_udp_lease(cfg, route, lease_rx, tx, rx));
             let mut buf = [0; 2048];
             let mut binding = None;
             let deadline = Instant::now() + Duration::from_secs(3);

@@ -767,3 +767,76 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn each_desktop_has_its_own_authenticated_peer_lease_even_after_a_quick_reconnect() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let host_id = Uuid::new_v4();
+    let (_relay, endpoint, host, viewer) = circuit_relay(&directory, &identity, host_id);
+    timeout(WAIT, async {
+        let (listener, udp) = desktop_listeners().await;
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: endpoint.clone(),
+            credential: host,
+            device_id: host_id,
+            owner_key: [22; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            trust: identity.pin(),
+            peer_assist: RelayPeerAssistMode::On,
+            on_status: None,
+            on_peer_path: None,
+        });
+        while registration.status() != RelayHostStatus::Online {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut clients = Vec::new();
+        for i in 1..=3u8 {
+            let mut cfg = viewer_config(endpoint.clone(), identity.pin(), viewer.clone(), host_id);
+            let (tx, mut rx) = watch::channel(RelayPeerPathState::Relay);
+            cfg.peer_assist = RelayPeerAssistMode::On;
+            cfg.on_peer_path = Some(Arc::new(move |path| {
+                let _ = tx.send(path);
+            }));
+            let bridge = RelayViewerBridge::start(cfg).await.unwrap();
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            client.connect((Ipv4Addr::LOCALHOST, bridge.local_port())).await.unwrap();
+            let mut buf = [0; 64];
+            client.send(&[i]).await.unwrap();
+            let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[i]);
+            udp.send_to(&[i + 10], from).await.unwrap();
+            let n = client.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], &[i + 10]);
+            // Neither a different socket nor an unscoped update when
+            // multiple desktops coexist may claim this lease first.
+            registration.enable_peer_assist_for(client.local_addr().unwrap(), [111; 32]);
+            if i == 3 {
+                registration.enable_peer_assist([100; 32]);
+            }
+            registration.enable_peer_assist_for(from, [i; 32]);
+            bridge.enable_peer_assist([i; 32]);
+            assert!(
+                timeout(Duration::from_secs(3), rx.wait_for(|path| matches!(path, RelayPeerPathState::Direct(_)))).await.is_ok_and(|r| r.is_ok()),
+                "desktop {i} never completed nomination"
+            );
+            if i == 1 {
+                bridge.stop();
+                sleep(Duration::from_millis(80)).await;
+            } else {
+                clients.push((bridge, client, from, rx));
+            }
+        }
+        for (bridge, client, from, rx) in clients {
+            assert!(matches!(*rx.borrow(), RelayPeerPathState::Direct(_)));
+            let mut buf = [0; 64];
+            udp.send_to(b"frame", from).await.unwrap();
+            let n = client.recv(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"frame");
+            bridge.stop();
+        }
+        registration.stop();
+    })
+    .await
+    .unwrap();
+}

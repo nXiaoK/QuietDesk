@@ -35,9 +35,14 @@ async fn authenticates_the_session_and_preserves_datagrams_on_the_original_liste
     for (secret, identity) in [(wrong_key, id), (key, Uuid::new_v4())] {
         let mut rejected = viewer(addr, secret, identity).unwrap();
         assert!(matches!(timeout(HANDSHAKE + Duration::from_secs(1), rejected.next()).await.unwrap(), DatagramEvent::Closed));
+        assert!(server.sender().authenticated_peer().is_none());
     }
-    let mut client = viewer(addr, key, id).unwrap();
+    let socket = UdpSocket::bind(loopback()).await.unwrap();
+    let local = socket.local_addr().unwrap();
+    let mut client = start_with_socket(socket, Some(addr), key, id).unwrap();
     connected(&mut server, &mut client).await;
+    assert_eq!(server.sender().authenticated_peer(), Some(local));
+    assert_eq!(client.sender().authenticated_peer(), Some(addr));
     assert!(!server.try_send(vec![]));
     assert!(!server.try_send(vec![3; MAX_DATAGRAM + 1]));
     for n in [19, MAX_DATAGRAM, 37] {
@@ -112,7 +117,7 @@ async fn the_authenticated_endpoint_remains_bound_for_the_session() {
 
 #[tokio::test]
 async fn video_backlog_leaves_bounded_priority_capacity_for_control_and_audio() {
-    let (sender, mut outgoing) = DatagramSender::channel(Arc::new(AtomicBool::new(true)));
+    let (sender, mut outgoing) = DatagramSender::channel(Arc::new(Authentication { active: AtomicBool::new(true), ..Default::default() }));
     assert_eq!(sender.outgoing.capacity() + sender.audio.capacity(), 1024);
     for sequence in 0..QUEUE - AUDIO_BACKLOG {
         assert!(sender.try_send(vec![3, sequence as u8]));

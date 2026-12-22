@@ -743,11 +743,15 @@ struct HostSession<'a, P: HostPlatform> {
     last_effects: SessionEffectsState,
     pending_effects: Option<(SessionEffectsRequest, SessionEffectsState, oneshot::Receiver<bool>, Instant)>,
     relay_device_id: Option<Uuid>,
-    peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
+    peer_assist_observer: Option<RelayAssistObserver>,
 }
+
+/// The address comes from the completed DTLS handshake on this desktop.
+pub type RelayAssistObserver = Arc<dyn Fn(std::net::SocketAddr, [u8; 32]) + Send + Sync>;
 
 #[derive(Default)]
 pub struct HostConnections {
+    pub relay_assist: Option<RelayAssistObserver>,
     pub auxiliary: Option<Accepted>,
     pub deny_control: bool,
     pub routed_auxiliary: Option<RoutedAuxiliary>,
@@ -790,10 +794,11 @@ pub async fn run_with_auxiliary<P: HostPlatform>(
     events: impl Fn(HostEvent),
     connections: impl Into<HostConnections>,
 ) -> DeskError {
-    run_with_relay_assist(peer, incoming, platform, options, commands, events, connections, None).await
+    run_session(peer, incoming, platform, options, commands, events, connections.into(), None).await
 }
 
-/// Runs a host session with an optional callback notified when a DTLS media session derives its `QDP1` peer-assist secret.
+/// Compatibility for single-desktop callers. Multi-lease hosts should use
+/// HostConnections::relay_assist to identify the verified forwarding socket.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_with_relay_assist<P: HostPlatform>(
     peer: PeerHandle,
@@ -805,7 +810,11 @@ pub async fn run_with_relay_assist<P: HostPlatform>(
     connections: impl Into<HostConnections>,
     peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
 ) -> DeskError {
-    run_session(peer, incoming, platform, options, commands, events, connections.into(), peer_assist_observer, None).await
+    let mut connections = connections.into();
+    if connections.relay_assist.is_none() {
+        connections.relay_assist = peer_assist_observer.map(|callback| Arc::new(move |_, secret| callback(secret)) as RelayAssistObserver);
+    }
+    run_with_auxiliary(peer, incoming, platform, options, commands, events, connections).await
 }
 
 pub async fn run_temporary_assistance<P: HostPlatform>(
@@ -818,7 +827,7 @@ pub async fn run_temporary_assistance<P: HostPlatform>(
     scope: &AssistScope,
 ) -> DeskError {
     let connections = HostConnections { relay_device_id: Some(scope.session_id()), ..Default::default() };
-    run_session(peer, incoming, platform, options, commands, events, connections, None, Some(scope)).await
+    run_session(peer, incoming, platform, options, commands, events, connections, Some(scope)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -830,7 +839,6 @@ async fn run_session<P: HostPlatform>(
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
     events: impl Fn(HostEvent),
     connections: HostConnections,
-    peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
     assist: Option<&AssistScope>,
 ) -> DeskError {
     let mut options = options;
@@ -920,7 +928,7 @@ async fn run_session<P: HostPlatform>(
         last_effects: SessionEffectsState::default(),
         pending_effects: None,
         relay_device_id: connections.relay_device_id,
-        peer_assist_observer,
+        peer_assist_observer: connections.relay_assist,
     };
     session.datagrams.host_observer = connections.datagram_observer;
     let reason = {
@@ -1436,6 +1444,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
     async fn datagram_event(&mut self, event: PathEvent) -> Result<()> {
         match event {
             PathEvent::Verified => {
+                if let (Some(observer), Some(peer), Some(secret)) =
+                    (&self.peer_assist_observer, self.datagrams.authenticated_peer(), self.datagrams.peer_assist_secret())
+                {
+                    observer(peer, secret);
+                }
                 let update = self.media.set_udp_verified(true);
                 self.apply_media_update(update)?;
                 if self.media.frame_path() == MediaPath::Udp && self.media.preparing().is_some() {
@@ -1504,9 +1517,6 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         if control.operation == MediaOperation::Offer {
             let udp = self.datagrams.offer(&control, true);
-            if udp && let (Some(observer), Some(secret)) = (&self.peer_assist_observer, self.datagrams.peer_assist_secret()) {
-                observer(secret);
-            }
             self.media.set_udp_available(udp);
             if !udp {
                 control.datagram_interactive = None;
@@ -3192,8 +3202,15 @@ mod tests {
             modifiers: MacModifierMapping::Standard,
             preferred_display: None,
         };
-        let session =
-            run_with_auxiliary(host, incoming, &mut platform, options, queue, |_| {}, HostConnections { datagram: Some(address), ..Default::default() });
+        let (verified, mut bound) = mpsc::unbounded_channel();
+        let connections = HostConnections {
+            datagram: Some(address),
+            relay_assist: Some(Arc::new(move |peer, secret| {
+                let _ = verified.send((peer, secret));
+            })),
+            ..Default::default()
+        };
+        let session = run_with_auxiliary(host, incoming, &mut platform, options, queue, |_| {}, connections);
         let exchange = async {
             next(&mut from_host, MessageKind::Hello).await;
             viewer.send(&Message::empty(MessageKind::ControlStatus)).unwrap();
@@ -3207,10 +3224,14 @@ mod tests {
             viewer.send(&request.message().unwrap()).unwrap();
             let offer = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(offer.datagram_interactive, Some(true));
+            assert!(bound.try_recv().is_err(), "the offer alone authorized peer assistance");
             let mut path = DatagramPath::new(Some(address));
             assert!(path.offer(&offer, false));
             media.control(&offer, Instant::now()).unwrap();
             assert!(matches!(path.next().await, PathEvent::Verified));
+            let (source, secret) = bound.recv().await.unwrap();
+            assert!(source.ip().is_loopback() && source.port() != 0);
+            assert_eq!(Some(secret), path.peer_assist_secret());
             let [ViewerMediaEvent::Send(prepare)] = &media.set_udp_verified(true, Instant::now()).unwrap()[..] else { panic!("expected prepare") };
             viewer.send(prepare).unwrap();
             let ready = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();

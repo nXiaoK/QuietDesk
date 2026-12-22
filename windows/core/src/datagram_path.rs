@@ -205,6 +205,10 @@ impl DatagramPath {
         self.driver.as_ref().is_some_and(|io| io.send.authenticated())
     }
 
+    pub fn authenticated_peer(&self) -> Option<SocketAddr> {
+        self.driver.as_ref()?.send.authenticated_peer()
+    }
+
     pub fn peer_assist_secret(&self) -> Option<[u8; 32]> {
         let ep = self.credentials?;
         Some(crate::relay::peer_assist_secret(&ep.key, ep.session))

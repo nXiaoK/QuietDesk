@@ -1312,7 +1312,17 @@ async fn serve_mobile_host(
         let (aux_tx, aux_rx) = mpsc::channel(4);
         let local_addr = stream.get_ref().local_addr().ok();
         let observed_udp = instance.clone();
+        let relay_assist_inst = instance.clone();
         let connections = HostConnections {
+            relay_assist: Some(Arc::new(move |peer, secret| {
+                let regs = relay_assist_inst.relays.lock().unwrap();
+                for bound in regs.iter() {
+                    bound.registration.enable_peer_assist_for(peer, secret);
+                }
+                if let Some(reg) = relay_assist_inst.platform_relay.lock().unwrap().as_ref() {
+                    reg.enable_peer_assist_for(peer, secret);
+                }
+            })),
             auxiliary: Some(aux_rx),
             relay_device_id,
             deny_control: authorization.deny_control(),
@@ -1324,18 +1334,6 @@ async fn serve_mobile_host(
                 }
             })),
         };
-
-        let relay_assist_inst = instance.clone();
-        let peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>> =
-            Some(Arc::new(move |secret| {
-                let regs = relay_assist_inst.relays.lock().unwrap();
-                for bound in regs.iter() {
-                    bound.registration.enable_peer_assist(secret);
-                }
-                if let Some(reg) = relay_assist_inst.platform_relay.lock().unwrap().as_ref() {
-                    reg.enable_peer_assist(secret);
-                }
-            }));
 
         let account_viewer = match &authorization {
             Authorization::Account(grant) => {
@@ -1373,7 +1371,7 @@ async fn serve_mobile_host(
             None
         };
 
-        let session_fut = host::run_with_relay_assist(
+        let session_fut = host::run_with_auxiliary(
             peer.clone(),
             incoming,
             &mut platform,
@@ -1426,7 +1424,6 @@ async fn serve_mobile_host(
                 HostEvent::Tool(event) => evt_inst.shared.lock().unwrap().tool_event(event),
             },
             connections,
-            peer_assist_observer,
         );
         tokio::pin!(session_fut);
         let trusted_session = match &authorization {

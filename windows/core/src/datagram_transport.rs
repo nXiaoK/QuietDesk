@@ -11,7 +11,7 @@ use std::ffi::{c_int, c_void};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -95,12 +95,18 @@ impl DatagramTransport {
     }
 }
 
+#[derive(Default)]
+struct Authentication {
+    active: AtomicBool,
+    peer: OnceLock<SocketAddr>,
+}
+
 #[derive(Clone)]
 pub(crate) struct DatagramSender {
     outgoing: mpsc::Sender<Box<[u8]>>,
     control: mpsc::Sender<Box<[u8]>>,
     audio: mpsc::Sender<Box<[u8]>>,
-    ready: Arc<AtomicBool>,
+    ready: Arc<Authentication>,
 }
 
 struct OutgoingDatagrams {
@@ -121,7 +127,7 @@ impl OutgoingDatagrams {
 }
 
 impl DatagramSender {
-    fn channel(ready: Arc<AtomicBool>) -> (Self, OutgoingDatagrams) {
+    fn channel(ready: Arc<Authentication>) -> (Self, OutgoingDatagrams) {
         let (control, control_rx) = mpsc::channel(CONTROL_BACKLOG);
         let (audio, audio_rx) = mpsc::channel(AUDIO_BACKLOG);
         let (outgoing, other_rx) = mpsc::channel(QUEUE - AUDIO_BACKLOG);
@@ -129,7 +135,11 @@ impl DatagramSender {
     }
 
     pub(crate) fn authenticated(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && !self.outgoing.is_closed()
+        self.ready.active.load(Ordering::Acquire) && !self.outgoing.is_closed()
+    }
+
+    pub(crate) fn authenticated_peer(&self) -> Option<SocketAddr> {
+        self.ready.peer.get().copied().filter(|_| self.authenticated())
     }
 
     /// Returns true for an enqueued application datagram.
@@ -149,7 +159,7 @@ impl DatagramSender {
 
 impl Drop for DatagramTransport {
     fn drop(&mut self) {
-        self.sender.ready.store(false, Ordering::Release);
+        self.sender.ready.active.store(false, Ordering::Release);
         self.task.abort();
     }
 }
@@ -238,11 +248,11 @@ fn start_with_socket<S: PacketSocket>(socket: S, remote: Option<SocketAddr>, key
     let cookie_peer: CookiePeer = Arc::new(Mutex::new(None));
     let context = context(remote.is_none(), key, id, cookie_peer.clone()).map_err(|_| DeskError::platform("无法配置媒体 DTLS"))?;
     let (events, received) = mpsc::channel(QUEUE);
-    let ready = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Authentication::default());
     let (sender, outgoing) = DatagramSender::channel(ready.clone());
     let task = tokio::spawn(async move {
         run(socket, context, cookie_peer, remote, &events, outgoing, &ready).await;
-        ready.store(false, Ordering::Release);
+        ready.active.store(false, Ordering::Release);
     });
     Ok(DatagramTransport { binding: None, events: received, sender, task })
 }
@@ -406,7 +416,13 @@ impl Peer {
         flush_flight(socket, self.addr, &mut self.ssl.get_mut().flight).await
     }
 
-    async fn advance<S: PacketSocket>(&mut self, socket: &S, events: &mpsc::Sender<DatagramEvent>, ready: &AtomicBool, cookie_peer: &CookiePeer) -> Option<()> {
+    async fn advance<S: PacketSocket>(
+        &mut self,
+        socket: &S,
+        events: &mpsc::Sender<DatagramEvent>,
+        ready: &Authentication,
+        cookie_peer: &CookiePeer,
+    ) -> Option<()> {
         let now = Instant::now();
         if !self.authenticated && now >= self.expires {
             return None;
@@ -424,8 +440,11 @@ impl Peer {
             match handshake {
                 Ok(()) => {
                     self.flush(socket).await?;
+                    // Never associate a host lease with an unauthenticated
+                    // ClientHello or with the last address seen on the socket.
+                    ready.peer.set(self.addr).ok()?;
                     self.authenticated = true;
-                    ready.store(true, Ordering::Release);
+                    ready.active.store(true, Ordering::Release);
                     events.try_send(DatagramEvent::Ready).ok()?;
                 }
                 Err(e) if wants_io(&e) => {
@@ -519,7 +538,7 @@ async fn run<S: PacketSocket>(
     remote: Option<SocketAddr>,
     events: &mpsc::Sender<DatagramEvent>,
     mut outgoing: OutgoingDatagrams,
-    ready: &AtomicBool,
+    ready: &Authentication,
 ) {
     let mut peers = Vec::with_capacity(MAX_CANDIDATES);
     let mut listener = if remote.is_none() {
@@ -555,7 +574,7 @@ async fn run<S: PacketSocket>(
                     received.extend_from_slice(&wire[..len]);
                     i
                 } else {
-                    if remote.is_some() || ready.load(Ordering::Acquire) || !initial_hello(&wire[..len]) { continue; }
+                    if remote.is_some() || ready.active.load(Ordering::Acquire) || !initial_hello(&wire[..len]) { continue; }
                     let Some(listen_ssl) = listener.as_mut() else { continue };
                     let Some(listen_res) = dtls_listen(listen_ssl, &cookie_peer, &wire[..len], addr) else { return };
                     if listen_res < 0 {

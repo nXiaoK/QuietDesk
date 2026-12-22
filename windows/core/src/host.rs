@@ -2798,6 +2798,28 @@ async fn next_frame(frames: &mut Option<mpsc::UnboundedReceiver<CapturedFrame>>)
 mod tests {
     use super::*;
 
+    // The first heartbeat can complete between any two control messages.
+    // Keep message order strict for tests that also check for duplicates.
+    async fn next_control(events: &mut mpsc::Receiver<PeerEvent>) -> Message {
+        loop {
+            match events.recv().await.expect("control channel ended") {
+                PeerEvent::RoundTrip(_) => continue,
+                PeerEvent::Message(message) => return message,
+                PeerEvent::Closed(reason) => panic!("host ended early: {reason}"),
+                PeerEvent::AssistanceInput(..) => panic!("unexpected assistance input on a control channel"),
+            }
+        }
+    }
+
+    async fn receive_kind(events: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
+        loop {
+            let message = next_control(events).await;
+            if message.kind == kind {
+                return message;
+            }
+        }
+    }
+
     #[test]
     fn sustained_udp_backlog_only_limits_the_encoder_and_recovers_after_one_second() {
         use crate::media::MediaFrame;
@@ -2858,9 +2880,7 @@ mod tests {
             (sender, receiver, events)
         }
         async fn expect(events: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) {
-            let Some(PeerEvent::Message(message)) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap() else {
-                panic!("missing {kind:?}")
-            };
+            let message = tokio::time::timeout(Duration::from_secs(2), next_control(events)).await.unwrap_or_else(|_| panic!("missing {kind:?}"));
             assert_eq!(message.kind, kind);
             if kind == MessageKind::InputBlockNotice {
                 assert_eq!(message.payload, [1]);
@@ -3017,16 +3037,7 @@ mod tests {
             assert!(matches!(host.next().await, PathEvent::Verified));
             assert!(matches!(viewer.next().await, PathEvent::Verified));
             cursor.send_sample(&reliable, Some(&host), sample(0.25)).unwrap();
-            async fn control(input: &mut mpsc::Receiver<PeerEvent>) -> Message {
-                loop {
-                    match input.recv().await.unwrap() {
-                        PeerEvent::Message(message) => return message,
-                        PeerEvent::Closed(error) => panic!("control ended: {error}"),
-                        PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
-                    }
-                }
-            }
-            let shape = control(&mut input).await;
+            let shape = next_control(&mut input).await;
             assert_eq!(shape.kind, MessageKind::CursorShape);
             assert_eq!(CursorShape::decode(&shape.payload).unwrap().revision, 1);
             let PathEvent::Record(6, record) = viewer.next().await else { panic!("expected cursor datagram") };
@@ -3034,7 +3045,7 @@ mod tests {
             assert_eq!((first.cursor_id, first.epoch, first.sequence, first.x), (cursor.id, 1, 1, 0.25));
             host.retire();
             cursor.send_sample(&reliable, Some(&host), sample(0.5)).unwrap();
-            let fallback = control(&mut input).await;
+            let fallback = next_control(&mut input).await;
             assert_eq!(fallback.kind, MessageKind::CursorPosition);
             let next = CursorPosition::decode(&fallback.payload).unwrap();
             assert_eq!((next.cursor_id, next.epoch, next.sequence, next.x), (first.cursor_id, first.epoch, 2, 0.5));
@@ -3086,16 +3097,6 @@ mod tests {
             fn stop(&mut self) {}
         }
 
-        async fn receive(events: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
-            loop {
-                match events.recv().await.unwrap() {
-                    PeerEvent::Message(message) if message.kind == kind => return message,
-                    PeerEvent::Closed(reason) => panic!("host ended early: {reason}"),
-                    _ => {}
-                }
-            }
-        }
-
         let (left, right) = tokio::io::duplex(65536);
         let (host, incoming) = peer::spawn(left, PeerConfig::default());
         let (viewer, mut events) = peer::spawn(right, PeerConfig::default());
@@ -3116,20 +3117,20 @@ mod tests {
         };
         let session = run(host, incoming, &mut desktop, options, queue, |_| {});
         let scenario = async {
-            let hello: Hello = receive(&mut events, MessageKind::Hello).await.read_json().unwrap();
+            let hello: Hello = receive_kind(&mut events, MessageKind::Hello).await.read_json().unwrap();
             assert_eq!(hello.session_effects, None);
             assert_eq!(hello.session_lock_v1, None);
             let subscribe = SessionTermination { operation: TerminationOperation::Subscribe, desktop: None };
             viewer.send(&Message::json(MessageKind::SessionTermination, &subscribe).unwrap()).unwrap();
             let request = StreamSettingsRequest::new(settings);
             viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &request).unwrap()).unwrap();
-            receive(&mut events, MessageKind::StreamSettingsResult).await;
+            receive_kind(&mut events, MessageKind::StreamSettingsResult).await;
             let effects = SessionEffectsRequest {
                 id: Uuid::new_v4(),
                 state: SessionEffectsState { privacy: true, muted: true, lock_on_disconnect: true, dim_built_in_display: true },
             };
             viewer.send(&Message::json(MessageKind::SessionEffectsRequest, &effects).unwrap()).unwrap();
-            let reply: SessionEffectsResult = receive(&mut events, MessageKind::SessionEffectsResult).await.read_json().unwrap();
+            let reply: SessionEffectsResult = receive_kind(&mut events, MessageKind::SessionEffectsResult).await.read_json().unwrap();
             assert_eq!(reply.id, Some(effects.id));
             assert_eq!(reply.state, SessionEffectsState::default());
             assert!(reply.error.unwrap().contains("此会话未提供"));
@@ -3147,7 +3148,7 @@ mod tests {
             state.send_replace(Some(DesktopWait::Locked));
             viewer.send(&Message::json(MessageKind::Input, &RemoteInput::new(InputKind::Move)).unwrap()).unwrap();
             assert_eq!(injected.recv().await.unwrap(), [InjectOp::Key { key, down: false }]);
-            let notice = receive(&mut events, MessageKind::SessionTermination).await;
+            let notice = receive_kind(&mut events, MessageKind::SessionTermination).await;
             assert_eq!(notice.read_json::<SessionTermination>().unwrap().desktop, Some(DesktopWait::Locked));
         };
         let (reason, ()) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(session, scenario) }).await.unwrap();
@@ -3194,15 +3195,6 @@ mod tests {
             }
             fn stop(&mut self) {}
         }
-        async fn next(input: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) -> Message {
-            loop {
-                match input.recv().await.unwrap() {
-                    PeerEvent::Message(message) if message.kind == kind => return message,
-                    PeerEvent::Closed(reason) => panic!("host ended early: {reason}"),
-                    _ => {}
-                }
-            }
-        }
         fn pointer(kind: InputKind, seq: u64, x: f64) -> Message {
             let mut input = RemoteInput::new(kind);
             input.pointer_sequence = Some(seq);
@@ -3237,11 +3229,11 @@ mod tests {
         };
         let session = run_with_auxiliary(host, incoming, &mut platform, options, queue, |_| {}, connections);
         let exchange = async {
-            next(&mut from_host, MessageKind::Hello).await;
+            receive_kind(&mut from_host, MessageKind::Hello).await;
             viewer.send(&Message::empty(MessageKind::ControlStatus)).unwrap();
-            next(&mut from_host, MessageKind::ControlStatus).await;
+            receive_kind(&mut from_host, MessageKind::ControlStatus).await;
             viewer.send(&Message::json(MessageKind::StreamSettingsRequest, &StreamSettingsRequest::new(settings)).unwrap()).unwrap();
-            next(&mut from_host, MessageKind::StreamSettingsResult).await;
+            receive_kind(&mut from_host, MessageKind::StreamSettingsResult).await;
             let mut media = ViewerMedia::default();
             let mut request = ViewerMedia::request();
             media.request_interactive(&mut request);
@@ -3249,7 +3241,7 @@ mod tests {
             request.relay_routing = Some(true);
             media.set_udp_available(true);
             viewer.send(&request.message().unwrap()).unwrap();
-            let offer = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
+            let offer = MediaControl::read(&receive_kind(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(offer.datagram_interactive, Some(true));
             assert_eq!(offer.peer_assist_v1, Some(true));
             assert!(bound.try_recv().is_err(), "the offer alone authorized peer assistance");
@@ -3262,12 +3254,12 @@ mod tests {
             assert_eq!(Some(secret.secret), path.peer_assist_secret());
             let mut publication = secret.subscribe([7; 16]).expect("the first UDP offer must bind the control channel");
             publication.publish(&[]);
-            let candidates = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
+            let candidates = MediaControl::read(&receive_kind(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(candidates.session_id, offer.session_id);
             assert_eq!(candidates.peer_datagram_id, Some(vec![7; 16]));
             let [ViewerMediaEvent::Send(prepare)] = &media.set_udp_verified(true, Instant::now()).unwrap()[..] else { panic!("expected prepare") };
             viewer.send(prepare).unwrap();
-            let ready = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
+            let ready = MediaControl::read(&receive_kind(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(ready.operation, MediaOperation::Ready);
             // The orphan with the larger sequence must not displace the following legitimate move.
             assert!(path.send_payload(7, &pointer(InputKind::Drag, 90, 0.9).payload));
@@ -3283,11 +3275,11 @@ mod tests {
             assert!(path.send_payload(7, &pointer(InputKind::Move, 5, 0.5).payload));
             assert_eq!(operations.recv().await.unwrap(), vec![InjectOp::Move { x: 0.5, y: 0.0 }]);
             commands.send(HostCommand::AllowControl(false)).unwrap();
-            assert!(!next(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
+            assert!(!receive_kind(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
             assert!(path.send_payload(7, &pointer(InputKind::Move, 6, 0.6).payload));
             assert!(tokio::time::timeout(Duration::from_millis(50), operations.recv()).await.is_err());
             commands.send(HostCommand::AllowControl(true)).unwrap();
-            assert!(next(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
+            assert!(receive_kind(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
             // Edges on this lane are a protocol error and never reach platform input.
             assert!(path.send_payload(7, &pointer(InputKind::Down, 7, 0.7).payload));
             next_closed(&mut from_host).await;

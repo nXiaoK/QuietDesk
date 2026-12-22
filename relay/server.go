@@ -521,6 +521,7 @@ func (s *Server) serve(conn net.Conn, direct bool) {
 		}
 	}
 	ticketAuth := message.Ticket != nil && len(s.cfg.TicketKeys) != 0
+	mainProbe := false
 	hosts := s.hosts
 	var meter *ticketMeter
 	if ticketAuth {
@@ -532,6 +533,9 @@ func (s *Server) serve(conn net.Conn, direct bool) {
 			return
 		}
 		s.acceptedTickets.Add(1)
+		mainProbe = direct && message.Op == "info" && ticket.Kind == "viewer" &&
+			ticket.Device == HealthProbeDevice && ticket.targetDevice == HealthProbeDevice &&
+			slices.Contains(message.Capabilities, MainProbeCapability)
 		hosts = s.ticketHosts
 		if message.Op == "connect" || message.Op == "datagram" {
 			meter, valid = s.meters.acquire(*message.Ticket, ticket, s.reporter != nil, now)
@@ -574,7 +578,7 @@ func (s *Server) serve(conn net.Conn, direct bool) {
 	case "datagram":
 		s.openDatagram(conn, message, hosts, meter)
 	case "info":
-		s.nodeInfo(conn, message, hosts, ticketAuth)
+		s.nodeInfo(conn, message, hosts, ticketAuth, mainProbe)
 	case "mux":
 		s.openMux(conn)
 	default:
@@ -691,7 +695,7 @@ func (s *Server) capabilities() []string {
 	return capabilities
 }
 
-func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host, ticketAuth bool) {
+func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host, ticketAuth, mainProbe bool) {
 	response := Message{Op: "nodeInfo", ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}
 	if ticketAuth {
 		if slices.Contains(request.Capabilities, "rate1") {
@@ -706,6 +710,9 @@ func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host
 		online := hosts[request.DeviceID] != nil
 		s.mu.RUnlock()
 		response.DeviceOnline = &online
+	}
+	if mainProbe && slices.Contains(response.Capabilities, "udp") {
+		s.probeChecks.prepareMain(conn.RemoteAddr(), &response, time.Now())
 	}
 	if ticketAuth && slices.Contains(request.Capabilities, "probeCheck1") && slices.Contains(response.Capabilities, "dualProbe") {
 		s.probeChecks.respond(conn, response, s.lifetime.Done())
@@ -1392,6 +1399,20 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		retry = 0
 		if probeOnly && s.probeChecks.accept(buffer[:n]) {
 			continue
+		}
+		if !probeOnly && n == len(MainProbeRequest)+MainProbeTokenBytes {
+			if !isUDPConn {
+				wireAddress = observedUDPAddress(packetAddr)
+			}
+			if reply := s.probeChecks.mainReply(buffer[:n], wireAddress, time.Now()); reply != nil {
+				if isUDPConn {
+					packetAddr = net.UDPAddrFromAddrPort(wireAddress)
+				}
+				if written, err := conn.WriteTo(reply, packetAddr); err != nil || written != len(reply) {
+					s.udpWriteErrors.Add(1)
+				}
+				continue
+			}
 		}
 		var id [16]byte
 		var side byte

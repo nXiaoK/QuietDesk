@@ -43,6 +43,8 @@ type Health struct {
 	UDP           bool     `json:"udp,omitempty"`
 	Info          bool     `json:"info,omitempty"`
 	Capabilities  []string `json:"capabilities,omitempty"`
+	MainUDPPort   int      `json:"mainUDPPort,omitempty"`
+	MainUDPState  string   `json:"mainUDPState,omitempty"`
 	ProbeUDPPort  int      `json:"probeUDPPort,omitempty"`
 	ProbeUDPState string   `json:"probeUDPState,omitempty"`
 	SignerKID     string   `json:"signerKID,omitempty"`

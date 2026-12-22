@@ -91,6 +91,7 @@
         <div><h3>健康与能力</h3>
           {{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}
           {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
+          {{with .Health}}{{if .MainUDPState}}<small>主 UDP{{if .MainUDPPort}} · {{.MainUDPPort}}{{end}} · {{if eq .MainUDPState "confirmed"}}管理端小包双向可达{{else if eq .MainUDPState "unconfirmed"}}未收到有效回包，请检查公网映射、出入口和防火墙{{else if eq .MainUDPState "disabled"}}节点未声明 UDP 可用{{else if eq .MainUDPState "unsupported"}}当前节点不支持双向实测{{else}}尚未完成实测{{end}}。设备到节点的视频质量需在会话中确认。</small>{{end}}{{end}}
           {{with .Health}}{{if .ProbeUDPState}}<small>辅助 UDP{{if .ProbeUDPPort}} · {{.ProbeUDPPort}}{{end}} · {{if eq .ProbeUDPState "confirmed"}}已收到管理端探测{{else if eq .ProbeUDPState "unconfirmed"}}未确认送达，请检查端口映射、安全组和防火墙{{else if eq .ProbeUDPState "unsupported"}}节点未声明双端口支持{{else if eq .ProbeUDPState "unavailable"}}主端口无可用相邻端口{{else}}尚未实测，请检查管理端网络和中继版本{{end}}。仅反映管理端到节点的路径，不参与中继可用性判定。</small>{{end}}{{end}}
           {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
           {{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}

@@ -105,6 +105,16 @@ func startRelayWithProbePorts(t *testing.T, f *fixture, id, mode string) (string
 	if mode == "drop" {
 		aux = droppedProbe{aux}
 	}
+	if mode == "mainmissing" {
+		udp = droppedProbe{udp}
+	}
+	if mode == "returnmissing" || mode == "firstlost" {
+		udp = &dropProbeReply{PacketConn: udp, firstOnly: mode == "firstlost"}
+	}
+	if mode == "noaux" {
+		aux.Close()
+		aux = nil
+	}
 	upstream, err := protocol.NewServer(protocol.Config{TicketKeys: keys, TicketIssuer: f.issuer, NodeID: id})
 	if err != nil {
 		listener.Close()
@@ -120,6 +130,19 @@ func startRelayWithProbePorts(t *testing.T, f *fixture, id, mode string) (string
 // Simulate a relay listening inside a container with no external port mapping.
 type droppedProbe struct{ net.PacketConn }
 
+type dropProbeReply struct {
+	net.PacketConn
+	firstOnly, dropped bool
+}
+
+func (d *dropProbeReply) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if !d.firstOnly || !d.dropped {
+		d.dropped = true
+		return len(p), nil
+	}
+	return d.PacketConn.WriteTo(p, addr)
+}
+
 func (d droppedProbe) ReadFrom(p []byte) (int, net.Addr, error) {
 	for {
 		if _, _, err := d.PacketConn.ReadFrom(p); err != nil {
@@ -131,8 +154,9 @@ func (d droppedProbe) ReadFrom(p []byte) (int, net.Addr, error) {
 func TestRelayProbePortWithAndWithoutForwarding(t *testing.T) {
 	f := newFixture(t, false)
 	f.now.Store(time.Now().Unix())
-	for mode, want := range map[string]string{"": "unsupported", "pass": "confirmed", "drop": "unconfirmed"} {
-		id := "rtest" + mode
+	for mode, want := range map[string]string{"": "unsupported", "pass": "confirmed", "drop": "unconfirmed",
+		"mainmissing": "confirmed", "returnmissing": "confirmed", "firstlost": "confirmed", "noaux": "unsupported"} {
+		id := "rt" + mode
 		address, pin, _ := startRelayWithProbePorts(t, f, id, mode)
 		if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: id, Name: id, Address: address, CertSHA256: &pin, Enabled: true}); err != nil {
 			t.Fatal(err)
@@ -140,6 +164,16 @@ func TestRelayProbePortWithAndWithoutForwarding(t *testing.T) {
 		health, err := f.service.Relay.Check(t.Context(), id)
 		if err != nil || !health.Ticket || !health.Info || health.ProbeUDPState != want || health.ProbeUDPPort == 0 {
 			t.Fatalf("mode %q expected %s with healthy relay, got %+v (%v)", mode, want, health, err)
+		}
+		main := "confirmed"
+		switch mode {
+		case "":
+			main = "disabled"
+		case "mainmissing", "returnmissing":
+			main = "unconfirmed"
+		}
+		if health.MainUDPState != main || health.MainUDPPort+1 != health.ProbeUDPPort || health.UDP != (mode != "") {
+			t.Fatalf("mode %q expected independent main UDP status %s, got %+v", mode, main, health)
 		}
 	}
 }

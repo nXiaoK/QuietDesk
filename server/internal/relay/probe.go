@@ -138,7 +138,7 @@ func (s *Service) Check(ctx context.Context, id string) (Health, error) {
 }
 
 func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
-	const probeDevice = "00000000-0000-4000-8000-000000000000"
+	const probeDevice = protocol.HealthProbeDevice
 	var ticket wire.RelayTicketResponse
 	var signer string
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
@@ -171,7 +171,7 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 	defer connection.Close()
 	deadline, _ := ctx.Deadline()
 	if connection.SetDeadline(deadline) != nil || protocol.WriteMessage(connection, protocol.Message{Op: "info", Ticket: &ticket.Ticket,
-		Capabilities: []string{"rate1", "usage1", "probeCheck1"}}) != nil {
+		Capabilities: []string{"rate1", "usage1", "probeCheck1", protocol.MainProbeCapability}}) != nil {
 		return Health{}, errProbe
 	}
 	info, err := protocol.ReadMessage(connection)
@@ -189,8 +189,77 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 		return health, errProbe
 	}
 	health.SignerKID = signer
+	// Both challenges expire together. Only the auxiliary check reads TLS.
+	var checks sync.WaitGroup
+	peer, _ := connection.RemoteAddr().(*net.TCPAddr)
+	checks.Go(func() {
+		health.MainUDPPort, health.MainUDPState = checkMainUDP(ctx, peer, info)
+	})
 	health.ProbeUDPPort, health.ProbeUDPState = checkAuxiliaryUDP(ctx, connection, info)
+	checks.Wait()
 	return health, nil
+}
+
+// Check a small round trip to the verified TLS endpoint's public UDP port.
+// Neither a successful reply nor a timeout determines a device's media route.
+func checkMainUDP(ctx context.Context, peer *net.TCPAddr, info protocol.Message) (int, string) {
+	if peer == nil || peer.Port < 1 || peer.Port > 65535 || peer.IP.To16() == nil {
+		return 0, "unavailable"
+	}
+	port := peer.Port
+	if !slices.Contains(info.Capabilities, "udp") {
+		return port, "disabled"
+	}
+	if !slices.Contains(info.Capabilities, protocol.MainProbeCapability) {
+		return port, "unsupported"
+	}
+	const token = protocol.MainProbeTokenBytes
+	if len(info.MainProbe) != protocol.MainProbeAttempts*2*token || ctx.Err() != nil {
+		return port, "unverified"
+	}
+	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: peer.IP, Zone: peer.Zone, Port: port})
+	if err != nil {
+		return port, "unverified"
+	}
+	defer udp.Close()
+	stop := context.AfterFunc(ctx, func() { _ = udp.Close() })
+	defer stop()
+	start := time.Now()
+	var reply [len(protocol.MainProbeReply) + token + 1]byte
+	for i := range protocol.MainProbeAttempts {
+		deadline := start.Add(950 * time.Millisecond)
+		if i == 0 {
+			deadline = start.Add(250 * time.Millisecond)
+		}
+		if err := udp.SetDeadline(deadline); err != nil {
+			break
+		}
+		offset := 2 * i * token
+		request := append([]byte(protocol.MainProbeRequest), info.MainProbe[offset:offset+token]...)
+		if n, err := udp.Write(request); err != nil || n != len(request) {
+			continue
+		}
+		for range 4 {
+			n, err := udp.Read(reply[:])
+			if err != nil {
+				break
+			}
+			if n != len(reply)-1 || string(reply[:len(protocol.MainProbeReply)]) != protocol.MainProbeReply {
+				continue
+			}
+			// The first answer may arrive during the second interval.
+			for j := 0; j <= i; j++ {
+				answer := (2*j + 1) * token
+				if bytes.Equal(reply[len(protocol.MainProbeReply):n], info.MainProbe[answer:answer+token]) {
+					return port, "confirmed"
+				}
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return port, "unverified"
+	}
+	return port, "unconfirmed"
 }
 
 // Use only the verified TLS peer and the same port increment as the clients.

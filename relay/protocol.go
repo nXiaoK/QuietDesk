@@ -56,6 +56,7 @@ type Message struct {
 	UDPPort      int     `json:"udpPort,omitempty"`
 	ProbeUDPPort int     `json:"probeUDPPort,omitempty"`
 	ProbeNonce   []byte  `json:"probeNonce,omitempty"`
+	MainProbe    []byte  `json:"mainProbe,omitempty"`
 	Error        string  `json:"error,omitempty"`
 	// Optional assisted-direct-path capability; omitted fields keep the original wire bytes.
 	Assist     bool        `json:"assist,omitempty"`

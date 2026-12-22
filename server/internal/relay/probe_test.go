@@ -9,10 +9,63 @@ import (
 	"crypto/x509/pkix"
 	"fmt"
 	"math/big"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	protocol "quietdesk/relay"
 )
+
+func TestMainUDPRequiresNegotiationAndAnIndependentReply(t *testing.T) {
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	peer := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sock.LocalAddr().(*net.UDPAddr).Port}
+	info := protocol.Message{Capabilities: []string{"udp"}}
+	if _, state := checkMainUDP(t.Context(), peer, info); state != "unsupported" {
+		t.Fatal("legacy relay measured as reachable")
+	}
+	info.Capabilities = append(info.Capabilities, protocol.MainProbeCapability)
+	info.MainProbe = make([]byte, 65)
+	if _, state := checkMainUDP(t.Context(), peer, info); state != "unverified" {
+		t.Fatal("invalid challenge was used")
+	}
+	info.MainProbe = info.MainProbe[:64]
+	rand.Read(info.MainProbe)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, state := checkMainUDP(ctx, peer, info); state != "unverified" {
+		t.Fatal("cancelled probe was measured")
+	}
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 100)
+		sock.SetDeadline(time.Now().Add(3 * time.Second))
+		for range protocol.MainProbeAttempts {
+			n, src, err := sock.ReadFromUDP(buf)
+			if err != nil {
+				done <- err
+				return
+			}
+			// Merely echoing a request with the expected prefix cannot confirm a round trip.
+			copy(buf, protocol.MainProbeReply)
+			if _, err := sock.WriteToUDP(buf[:n], src); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	if _, state := checkMainUDP(t.Context(), peer, info); state != "unconfirmed" {
+		t.Fatalf("unexpected echo result: %s", state)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSlowRelayProbesDoNotBlockHealthySibling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)

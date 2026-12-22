@@ -742,7 +742,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self, weak bridge] in
             guard let self, !self.stopped else { return }
             self.directBridge = direct ? bridge : nil
-            self.policy.directMediaCanUseRelay = self.directBridge != nil
+            self.policy.hasDirectMediaBridge = self.directBridge != nil
             self.updateOuterPath(direct: direct, localLAN: localLAN)
         }
     }
@@ -1402,7 +1402,7 @@ public final class MediaSession: @unchecked Sendable {
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
         udpDirectPeer = false; udpDirectLocalLAN = false
         directBridge = nil
-        policy.directMediaCanUseRelay = false
+        policy.hasDirectMediaBridge = false
         retryRelayKeyframeAtTargetRate = false
         udpPeer = peer; udpVerified = false; challenges = MediaDatagramChallenges()
         observedDeliveryRoundTrip = nil
@@ -2300,7 +2300,7 @@ public final class MediaSession: @unchecked Sendable {
                 return
             }
             self.directBridge = nil
-            self.policy.directMediaCanUseRelay = false
+            self.policy.hasDirectMediaBridge = false
             self.updateOuterPath(direct: false, localLAN: false)
             self.udpRecoveryStartedAt = self.mediaTime
             self.interruptedRecovery = UDPRecoveryWindow(now: self.mediaTime)

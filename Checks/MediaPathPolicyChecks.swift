@@ -488,7 +488,7 @@ func runMediaPathPolicyChecks() {
     run("Committed P2P video tries the node once without spending a TCP epoch or probe backoff") {
         var path = try udp(relayRecovery: true)
         let epoch = path.epoch
-        path.directMediaCanUseRelay = true
+        path.hasDirectMediaBridge = true
         for now in [6.0, 7.0] {
             try check(path.mediaInterrupted(epoch: epoch, now: now).isEmpty, "Isolated loss released P2P")
         }
@@ -498,17 +498,37 @@ func runMediaPathPolicyChecks() {
         try check(path.mediaRecoveryTimedOut(now: 8.5, interrupted: true) == [.selectPath(.tcp, epoch: epoch + 1, reason: .mediaTimeout)],
                   "Broken relay UDP tried itself again")
         var silent = try udp()
-        silent.directMediaCanUseRelay = true
+        silent.hasDirectMediaBridge = true
         try check(silent.tick(now: 3) == [.selectPath(.tcp, epoch: silent.epoch, reason: .noPong)], "Dead DTLS peer delayed TCP")
         var opener = try udp()
-        opener.directMediaCanUseRelay = true
+        opener.hasDirectMediaBridge = true
         for now in [6.0, 7.0] { _ = opener.mediaFailed(epoch: opener.epoch, now: now) }
         try check(opener.mediaFailed(epoch: opener.epoch, now: 8) == [.tryRelay(.mediaTimeout, interrupted: false)],
                   "Repeated keyframe loss bypassed the relay")
         var interrupted = try udp()
-        interrupted.directMediaCanUseRelay = true
+        interrupted.hasDirectMediaBridge = true
         try check(interrupted.mediaRecoveryTimedOut(now: 7.75, interrupted: true) == [.tryRelay(.mediaTimeout, interrupted: true)],
                   "Stalled recovery went straight to TCP")
+    }
+
+    run("P2P video restored after TCP can try the relay again without an outer path change") {
+        var path = try udp()
+        path.hasDirectMediaBridge = true
+        let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]
+        try check(path.mediaRecoveryTimedOut(now: 4, interrupted: true) == attempt, "Missing first relay attempt")
+        // No timely relay reply. TCP takes over while the outer direct path stays selected.
+        try check(path.mediaRecoveryTimedOut(now: 4.1, interrupted: true).last ==
+                  .selectPath(.tcp, epoch: path.epoch, reason: .mediaTimeout), "Duplicate attempt during one interruption")
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 4.2), "Missing TCP commit")
+        _ = path.tick(now: 34.2)
+        guard let id = path.probeID else { throw CheckFailure("Missing UDP retry") }
+        _ = path.probeSucceeded(id: id, now: 34.3)
+        try check(!path.directMediaCanUseRelay, "An echo alone enabled a new recovery")
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 34.4), "Missing UDP commit")
+        try check(path.mediaRecoveryTimedOut(now: 39.8, interrupted: true) == attempt, "A previous interruption disabled relay recovery")
+        path.hasDirectMediaBridge = false
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 40)
+        try check(!path.directMediaCanUseRelay, "Relay video tried to release itself")
     }
 
     run("An interrupted relay expires its silent DTLS peer even if media timed out first") {

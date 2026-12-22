@@ -404,7 +404,11 @@ public struct MediaPathPolicy: Sendable {
         tick(now: now, allowTrialTimeout: true)
     }
 
-    package var directMediaCanUseRelay = false
+    // A TCP fallback can leave the outer P2P mapping untouched. Keep its
+    // availability separate from the single relay attempt for this outage.
+    package var hasDirectMediaBridge = false
+    private var relayTrialUsed = false
+    package var directMediaCanUseRelay: Bool { hasDirectMediaBridge && !relayTrialUsed }
 
     package mutating func enableRelayRecovery() { relayRecovery = true }
 
@@ -546,7 +550,10 @@ public struct MediaPathPolicy: Sendable {
             if phase == .trialUDP, !trialHasFrame, let started = selectionStartedAt { selectionStartedAt = max(started, now) }
             return false
         }
-        if path == .udp { udpMediaFailures = 0 }
+        if path == .udp {
+            udpMediaFailures = 0
+            relayTrialUsed = false
+        }
         if phase == .trialUDP {
             if relayRecovery, relayCommittedAt == nil { relayCommittedAt = now }
             activePath = .udp; trialHasFrame = true
@@ -663,7 +670,7 @@ public struct MediaPathPolicy: Sendable {
     private mutating func fallBack(now: TimeInterval, reason: MediaPathReason, interrupted: Bool = false) -> [MediaPathAction] {
         guard targetPath == .udp else { return [] }
         if directMediaCanUseRelay, activePath == .udp, reason == .mediaTimeout || reason == .networkDegraded {
-            directMediaCanUseRelay = false
+            relayTrialUsed = true
             udpInterruptions.removeAll()
             udpMediaFailures = 0
             return [.tryRelay(reason, interrupted: interrupted)]

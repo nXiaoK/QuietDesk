@@ -91,7 +91,7 @@ struct MobileBroadcastShare: View {
                     }
                 }
                 if share.running && !fieldCamera {
-                    Button(QuietDeskText.text("结束共享"), role: .destructive) { share.finish(QuietDeskText.text("已结束共享")) }
+                    Button(QuietDeskText.text("结束共享"), role: .destructive) { share.finish(QuietDeskText.text("已结束共享"), reason: .local) }
                 }
             }
             .navigationTitle(fieldCamera ? (share.sharingCamera ? "正在共享后置摄像头" : "现场摄像协助")
@@ -100,15 +100,15 @@ struct MobileBroadcastShare: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if fieldCamera && share.running {
-                        Button("结束共享", role: .destructive) { share.finish("已结束摄像协助") }
+                        Button("结束共享", role: .destructive) { share.finish("已结束摄像协助", reason: .local) }
                     } else {
-                        Button(QuietDeskText.text("关闭")) { share.finish(QuietDeskText.text("已关闭共享")); dismiss() }
+                        Button(QuietDeskText.text("关闭")) { share.finish(QuietDeskText.text("已关闭共享"), reason: .local); dismiss() }
                     }
                 }
             }
         }
         .onDisappear {
-            share.finish("已关闭共享")
+            share.finish("已关闭共享", reason: .local)
             if fieldCamera { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
         }
         .onAppear {
@@ -123,9 +123,9 @@ struct MobileBroadcastShare: View {
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
             if fieldCamera {
-                share.finish("应用进入后台，摄像协助已结束")
+                share.finish("应用进入后台，摄像协助已结束", reason: .local)
             } else if !share.armed {
-                share.finish("应用进入后台，屏幕共享邀请已结束")
+                share.finish("应用进入后台，屏幕共享邀请已结束", reason: .local)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
@@ -190,6 +190,7 @@ private final class MobileBroadcastApproval: ObservableObject {
         .flatMap { Bundle(url: $0.appending(path: "QuietDeskBroadcast.appex")) }?.bundleIdentifier
     private let mailbox = BroadcastMailbox()
     private let account: MobileAccountManager
+    private var report: ConnectionReportRecorder?
     private var worker: Task<Void, Never>?
     private var invite: String?
     @Published private var grantID: UUID?
@@ -234,6 +235,7 @@ private final class MobileBroadcastApproval: ObservableObject {
         let service = BroadcastGuestService(origin: origin, token: token)
         self.service = service
         membership = owner
+        report = ConnectionReportRecorder(account.snapshot, through: account, role: .host, entry: .assist)
         running = true
         status = "正在联系协助服务…"
         worker = Task {
@@ -290,7 +292,7 @@ private final class MobileBroadcastApproval: ObservableObject {
                     try Task.checkCancellation()
                 }
             } catch {
-                if !Task.isCancelled { finish(error.localizedDescription) }
+                if !Task.isCancelled { finish(error.localizedDescription, reason: .classify(error)) }
             }
         }
     }
@@ -316,7 +318,7 @@ private final class MobileBroadcastApproval: ObservableObject {
             guard permissionRequest == token else { return }
             permissionRequest = nil
             askingCameraPermission = false
-            guard allowed else { finish("相机权限未开启，共享已停止"); return }
+            guard allowed else { finish("相机权限未开启，共享已停止", reason: .permission); return }
             cameraSelection = (lens, rotation)
             decide("view")
         }
@@ -348,6 +350,7 @@ private final class MobileBroadcastApproval: ObservableObject {
         host.onEnd = { [weak self] reason in self?.finish(reason) }
         host.onAdmitted = { [weak self, weak host] in
             guard let self, let host, let selection = self.cameraSelection else { return }
+            self.report?.connected(control: .relay)
             self.sharingCamera = true
             self.status = "后置摄像头正在共享"
             self.camera.connect(host, lens: selection.lens, rotation: selection.rotation) { [weak self] in self?.finish($0) }
@@ -378,20 +381,28 @@ private final class MobileBroadcastApproval: ObservableObject {
                 let fresh = Date.now.timeIntervalSince(event.updated) < 8
                 let phase = fresh ? event.phase : .revoked
                 if phase == .ended || phase == .revoked {
-                    finish(phase.title)
+                    finish(phase.title, reason: phase == .ended ? .remote : .unavailable)
                     return
+                }
+                // Only the app has account access. The extension publishes its
+                // existing public phase, never credentials or captured content.
+                if phase == .waitingForFrames || phase == .sharing {
+                    report?.connected(control: .relay)
+                    if phase == .sharing { report?.firstFrame() }
                 }
                 status = phase.title
             } else if .now >= grant.startBefore {
-                finish("未收到系统广播启动确认，请重新发起邀请。")
+                finish("未收到系统广播启动确认，请重新发起邀请。", reason: .timeout)
                 return
             }
             try await Task.sleep(for: .seconds(1))
         }
     }
 
-    func finish(_ message: String) {
+    func finish(_ message: String, reason: ConnectionReportRecorder.Reason = .unknown) {
         guard running else { return }
+        report?.finish(reason)
+        report = nil
         worker?.cancel()
         worker = nil
         permissionRequest = nil

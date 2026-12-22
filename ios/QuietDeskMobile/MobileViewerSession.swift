@@ -87,10 +87,21 @@ public final class MobileViewerSession: ObservableObject {
     static let diagnosticEnvironment = DiagnosticExport.Environment.unknown
     #endif
     private var diagnosticExport: DiagnosticExportRecorder?
+    private var reportReason: ConnectionReportRecorder.Reason = .unknown
+    private var reportTraffic: TrafficTotals?
+
+    private func finishReporting(_ reason: ConnectionReportRecorder.Reason) {
+        diagnosticExport?.finishReporting(reason, traffic: reportTraffic)
+        diagnosticExport = nil
+        reportTraffic = nil
+    }
+
     @Published public private(set) var phase: Phase = .idle {
         didSet {
             switch phase {
-            case .idle, .connected:
+            case .idle:
+                finishReporting(.local)
+            case .connected:
                 break
             case .connecting, .awaitingUnattendedPIN:
                 diagnosticExport?.update { $0.state = .connecting }
@@ -103,6 +114,7 @@ public final class MobileViewerSession: ObservableObject {
                         $0.failure = $0.connectedMilliseconds == nil ? .connectionFailed : .interrupted
                     }
                 }
+                finishReporting(diagnosticEndingLocally ? .local : hostEndedExplicitly ? .remote : reportReason)
             }
         }
     }
@@ -553,13 +565,11 @@ public final class MobileViewerSession: ObservableObject {
             needsReconnectFrame = false
             updatePauseState()
         }
-        if decodedFrameCount == 1 {
-            hasDecodedVideo = true
-            diagnosticExport?.firstFrame()
-        }
+        if decodedFrameCount == 1 { hasDecodedVideo = true }
+        if diagnosticVideo == nil { diagnosticExport?.firstFrame() }
         if let prior = diagnosticVideo, prior.width == width, prior.height == height, prior.codec == codec { return }
         diagnosticVideo = (width, height, codec)
-        diagnosticExport?.update {
+        diagnosticExport?.update(settings: appliedSettings) {
             $0.width = width
             $0.height = height
             $0.codec = codec
@@ -578,8 +588,6 @@ public final class MobileViewerSession: ObservableObject {
 
     private func start(_ target: Target, idAddress: AccountAddress?, secret: String?, team: AccountTeamDevice? = nil) {
         stopInternal(reason: nil, resetTarget: true)
-        diagnosticEndingLocally = false
-        diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment)
         self.idAddress = idAddress
         teamDevice = team
         sessionMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
@@ -1342,6 +1350,17 @@ public final class MobileViewerSession: ObservableObject {
     private func dialAttempt(attemptNumber: Int, unattendedPIN: String = "", reopenAccountRoute: (@MainActor () async throws -> MobileAccountRoute)? = nil) {
         guard let target else { return }
         teardownActiveTransport()
+        reportReason = .unknown
+        if diagnosticExport == nil {
+            // Retries during an active connection share its history. A manual
+            // retry after a terminal failure checks consent again.
+            diagnosticEndingLocally = false
+            diagnosticVideo = nil
+            let entry: ConnectionReportRecorder.Entry = idAddress != nil || AccountAddress.hasPrefix(target.host) ? .id
+                : (teamDevice != nil || target.accountDeviceID != nil ? .account : (target.relay == nil ? .manual : .relay))
+            let upload = account.flatMap { ConnectionReportRecorder($0.snapshot, through: $0, role: .viewer, entry: entry) }
+            diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment, upload: upload)
+        }
         attemptGeneration &+= 1
         let generation = attemptGeneration
         phase = .connecting(attempt: attemptNumber)
@@ -1436,6 +1455,7 @@ public final class MobileViewerSession: ObservableObject {
                 }
                 bridge.start()
             } catch {
+                reportReason = .classify(error)
                 phase = .ended(reason: error.localizedDescription)
                 updateIdleTimer()
             }
@@ -1622,6 +1642,7 @@ public final class MobileViewerSession: ObservableObject {
                     if error is MobileIDCodeRequired || kernelError?.code == "bad_secret" {
                         self.needsIDCode = true
                     }
+                    self.reportReason = self.needsIDCode ? .auth : .classify(error)
                     self.phase = .ended(reason: error.localizedDescription)
                 }
             }
@@ -1846,6 +1867,7 @@ public final class MobileViewerSession: ObservableObject {
             peer.start()
         } catch {
             teardownActiveTransport(result: "failed", reason: error.localizedDescription)
+            reportReason = .classify(error)
             phase = .ended(reason: error.localizedDescription)
             updateIdleTimer()
         }
@@ -1885,6 +1907,7 @@ public final class MobileViewerSession: ObservableObject {
                 guard let self, self.attemptGeneration == generation, !Task.isCancelled else { return }
                 self.approvalTask = nil
                 self.teardownActiveTransport()
+                self.reportReason = .classify(error)
                 self.phase = .ended(reason: error.localizedDescription)
             }
         }
@@ -1900,6 +1923,7 @@ public final class MobileViewerSession: ObservableObject {
             dialAttempt(attemptNumber: 1)
         } catch {
             teardownActiveTransport()
+            reportReason = .classify(error)
             phase = .ended(reason: error.localizedDescription)
         }
     }
@@ -2018,13 +2042,13 @@ public final class MobileViewerSession: ObservableObject {
                 lastDesktopActionError = nil
                 hostPlatform = hello.hostPlatform
                 supportsClipboardSync = hello.clipboardSync == true
-                diagnosticExport?.connected(hello: hello)
                 diagnosticVideo = nil
                 diagnosticExport?.update {
                     $0.mediaRoute = .negotiating
                     $0.routeSelectionReason = accountRouteSelectionReason
                     $0.controlRoute = activeAccountRoute?.diagnosticControlRoute ?? (activeTailnetBridge != nil ? .tailnet : usingRelayTransport ? .relay : .direct)
                 }
+                diagnosticExport?.connected(hello: hello)
                 phase = .connected
                 portMappingTraffic?.setDesktopActive(true)
                 updateIdleTimer()
@@ -2323,6 +2347,7 @@ public final class MobileViewerSession: ObservableObject {
                     appliedChroma = videoTuning.appliedChroma
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
+                    diagnosticExport?.update(settings: appliedSettings) { $0.codec = appliedCodec }
                     refreshCollaboration()
                     if relayQuality?.policy.rejectedRouteLimit(res, request: request, tuning: videoTuning) != true {
                         try sendNextQualityRequest(&videoTuning, via: peer)
@@ -2540,6 +2565,7 @@ public final class MobileViewerSession: ObservableObject {
         videoWidth = state.width
         videoHeight = state.height
         appliedSettings = state.settings
+        diagnosticExport?.update(settings: appliedSettings) { $0.codec = appliedCodec }
     }
 
     private func fallbackFromHDR(generation: UInt64) {
@@ -2690,6 +2716,7 @@ public final class MobileViewerSession: ObservableObject {
         let idRoute = activeAccountRoute?.offer != nil
         let reusedAccountCredential = !idRoute && activeAccountRoute?.reusedCredential == true
         let usesAccountRouteSelection = activeAccountRoute?.desktop != nil
+        reportReason = peerRetryable ? .network : .unknown
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
 
         if applicationWasActive {
@@ -2957,6 +2984,11 @@ public final class MobileViewerSession: ObservableObject {
         comparisonConfirmed = false
         let media = mediaSession
         let peer = controlPeer
+        if let peer, diagnosticExport != nil {
+            var total = reportTraffic ?? TrafficTotals()
+            try? total.add(peer.trafficMeter.snapshot().totals)
+            reportTraffic = total
+        }
         let clip = clipboardCoordinator
         let bridge = relayBridge
         let tnBridge = activeTailnetBridge

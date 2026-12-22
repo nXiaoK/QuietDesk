@@ -13,6 +13,7 @@ final class MobileAssistance: ObservableObject {
 
     let stage = MobileViewerSession()
     private let account: MobileAccountManager
+    private var report: ConnectionReportRecorder?
     private let clock = ContinuousClock()
     private var accountObservation: AnyCancellable?
     private var owner: MobileAccountMembership?
@@ -49,6 +50,7 @@ final class MobileAssistance: ObservableObject {
               let membership = MobileAccountMembership(account.snapshot) else { return }
         let id = UUID()
         attempt = id
+        report = ConnectionReportRecorder(account.snapshot, through: account, role: .viewer, entry: .assist)
         owner = membership
         running = true
         status = "正在联系账号服务器…"
@@ -74,7 +76,7 @@ final class MobileAssistance: ObservableObject {
                 code = result.state == "waiting" ? request.code : nil
                 monitor(result, id: id)
             } catch {
-                if attempt == id { finish(error.localizedDescription) }
+                if attempt == id { finish(error.localizedDescription, reason: .classify(error)) }
             }
         }
     }
@@ -122,7 +124,7 @@ final class MobileAssistance: ObservableObject {
                     }
                 }
             } catch {
-                if attempt == id { finish(error.localizedDescription) }
+                if attempt == id { finish(error.localizedDescription, reason: .classify(error)) }
             }
         }
     }
@@ -137,7 +139,7 @@ final class MobileAssistance: ObservableObject {
         expiry?.cancel()
         expiry = Task { [weak self, clock] in
             do { try await clock.sleep(until: deadline) } catch { return }
-            self?.finish("协助授权已过期")
+            self?.finish("协助授权已过期", reason: .timeout)
         }
     }
 
@@ -163,11 +165,11 @@ final class MobileAssistance: ObservableObject {
                             try self.open(route)
                         } catch is CancellationError {
                         } catch {
-                            self?.finish(error.localizedDescription)
+                            self?.finish(error.localizedDescription, reason: .classify(error))
                         }
                     }
                 } else {
-                    self.finish(error.localizedDescription)
+                    self.finish(error.localizedDescription, reason: .classify(error))
                 }
             }
         }
@@ -185,7 +187,7 @@ final class MobileAssistance: ObservableObject {
                 defer { done() }
                 guard let self, let candidate, self.peer === candidate, self.authorized else { return }
                 do { try self.receive(message, from: candidate) }
-                catch { self.finish(error.localizedDescription) }
+                catch { self.finish(error.localizedDescription, reason: .classify(error)) }
             }
         }
         candidate.onClose = { [weak self, weak candidate, weak bridge] reason in
@@ -202,6 +204,7 @@ final class MobileAssistance: ObservableObject {
         switch message.kind {
         case .hello:
             if let (hello, offer) = try admission?.acceptHello(message) {
+                report?.connected(hello: hello, control: .relay)
                 stage.updateAssistanceInput(hello: hello)
                 peer.send(offer)
             }
@@ -222,11 +225,12 @@ final class MobileAssistance: ObservableObject {
                     guard let self, let peer, self.peer === peer, self.authorized else { return }
                     switch result {
                     case .failure(let error):
-                        self.finish(error.localizedDescription)
+                        self.finish(error.localizedDescription, reason: .classify(error))
                     case .success(let buffer):
                         guard self.stage.mailbox.offer(buffer) else { return }
                         self.stage.updateAssistanceFrame(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
                         if !self.viewing {
+                            self.report?.firstFrame()
                             self.viewing = true
                             self.showPermission()
                         }
@@ -267,8 +271,10 @@ final class MobileAssistance: ObservableObject {
         }
     }
 
-    func finish(_ message: String) {
+    func finish(_ message: String, reason: ConnectionReportRecorder.Reason = .unknown) {
         guard running else { return }
+        report?.finish(reason, traffic: peer?.trafficMeter.snapshot().totals)
+        report = nil
         attempt = nil
         expiry?.cancel()
         polling?.cancel()

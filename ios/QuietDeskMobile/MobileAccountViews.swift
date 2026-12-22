@@ -426,11 +426,11 @@ struct MobileAccountSheet: View {
                 Button("网页管理") { run { openURL(try await account.webLink()) } }
                     .buttonStyle(MobileActionStyle()).disabled(busy || state.phase == .suspended)
             }
-            if let preference = AccountTelemetry(state) {
+            ForEach(AccountTelemetry.available(state), id: \.kind) { preference in
                 AccountTelemetryToggle(preference) { reviewed, enabled in
                     run {
-                        guard AccountTelemetry(account.snapshot) == reviewed else {
-                            throw DeskError.invalid(QuietDeskText.text("未能确认故障统计设置，请刷新后重试。"))
+                        guard AccountTelemetry(account.snapshot, kind: reviewed.kind) == reviewed else {
+                            throw DeskError.invalid(QuietDeskText.text("未能确认诊断设置，请刷新后重试。"))
                         }
                         try await reviewed.setEnabled(enabled, through: account)
                         try await account.refresh()

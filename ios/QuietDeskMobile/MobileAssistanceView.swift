@@ -74,7 +74,7 @@ struct MobileAssistanceView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if assistance.running {
-                        Button("结束协助", role: .destructive) { assistance.finish("已结束协助") }
+                        Button("结束协助", role: .destructive) { assistance.finish("已结束协助", reason: .local) }
                     } else {
                         Button("关闭") { dismiss() }
                     }
@@ -91,8 +91,8 @@ struct MobileAssistanceView: View {
         .sheet(isPresented: $showBroadcastShare) { MobileBroadcastShare(account: account) }
         .sheet(isPresented: $showFieldCamera) { MobileBroadcastShare(account: account, fieldCamera: true) }
         .onChange(of: assistance.control) { _, allowed in if !allowed { keyboard = false } }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { assistance.finish("应用进入后台，协助已结束") } }
-        .onDisappear { assistance.finish("已关闭临时协助") }
+        .onChange(of: scenePhase) { _, phase in if phase == .background { assistance.finish("应用进入后台，协助已结束", reason: .local) } }
+        .onDisappear { assistance.finish("已关闭临时协助", reason: .local) }
     }
 
     private var trimmedCode: String { inputCode.trimmingCharacters(in: .whitespacesAndNewlines) }

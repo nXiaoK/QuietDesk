@@ -7,6 +7,31 @@ import (
 	"quietdesk/account/wire"
 )
 
+func TestConnectionReportCSVUsesFailureSnapshot(t *testing.T) {
+	var row connectionReportRow
+	lastFields := func() string {
+		fields := reportCSVRow(row)
+		return strings.Join(fields[len(fields)-4:], ",")
+	}
+	age := uint32(190)
+	row.Report.Media = []wire.MediaTransition{
+		{AtMS: 980, Phase: 2, Path: 2, Cause: 14, PongAgeMS: &age},
+		{AtMS: 940, Phase: 3, Path: 1, Cause: 16, PongAgeMS: &age},
+	}
+	if got := lastFields(); got != ",,," {
+		t.Fatal("missing trigger should not borrow recovery measurements", got)
+	}
+	zero := uint32(0)
+	row.Report.Media = append(row.Report.Media,
+		wire.MediaTransition{AtMS: 910, Phase: 6, Path: 1, Cause: 14, VideoAgeMS: &zero},
+		wire.MediaTransition{AtMS: 500, Phase: 1, Path: 1, Cause: 16, PongAgeMS: &age},
+		wire.MediaTransition{AtMS: 990, Phase: 1, Path: 1, Cause: 11},
+	)
+	if got := lastFields(); got != "910,心跳超时,,0" {
+		t.Fatal("missing or misordered retry event", got)
+	}
+}
+
 func TestVideoSummaryKeepsKeyframeSeparateFromOuterChanges(t *testing.T) {
 	var row connectionReportRow
 	row.Report.Media = []wire.MediaTransition{

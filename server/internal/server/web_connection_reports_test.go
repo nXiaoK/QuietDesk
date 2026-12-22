@@ -35,9 +35,13 @@ func TestWebConnectionReports(t *testing.T) {
 		t.Fatal(err)
 	}
 	zero := uint64(0)
-	age := uint32(45)
+	age, ageAfter, videoAge := uint32(45), uint32(6), uint32(813)
 	event := wire.ConnectionReport{Version: "0.7.129", Role: "viewer", Entry: "id", StartedAt: f.clock().Unix(), Result: "ended", ControlRoute: "relay", MediaRoute: "relayTCP", DurationMS: 4500, FirstFrameMS: &zero,
-		Media: []wire.MediaTransition{{AtMS: 800, Phase: 2, Path: 1, RelayedUDP: true, ConnectionID: 990}, {AtMS: 4200, Phase: 2, Path: 2, Cause: 15, PongAgeMS: &age, ConnectionID: 990}},
+		Media: []wire.MediaTransition{
+			{AtMS: 800, Phase: 2, Path: 1, RelayedUDP: true, ConnectionID: 990},
+			{AtMS: 3970, Phase: 1, Path: 2, Cause: 15, PongAgeMS: &age, VideoAgeMS: &videoAge, ConnectionID: 990},
+			{AtMS: 4200, Phase: 2, Path: 2, Cause: 15, PongAgeMS: &ageAfter, ConnectionID: 990},
+		},
 		Peers: []wire.PeerObservation{{AtMS: 2300, Reason: 11, PeerTrace: 770}, {AtMS: 4400, Reason: 15, PeerTrace: 770}}}
 	for i := 1; i <= 70; i++ {
 		event.ReportID = fmt.Sprintf("%032x", i)
@@ -107,7 +111,7 @@ func TestWebConnectionReports(t *testing.T) {
 	if fields := rows[1]; strings.Join(fields[34:38], ",") != "TCP,4200,,4400" {
 		t.Fatal("missing frame confirmation or probe failure")
 	}
-	if fields := rows[1]; strings.Join(fields[len(fields)-4:], ",") != "4200,画面恢复超时,45," {
+	if fields := rows[1]; strings.Join(fields[len(fields)-4:], ",") != "3970,画面恢复超时,45,813" {
 		t.Fatal("missing failure time or wrong event metrics")
 	}
 	var audits int

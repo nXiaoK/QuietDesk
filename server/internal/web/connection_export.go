@@ -37,10 +37,13 @@ func reportCSVRow(row connectionReportRow) []string {
 		fmt.Sprint(row.PeerTrace), fmt.Sprint(len(r.Media)), fmt.Sprint(len(r.Peers)), strconv.FormatBool(row.RelayAttempted)}
 	video := row.VideoSummary()
 	fields = append(fields, video.FramePath, reportMetric(video.FrameAt), video.Changes, reportMetric(video.ProbeFailedAt))
-	// A normal end can follow an earlier disruption. Keep the event and
-	// heartbeat measurements together instead of using the last session RTT.
+	// Both peers repeat the trigger code when committing or aborting the
+	// new stream. Those samples measure recovery, not the original stall.
 	last := -1
 	for i, m := range r.Media {
+		if m.Phase != 1 && m.Phase != 6 { // only switch requests and scheduled retries
+			continue
+		}
 		if m.Cause >= 14 && m.Cause <= 16 && (last < 0 || m.AtMS >= r.Media[last].AtMS) {
 			last = i
 		}

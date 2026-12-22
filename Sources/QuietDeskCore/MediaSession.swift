@@ -33,49 +33,6 @@ private final class MediaTrafficRelay: @unchecked Sendable {
     }
 }
 
-// A 1.25x burst plus DTLS overhead can outrun a metered link even
-// while the encoder is meeting its target. Use only locally timed,
-// authenticated challenges, independent of decode and repair delays.
-package struct LowRateUDPPacing {
-    private var lastVideoAt = -TimeInterval.infinity
-    private var lastProbeAt = -TimeInterval.infinity
-    private var minimumRTT = TimeInterval.infinity
-    private var limitedUntil = -TimeInterval.infinity
-    private var drainUntil: TimeInterval = 0
-
-    package init() {}
-
-    package mutating func sentVideo(at now: TimeInterval) {
-        lastVideoAt = now
-    }
-
-    package mutating func observePong(sentAt: TimeInterval, at now: TimeInterval) {
-        let rtt = now - sentAt
-        guard sentAt > lastProbeAt, rtt >= 0, rtt < 1 else { return }
-        // Relearn the path on idle samples. A consistently high RTT on
-        // an otherwise empty path must not permanently cap the sender.
-        if now - lastVideoAt > 1 || sentAt - lastProbeAt > 2 {
-            minimumRTT = rtt
-            limitedUntil = -.infinity
-            drainUntil = 0
-        }
-        lastProbeAt = sentAt
-        minimumRTT = min(minimumRTT, rtt)
-        let excess = rtt - minimumRTT
-        guard now - lastVideoAt <= 0.65, excess > 0.035 else { return }
-        limitedUntil = now + 3
-        if excess > 0.120 { drainUntil = now + 0.45 }
-    }
-
-    package func ceiling(megabits: Int, at now: TimeInterval) -> Double? {
-        // A step back to 1.25x can fill the entire downstream queue
-        // before the next pong. Probe the spare capacity over three seconds.
-        guard (1...2).contains(megabits), now < limitedUntil + 3 else { return nil }
-        let fraction = now < drainUntil ? 0.70 : 0.80 + max(0, now - limitedUntil) * 0.15
-        return Double(megabits) * 125_000 * fraction
-    }
-}
-
 // One queue owns negotiation, transport selection, frame credit and cutover transactions.
 public final class MediaSession: @unchecked Sendable {
     public struct DatagramEndpoint: Sendable {
@@ -1898,22 +1855,6 @@ public final class MediaSession: @unchecked Sendable {
             && active?.path == .udp && transaction == nil && udpVerified && !paused && !configurationSuspended
     }
 
-    // Light repair traffic can absorb one large delta. Up to two normal
-    // windows of target bytes keep small, frequent captures going while
-    // the pacer drains. With sustained repairs, use the actual wire rate
-    // and straddle the 100 ms bitrate brake instead.
-    package static func limitForPacing(queuedBytes: Int, megabits: Int, framesPerSecond: Int, limited: Bool,
-                                       repairLoad: Bool, bytesPerSecond: Double, targetBytesPerSecond: Double? = nil) -> Bool {
-        guard (1...2).contains(megabits), queuedBytes > 0 else { return false }
-        if repairLoad {
-            let seconds = Double(queuedBytes) / bytesPerSecond
-            return limited ? seconds > 0.080 : seconds >= 0.120
-        }
-        let windows = Double(2 * MediaBufferLimits.receiveFrameWindow) / Double(max(1, framesPerSecond))
-        let high = min(0.300, max(0.120, windows)) * (targetBytesPerSecond ?? udpPacingBytesPerSecond(megabits: megabits))
-        return limited ? Double(queuedBytes) > high * 2 / 3 : Double(queuedBytes) >= high
-    }
-
     private var needsPacingLimit: Bool {
         guard tracksLowRatePacing, !recoveryHold, pendingDatagramBytes > 0 else { return false }
         return Self.limitForPacing(queuedBytes: pendingDatagramBytes, megabits: settings.megabits,
@@ -1968,117 +1909,6 @@ public final class MediaSession: @unchecked Sendable {
 
     private var hasRecentLoss: Bool { lastHostNackAt.map { SessionClock.now - $0 <= 8.0 } ?? false }
 
-    // Extra protection only pays off if it costs less pacing time than another
-    // repair round trip. Include the queue and never expand the negotiated block.
-    private static func extraParityBudget(bytesPerSecond: Double, queuedBytes: Int, roundTrip: TimeInterval) -> Double {
-        let shardBytes = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
-        let allowance = min(0.08, max(0.01, roundTrip)) * bytesPerSecond - Double(queuedBytes)
-        return allowance / Double(shardBytes)
-    }
-
-    package static func lossParityCount(fragments: Int, bytesPerSecond: Double, queuedBytes: Int,
-                                        roundTrip: TimeInterval, protectingChain: Bool) -> Int {
-        let limit = BlockFECPlanner.maximumBlockDataCount
-        let blocks = (fragments + limit - 1) / limit
-        let allowance = extraParityBudget(bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip)
-        let baseline = protectingChain ? 2 : 1
-        for count in stride(from: BlockFECPlanner.maximumParityCount, through: baseline + 1, by: -1) {
-            if Double((count - baseline) * blocks) <= allowance { return count }
-        }
-        return baseline
-    }
-
-    package static func udpFECPlan(fragments: Int, parityPerBlock: Int, protectTail: Bool,
-                                    bytesPerSecond: Double, queuedBytes: Int, roundTrip: TimeInterval) -> [BlockFECPlanner.BlockDescriptor] {
-        var blocks = BlockFECPlanner.partition(fragmentCount: fragments, parityPerBlock: parityPerBlock)
-        guard protectTail, parityPerBlock == 1 else { return blocks }
-        // Earlier repairs can overlap the remaining transmissions. Cover
-        // whole groups where that overlap is less than one available RTT.
-        // The suffix costs one extra shard per block and must itself fit
-        // the same budget. Preserve the original first group and partition.
-        let budget = extraParityBudget(bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip)
-        var start = 0
-        while let next = BlockFECPlanner.nextInterleavedGroup(after: start, fragmentCount: fragments) {
-            let remaining = (fragments - next.index) + (blocks.count - next.block)
-            if start > 0, Double(remaining) <= budget, Double(blocks.count - start) <= budget { break }
-            start = next.block
-        }
-        guard start > 0, Double(blocks.count - start) <= budget else { return blocks }
-        for i in start..<blocks.count {
-            let block = blocks[i]
-            blocks[i] = .init(start: block.start, dataCount: block.dataCount, parityCount: 2)
-        }
-        return blocks
-    }
-
-    // A large unprotected frame on a lossy path often costs more time
-    // waiting for repairs than one parity shard per block. Keep this
-    // exception inside half an RTT and bound the full queued send span.
-    package static func canProtectQueuedPrediction(fragments: Int, queuedBytes: Int,
-                                                   bytesPerSecond: Double, roundTrip: TimeInterval) -> Bool {
-        guard (2...BlockFECPlanner.maximumProtectedFrameFragments).contains(fragments),
-              queuedBytes > 0, bytesPerSecond.isFinite, bytesPerSecond > 0, roundTrip.isFinite, roundTrip > 0 else { return false }
-        let originals = Double(fragments * (1 + MediaFragment.maximumDatagramBytes)) / bytesPerSecond
-        guard originals >= videoBacklogThreshold else { return false }
-        let limit = BlockFECPlanner.maximumBlockDataCount
-        let blocks = (fragments + limit - 1) / limit
-        let shardBytes = 1 + MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes
-        let parity = Double(blocks * shardBytes) / bytesPerSecond
-        return parity <= min(0.025, roundTrip / 2)
-            && Double(queuedBytes) / bytesPerSecond + originals + parity <= 0.50
-    }
-
-    private func desiredBlockFECParityCount(header: MediaFrameHeader, fragmentCount: Int, payloadBytes: Int) -> Int {
-        guard blockFECNegotiated, (2...fecFragmentLimit).contains(fragmentCount) else { return 0 }
-        let isIDR = header.isIDR
-        let refreshing = header == referenceFrame
-        let repairLoad = hasRepairLoad
-        let recentLoss = hasRecentLoss
-        // Frames queued behind the pacer are the large ones of a scroll or a video. On a path that is
-        // losing they need parity most, so a short backlog keeps one step less of it instead of none.
-        let backlogged = pendingDatagramBytes > 0
-        if Double(pendingDatagramBytes) > bytesPerSecond * Self.videoBacklogThreshold {
-            guard settings.megabits > 2, interleavedFEC, repairLoad || recentLoss, !isIDR, !refreshing else { return 0 }
-            return Self.canProtectQueuedPrediction(fragments: fragmentCount, queuedBytes: pendingDatagramBytes,
-                                                    bytesPerSecond: bytesPerSecond, roundTrip: udpDeliveryRoundTrip) ? 1 : 0
-        }
-        if refreshing || (repairLoad && interleavedFEC && !backlogged) {
-            return Self.lossParityCount(fragments: fragmentCount, bytesPerSecond: bytesPerSecond,
-                                        queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip,
-                                        protectingChain: isIDR || refreshing)
-        }
-        let rawParity: Int
-        if repairLoad {
-            rawParity = backlogged ? 2 : 3
-        } else if recentLoss {
-            rawParity = backlogged ? 1 : 2
-        } else if isIDR || fragmentCount > BlockFECPlanner.maximumBlockDataCount || settings.framesPerSecond >= 60 || roundTrip >= 0.015 {
-            rawParity = 1
-        } else {
-            return 0
-        }
-        if isIDR {
-            return min(rawParity, 2)
-        }
-        let fps = Double(max(1, settings.framesPerSecond))
-        let perFrameBudget = (Double(settings.videoKbps) * 125.0) / fps
-        let budgetScale = (recentLoss || roundTrip >= 0.015) ? 1.35 : 1.15
-        let singleBlockBurst = recentLoss && !backlogged && settings.megabits > 2
-            && (3...BlockFECPlanner.maximumBlockDataCount).contains(fragmentCount)
-            && Double(MediaFragment.maximumDatagramBytes + 1) / bytesPerSecond <= min(0.004, udpDeliveryRoundTrip / 4)
-        for candidate in stride(from: rawParity, through: 1, by: -1) {
-            let blocks = BlockFECPlanner.partition(fragmentCount: fragmentCount, parityPerBlock: candidate)
-            let totalShards = blocks.reduce(0) { $0 + $1.parityCount }
-            let totalBytes = payloadBytes + totalShards * MediaFragment.maximumPayloadBytes
-            if Double(totalBytes) <= perFrameBudget * budgetScale
-                || (candidate == 2 && singleBlockBurst)
-                || (candidate == 1 && (recentLoss || fragmentCount > BlockFECPlanner.maximumBlockDataCount)) {
-                return candidate
-            }
-        }
-        return 0
-    }
-
     // A frame that fits one fragment has no block to protect: a lost copy is the whole frame, and when
     // nothing follows it the viewer cannot even ask for it. On a path that is losing, a second copy a few
     // milliseconds later (apart from the first in a loss burst) costs one datagram.
@@ -2093,18 +1923,6 @@ public final class MediaSession: @unchecked Sendable {
                   (self.transaction?.stream ?? self.active?.stream) == header.stream else { return }
             self.enqueue([fragment])
         }
-    }
-
-    private func shouldEmitParity(isIDR: Bool, fragmentCount: Int, payloadBytes: Int) -> Bool {
-        guard !blockFECNegotiated, parityFECNegotiated, !isIDR, (2...MediaFrameParity.maximumProtectedFragments).contains(fragmentCount),
-              pendingDatagramBytes == 0 else { return false }
-        let fps = Double(max(1, settings.framesPerSecond))
-        let perFrameBudget = (Double(settings.videoKbps) * 125.0) / fps
-        let recentLoss = lastHostNackAt.map { SessionClock.now - $0 <= 8.0 } ?? false
-        let budgetScale = (recentLoss || roundTrip >= 0.015) ? 1.0 : 0.85
-        let maxCount = (recentLoss || roundTrip >= 0.015) ? MediaFrameParity.maximumProtectedFragments : 6
-        return fragmentCount <= maxCount
-            && Double(payloadBytes + MediaFragment.maximumPayloadBytes) <= perFrameBudget * budgetScale
     }
 
     private func sendFrame(_ packet: VideoPacket) {
@@ -2148,12 +1966,15 @@ public final class MediaSession: @unchecked Sendable {
             let frame = try MediaFrame(header: header, packet: packet)
             let bytes = frame.packetBytes.count
             let fragmentCount = (bytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes
-            let blockParityCount = target.1 == .udp
-                ? desiredBlockFECParityCount(header: header, fragmentCount: fragmentCount, payloadBytes: bytes) : 0
             let pacingRate = bytesPerSecond
-            let plan = Self.udpFECPlan(fragments: fragmentCount, parityPerBlock: blockParityCount,
-                                       protectTail: interleavedFEC && !isIDR && header != referenceFrame && hasRecentLoss,
-                                       bytesPerSecond: pacingRate, queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip)
+            let protection = target.1 == .udp && (blockFECNegotiated || parityFECNegotiated)
+                ? MediaDatagramProtection(settings: settings, bytesPerSecond: pacingRate, queuedBytes: pendingDatagramBytes,
+                                          roundTrip: roundTrip, deliveryRoundTrip: udpDeliveryRoundTrip,
+                                          interleaved: interleavedFEC, repairLoad: hasRepairLoad, recentLoss: hasRecentLoss)
+                : nil
+            let plan = blockFECNegotiated
+                ? protection?.blocks(isIDR: isIDR, refreshing: header == referenceFrame, fragmentCount: fragmentCount,
+                                     payloadBytes: bytes, limit: fecFragmentLimit) ?? [] : []
             let parityShards = plan.reduce(0) { $0 + $1.parityCount }
             // The frame leaves together with its parity, after what the pacer already holds. Waiting there
             // must not use up the delivery deadline; it still shows in the delivery estimate, where
@@ -2194,7 +2015,8 @@ public final class MediaSession: @unchecked Sendable {
                    ) {
                     enqueue(fragments, fecBlocks: fecBlocks)
                 } else {
-                    let parity = shouldEmitParity(isIDR: isIDR, fragmentCount: fragments.count, payloadBytes: bytes)
+                    let parity = !blockFECNegotiated && protection?.shouldEmitParity(
+                        isIDR: isIDR, fragmentCount: fragments.count, payloadBytes: bytes) == true
                         ? (try? MediaFrameParity.make(header: header, frameBytes: bytes, fragments: fragments)) : nil
                     enqueue(fragments, parity: parity)
                     if fragments.count == 1 { repeatSingleFragment(fragments[0]) }
@@ -2588,32 +2410,6 @@ public final class MediaSession: @unchecked Sendable {
         pumpDatagrams()
     }
 
-    // Charge fragment headers and parity against the same wire budget.
-    public static func udpPacingBytesPerSecond(megabits: Int) -> Double {
-        VideoSendPacing(megabits: megabits).bytesPerSecond
-    }
-
-    public static func udpPacingBurstBytes(megabits: Int) -> Double {
-        udpPacingBurstBytes(rate: udpPacingBytesPerSecond(megabits: megabits))
-    }
-
-    private static func udpPacingBurstBytes(rate: Double) -> Double {
-        min(32_768.0, max(Double(MediaFragment.maximumDatagramBytes + 1) * 4, rate * 0.008))
-    }
-
-    /// Time the pacer needs for a frame and the parity shards sent with it.
-    public static func udpPacingSpan(payloadBytes: Int, megabits: Int, parityShards: Int = 0) -> TimeInterval {
-        udpPacingSpan(payloadBytes: payloadBytes, rate: udpPacingBytesPerSecond(megabits: megabits), parityShards: parityShards)
-    }
-
-    private static func udpPacingSpan(payloadBytes: Int, rate: Double, parityShards: Int) -> TimeInterval {
-        guard payloadBytes > 0 else { return 0 }
-        let fragments = max(1, (payloadBytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes)
-        let wireBytes = payloadBytes + fragments * (1 + MediaFragment.encodedHeaderBytes)
-            + max(0, parityShards) * (1 + MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes)
-        return Double(wireBytes) / rate
-    }
-
     private var bytesPerSecond: Double {
         if settings.relayVideoKbpsV1 != nil { return VideoSendPacing(settings: settings).bytesPerSecond }
         // A metered relay drops packets above its burst allowance. After a failed
@@ -2644,7 +2440,6 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
-    private static let videoBacklogThreshold: TimeInterval = 0.10
 
     private var videoSendBacklog: TimeInterval? {
         guard !paused, !configurationSuspended, !recoveryHold, transaction == nil else { return nil }

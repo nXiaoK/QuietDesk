@@ -65,6 +65,7 @@ struct PendingProbe {
 #[derive(Clone, Copy, Debug)]
 enum PeerPhase {
     Idle { next_s: Option<f64> },
+    ExpiredHostPath { addr: SocketAddr, notify_after_s: f64 },
     Checking { started_s: f64, first_ok_s: Option<f64> },
     Nominating { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64 },
     Direct { since_s: f64 },
@@ -100,6 +101,8 @@ pub struct RelayPeerAgent {
 }
 
 impl RelayPeerAgent {
+    const RENOMINATE_S: f64 = 1.0;
+
     pub(super) fn has_candidates(&self) -> bool {
         !self.remotes.is_empty()
     }
@@ -232,13 +235,9 @@ impl RelayPeerAgent {
     }
 
     pub fn direct_send_failed(&mut self, now_s: f64) -> Vec<PeerAction> {
-        if self.selected.is_none() {
-            return Vec::new();
-        }
+        let Some(addr) = self.selected else { return Vec::new() };
         if self.side == 1 {
-            self.selected = None;
-            self.phase = PeerPhase::Idle { next_s: None };
-            return self.set_state(RelayPeerPathState::Relay);
+            return self.expire_host_path(addr, now_s);
         }
         if let PeerPhase::Direct { since_s } = self.phase {
             return self.lost(now_s, since_s);
@@ -296,6 +295,16 @@ impl RelayPeerAgent {
                     }
                     if !self.verified(src) && !self.pending.values().any(|p| p.target == Some(src)) {
                         return (None, self.send_check(Some(src), now_s, false));
+                    }
+                    // Old viewers may only send checks. Wait for two renewals, then
+                    // release this stale nomination once, without selecting a path.
+                    if let PeerPhase::ExpiredHostPath { addr, notify_after_s } = self.phase
+                        && src == addr
+                        && now_s >= notify_after_s
+                        && self.verified(src)
+                    {
+                        self.phase = PeerPhase::Idle { next_s: None };
+                        return (None, self.release_notice(Some(src)));
                     }
                 }
                 let Some(reply) = self.seal(QdpKind::CheckAck, &payload, normalized_src.is_none()) else {
@@ -406,6 +415,9 @@ impl RelayPeerAgent {
                 if self.side != 1 || normalized_src.is_some() || self.mode == RelayPeerAssistMode::Off {
                     return (None, Vec::new());
                 }
+                if matches!(self.phase, PeerPhase::ExpiredHostPath { .. }) {
+                    self.phase = PeerPhase::Idle { next_s: None };
+                }
                 (None, self.begin_host_checks(now_s))
             }
         }
@@ -427,6 +439,7 @@ impl RelayPeerAgent {
 
     fn viewer_tick(&mut self, now_s: f64) -> Vec<PeerAction> {
         match self.phase {
+            PeerPhase::ExpiredHostPath { .. } => Vec::new(),
             PeerPhase::Idle { next_s } => {
                 if let Some(at) = next_s
                     && now_s >= at
@@ -496,13 +509,13 @@ impl RelayPeerAgent {
                     actions.extend(self.send_check(None, now_s, true));
                 }
                 if self.mode == RelayPeerAssistMode::Automatic && self.quality.degraded(now_s) {
-                    actions.extend(self.release_notice());
+                    actions.extend(self.release_notice(self.selected));
                     actions.extend(self.prefer_relay(now_s));
                     return actions;
                 }
                 // A one-way outage can expire the host's selection while the viewer
                 // still receives video. Checks alone never authorize the host to resume.
-                if now_s - self.last_renominate_s >= 1.0 {
+                if now_s - self.last_renominate_s >= Self::RENOMINATE_S {
                     self.last_renominate_s = now_s;
                     let tx_id = self.next_tx_id();
                     if let Some(pkt) = self.seal(QdpKind::Nominate, &tx_id.to_be_bytes(), false) {
@@ -524,13 +537,17 @@ impl RelayPeerAgent {
         actions
     }
 
+    fn expire_host_path(&mut self, addr: SocketAddr, now_s: f64) -> Vec<PeerAction> {
+        self.selected = None;
+        self.phase = PeerPhase::ExpiredHostPath { addr, notify_after_s: now_s + 2.0 * Self::RENOMINATE_S };
+        self.set_state(RelayPeerPathState::Relay)
+    }
+
     fn host_tick(&mut self, now_s: f64) -> Vec<PeerAction> {
         let mut actions = Vec::new();
         if let Some(sel) = self.selected {
             if now_s - self.last_direct_recv_s > 0.8 {
-                self.selected = None;
-                self.phase = PeerPhase::Idle { next_s: None };
-                actions.extend(self.set_state(RelayPeerPathState::Relay));
+                actions.extend(self.expire_host_path(sel, now_s));
             } else if now_s - self.last_keepalive_s >= 0.25 {
                 self.last_keepalive_s = now_s;
                 actions.extend(self.send_check(Some(sel), now_s, true));
@@ -575,12 +592,12 @@ impl RelayPeerAgent {
         self.set_state(RelayPeerPathState::RelayFaster)
     }
 
-    fn release_notice(&mut self) -> Vec<PeerAction> {
+    fn release_notice(&mut self, target: Option<SocketAddr>) -> Vec<PeerAction> {
         let mut actions = Vec::new();
         if let Some(pkt) = self.seal(QdpKind::Release, &[], true) {
             actions.push(PeerAction::SendViaRelay(pkt));
         }
-        if let Some(sel) = self.selected
+        if let Some(sel) = target
             && let Some(pkt) = self.seal(QdpKind::Release, &[], false)
         {
             actions.push(PeerAction::SendDirect(pkt, sel));
@@ -589,7 +606,7 @@ impl RelayPeerAgent {
     }
 
     fn lost(&mut self, now_s: f64, since_s: f64) -> Vec<PeerAction> {
-        let mut actions = self.release_notice();
+        let mut actions = self.release_notice(self.selected);
         if now_s - since_s >= 300.0 {
             self.failures = 0;
         }

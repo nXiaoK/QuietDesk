@@ -6,6 +6,7 @@ contain the selected port, payload count and destinationPort:base64 packets.
 Port 0 carries authenticated relay checks. A tick is 50 ms one-way latency.
 """
 
+import base64
 import itertools
 import select
 import subprocess
@@ -45,9 +46,9 @@ def simulate(pair, scenario):
     incoming = [[], []]
     expected = scenario not in ("viewer-off", "host-off", "blocked")
     first = [0, 500 if scenario == "late-host" else 0]
-    before = after = dropped = 0
+    before = after = dropped = suppressed = 0
     # Failure detected by the viewer uses a 30 s hold-down without a new candidate.
-    stable_at = 36000 if scenario == "host-gap" else 6000
+    stable_at = {"host-gap": 36000, "legacy-gap": 40000}.get(scenario, 6000)
     try:
         for ms in range(0, stable_at + 3000, 50):
             reconnect = scenario == "reconnect" and ms == 3000
@@ -72,6 +73,8 @@ def simulate(pair, scenario):
                     raise AssertionError(f"unexpected delivery at {ms} ms")
                 if not expected and (selected or frames):
                     raise AssertionError(f"unavailable path selected at {ms} ms")
+                if scenario == "legacy-gap" and ms == 7000 and selected:
+                    raise AssertionError(f"side {side} retained a stale nomination")
                 if expected and ms >= stable_at and selected != ports[other]:
                     raise AssertionError(f"side {side} did not recover the current binding at {ms} ms")
                 if 1500 <= ms < 3000:
@@ -92,6 +95,15 @@ def simulate(pair, scenario):
                         if side == 1 and scenario == "host-gap" and 3000 <= ms < 4050:
                             dropped += 1
                             continue
+                        if side == 0 and scenario == "legacy-gap" and ms >= 3000:
+                            # Legacy viewers kept checking, but never repeated a confirmed
+                            # nomination (QDP1 kind 3). Allow nominations in the next round.
+                            if ms < 30000 and base64.b64decode(payload, validate=True)[5] == 3:
+                                suppressed += 1
+                                continue
+                            if ms < 4050:
+                                dropped += 1
+                                continue
                     copy = f"{ports[side] if int(port) else 0}:{payload}"
                     outgoing[other].append(copy)
                     if scenario == "duplicates":
@@ -99,6 +111,8 @@ def simulate(pair, scenario):
             incoming = outgoing
         if scenario.startswith(("gap-", "first-loss", "host-gap")) and dropped == 0:
             raise AssertionError("loss injection missed every packet")
+        if scenario == "legacy-gap" and not (dropped and suppressed):
+            raise AssertionError("did not exercise both the outage and missing re-nomination")
         if (before, after) != ((30, 60) if expected else (0, 0)):
             raise AssertionError(f"wrong direct payload counts {before}/30 and {after}/60")
     finally:
@@ -108,7 +122,7 @@ def simulate(pair, scenario):
 
 def main(swift, rust):
     cases = ("normal", "first-loss", "late-host", "gap-850", "gap-1050",
-             "host-gap", "rebind", "reconnect", "duplicates", "blocked", "viewer-off", "host-off")
+             "host-gap", "legacy-gap", "rebind", "reconnect", "duplicates", "blocked", "viewer-off", "host-off")
     binaries = {"Swift": swift, "Rust": rust}
     for viewer, host in itertools.product(binaries, repeat=2):
         for case in cases:

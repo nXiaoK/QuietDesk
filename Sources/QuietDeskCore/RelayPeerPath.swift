@@ -193,6 +193,7 @@ public final class RelayPeerAgent {
         case checking(started: TimeInterval, firstSuccess: TimeInterval?)
         case nominating(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval)
         case direct(since: TimeInterval)
+        case expiredHostPath(RelayPeerAddress, notifyAfter: TimeInterval)
         case relayPreferred(until: TimeInterval)
     }
     private struct Remote {
@@ -405,8 +406,8 @@ public final class RelayPeerAgent {
     }
 
     public func directSendFailed(now: TimeInterval) -> [Action] {
-        guard selected != nil else { return [] }
-        if side == 1 { selected = nil; phase = .idle(next: nil); return setState(.relay) }
+        guard let selected else { return [] }
+        if side == 1 { return expireHostPath(selected, now: now) }
         if case .direct(let since) = phase { return lost(now, since: since) }
         return []
     }
@@ -456,6 +457,13 @@ public final class RelayPeerAgent {
                 lastDirectCheckReceived = now
                 if !verified(source), let challenge = newChallenge(to: source, now: now) {
                     return (nil, challenge)
+                }
+                // Older viewers can keep a stale nomination alive on check replies
+                // alone. Give current viewers two renewals before releasing it once.
+                if case .expiredHostPath(let previous, let deadline) = phase,
+                   source == previous, now >= deadline, verified(source) {
+                    phase = .idle(next: nil)
+                    return (nil, releaseNotice(to: source))
                 }
             }
             guard let reply = seal(.checkAck, payload, viaRelay: source == nil) else { return (nil, []) }
@@ -517,6 +525,7 @@ public final class RelayPeerAgent {
             return (nil, fail(now))
         case .attempt:
             guard side == 1, source == nil, mode != .off else { return (nil, []) }
+            if case .expiredHostPath = phase { phase = .idle(next: nil) }
             return (nil, beginHostChecks(now))
         }
     }
@@ -531,6 +540,7 @@ public final class RelayPeerAgent {
 
     private func viewerTick(_ now: TimeInterval) -> [Action] {
         switch phase {
+        case .expiredHostPath: return []
         case .idle(let next):
             guard let next, now >= next else { return [] }
             return startAttempt(now)
@@ -661,11 +671,16 @@ public final class RelayPeerAgent {
         return (selected == nil ? setState(.checking) : []) + hostTick(now)
     }
 
+    private func expireHostPath(_ address: RelayPeerAddress, now: TimeInterval) -> [Action] {
+        selected = nil
+        phase = .expiredHostPath(address, notifyAfter: now + 2 * timing.renominate)
+        return setState(.relay)
+    }
+
     private func hostTick(_ now: TimeInterval) -> [Action] {
         var actions: [Action] = []
-        if selected != nil, now - lastDirectReceive > timing.timeout {
-            selected = nil; phase = .idle(next: nil)
-            actions += setState(.relay)
+        if let selected, now - lastDirectReceive > timing.timeout {
+            actions += expireHostPath(selected, now: now)
         }
         if selected == nil {
             if now < hostChecksUntil { actions += dueCheck(now) }
@@ -769,9 +784,9 @@ public final class RelayPeerAgent {
         return remotes.count - 1
     }
 
-    private func releaseNotice() -> [Action] {
+    private func releaseNotice(to previous: RelayPeerAddress? = nil) -> [Action] {
         var actions = seal(.release, Data(), viaRelay: true).map { [Action.sendViaRelay($0)] } ?? []
-        if let selected, let packet = seal(.release, Data(), viaRelay: false) { actions.append(.send(packet, selected)) }
+        if let target = previous ?? selected, let packet = seal(.release, Data(), viaRelay: false) { actions.append(.send(packet, target)) }
         return actions
     }
 

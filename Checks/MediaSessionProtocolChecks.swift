@@ -98,6 +98,12 @@ func runMediaSessionProtocolChecks() {
         try check(Wire.readJSON(Hello.self, JSONEncoder().encode(hello)).relayDeviceID == device, "Relay identity changed")
         try check(MediaControl.read(MediaControl(.request).message().payload).relayRouting == nil, "Default request changed")
         try check(MediaControl.read(MediaControl(.request, relayRouting: true).message().payload).relayRouting == true, "Capability lost")
+        try check(MediaControl.read(MediaControl(.request).message().payload).mediaProbeV1 == nil, "Changed legacy challenge capability")
+        try check(MediaControl.read(MediaControl(.request, mediaProbeV1: true).message().payload).mediaProbeV1 == true,
+                  "Media-sized challenge capability lost")
+        try rejects("Allowed a probe capability on a transaction") {
+            try MediaControl(.recover, sessionID: session, transportEpoch: 1, codecEpoch: 1, mediaProbeV1: true).validate()
+        }
         try MediaControl(.recover, sessionID: session, transportEpoch: 1, codecEpoch: 1, mediaFailure: true).validate()
         try rejects("Allowed relay capability on a transaction") {
             try MediaControl(.recover, sessionID: session, transportEpoch: 1, codecEpoch: 1, relayRouting: true).validate()

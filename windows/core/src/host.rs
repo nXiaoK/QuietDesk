@@ -1510,6 +1510,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             self.media.set_udp_available(udp);
             if !udp {
                 control.datagram_interactive = None;
+                control.media_probe_v1 = None;
             }
             control.datagram_audio = (udp && self.supports_audio && self.media.datagram_audio).then_some(true);
             if udp && let Some(features) = self.fragment_features {

@@ -385,6 +385,10 @@ pub trait ViewerPlatform {
     /// Called once a DTLS datagram path passes session-key authentication and bilateral challenge,
     /// providing the 32-byte HKDF secret for `QDP1` relay-assisted direct UDP hole punching.
     fn datagram_authenticated(&mut self, _secret: [u8; 32]) {}
+    /// Media uses the local bridge to an authenticated relay, not the desktop socket directly.
+    fn relayed_datagrams(&self) -> bool {
+        false
+    }
     fn confirmed_quality_for_host(
         &mut self,
         _device_id: Option<Uuid>,
@@ -1441,6 +1445,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 request.decode_window_v1 = Some(true);
             }
             if self.datagrams.enabled() {
+                self.datagrams.request_relay_probes(&mut request, self.platform.relayed_datagrams());
                 request.request_fragment_features();
                 media.request_interactive(&mut request);
                 if self.audio.supported {

@@ -34,9 +34,12 @@ private final class MediaTrafficRelay: @unchecked Sendable {
 }
 
 package struct MediaDatagramChallenges {
+    package static let standardBytes = 1_024
+    package static let mediaBytes = MediaFragment.maximumDatagramBytes + 1
     private static let lifetime: TimeInterval = 1
     private static let maximumOutstanding = 20
-    private var outstanding: [(nonce: Data, sentAt: TimeInterval)] = []
+    private var outstanding: [(nonce: Data, sentAt: TimeInterval, bytes: Int)] = []
+    private var lastBytes = 0
 
     package init() {}
 
@@ -48,21 +51,29 @@ package struct MediaDatagramChallenges {
         return 0.075
     }
 
-    package mutating func sent(_ nonce: Data, at now: TimeInterval) {
-        outstanding.removeAll { now - $0.sentAt >= Self.lifetime }
-        if outstanding.count == Self.maximumOutstanding { outstanding.removeFirst() }
-        outstanding.append((nonce, now))
+    package func nextBytes(testMedia: Bool) -> Int {
+        testMedia && lastBytes == Self.standardBytes ? Self.mediaBytes : Self.standardBytes
     }
 
-    package mutating func answer(_ nonce: Data, at now: TimeInterval) -> (sentAt: TimeInterval, roundTrip: TimeInterval)? {
-        guard let index = outstanding.firstIndex(where: { $0.nonce == nonce }) else { return nil }
+    package mutating func sent(_ nonce: Data, at now: TimeInterval, bytes: Int = 1_024) {
+        outstanding.removeAll { now - $0.sentAt >= Self.lifetime }
+        if outstanding.count == Self.maximumOutstanding { outstanding.removeFirst() }
+        lastBytes = bytes
+        outstanding.append((nonce, now, bytes))
+    }
+
+    package mutating func answer(_ nonce: Data, at now: TimeInterval, bytes: Int = 1_024) -> (sentAt: TimeInterval, roundTrip: TimeInterval)? {
+        guard let index = outstanding.firstIndex(where: { $0.bytes == bytes && $0.nonce == nonce }) else { return nil }
         let sentAt = outstanding.remove(at: index).sentAt
         let roundTrip = now - sentAt
         guard roundTrip >= 0, roundTrip < Self.lifetime else { return nil }
         return (sentAt, roundTrip)
     }
 
-    package mutating func clear() { outstanding.removeAll(keepingCapacity: true) }
+    package mutating func clear() {
+        lastBytes = 0
+        outstanding.removeAll(keepingCapacity: true)
+    }
 }
 
 // A 1.25x burst plus DTLS overhead can outrun a metered link even
@@ -317,6 +328,7 @@ public final class MediaSession: @unchecked Sendable {
     private var scrollPatchesNegotiated = false
     private var referencesNegotiated = false
     private var relayMediaNegotiated = false
+    private var mediaProbeNegotiated = false
     private static let referenceFlag: UInt8 = 0x80
     private var referenceAttempt: (id: UUID, sequence: UInt32?)?
     private var referenceDeadline: TimeInterval?
@@ -526,7 +538,8 @@ public final class MediaSession: @unchecked Sendable {
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
                                               reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true,
                                               referenceRefreshV1: self.acceptsReferenceRefresh ? true : nil,
-                                              relayMediaV1: self.onRelayMediaLink != nil && self.udpEnabled ? true : nil))
+                                              relayMediaV1: self.onRelayMediaLink != nil && self.udpEnabled ? true : nil,
+                                              mediaProbeV1: self.initialDatagramRelayed && self.udpEnabled ? true : nil))
                 self.onState?("正在优化传输")
             }
         }
@@ -1009,6 +1022,7 @@ public final class MediaSession: @unchecked Sendable {
         if value.operation == .request {
             guard side == .host else { throw DeskError.invalid("媒体能力请求方向无效") }
             if sessionID != nil { if offerSent { sendOffer() }; return }
+            mediaProbeNegotiated = value.mediaProbeV1 == true && udpEnabled
             relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             viewerAcceptsMarkedRepairs = value.markedRepairs == true
             timedFragments = viewerAcceptsMarkedRepairs && value.timedFragmentsV1 == true
@@ -1054,6 +1068,7 @@ public final class MediaSession: @unchecked Sendable {
             guard side == .viewer, sessionID == nil, let identifier = value.sessionID,
                   let token = value.token, let sessionKey = value.datagramKey else { return }
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
+            mediaProbeNegotiated = initialDatagramRelayed && udpEnabled && value.mediaProbeV1 == true
             relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             timedFragments = value.timedFragmentsV1 == true
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
@@ -1357,7 +1372,8 @@ public final class MediaSession: @unchecked Sendable {
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil,
                                  reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil,
                                  interleavedFECV1: interleavedFEC ? true : nil,
-                                 referenceRefreshV1: referencesNegotiated ? true : nil, relayMediaV1: relayMediaNegotiated ? true : nil))
+                                 referenceRefreshV1: referencesNegotiated ? true : nil, relayMediaV1: relayMediaNegotiated ? true : nil,
+                                 mediaProbeV1: mediaProbeNegotiated && udpAvailable ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1552,8 +1568,11 @@ public final class MediaSession: @unchecked Sendable {
         guard !paused, udpPeer != nil, let nonce = try? randomBytes(16) else { return }
         let now = SessionClock.uptime
         lastPingAt = now
-        var payload = Data([1]); payload.append(nonce); payload.append(Data(count: 1024 - payload.count))
-        if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime) }
+        let overdue = mediaTime - max(lastPongAt, livenessResumedAt) >= 0.36
+        let testMedia = mediaProbeNegotiated && (!udpVerified || policy.phase == .probingRecovery || overdue)
+        let bytes = challenges.nextBytes(testMedia: testMedia)
+        var payload = Data([1]); payload.append(nonce); payload.append(Data(count: bytes - payload.count))
+        if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime, bytes: bytes) }
     }
 
     private func receiveDatagram(_ data: Data) {
@@ -1568,7 +1587,8 @@ public final class MediaSession: @unchecked Sendable {
         do {
             switch kind {
             case 1:
-                guard data.count == 1024 else { return }
+                guard data.count == MediaDatagramChallenges.standardBytes ||
+                        (mediaProbeNegotiated && data.count == MediaDatagramChallenges.mediaBytes) else { return }
                 receivedChallenge = true
                 var response = data; response[response.startIndex] = 2
                 sendDatagram(response)
@@ -1576,9 +1596,10 @@ public final class MediaSession: @unchecked Sendable {
                     verifiedUDP(receivedPong: false)
                 }
             case 2:
-                guard !paused, data.count == 1024 else { return }
+                guard !paused, data.count == MediaDatagramChallenges.standardBytes ||
+                        (mediaProbeNegotiated && data.count == MediaDatagramChallenges.mediaBytes) else { return }
                 let now = mediaTime
-                guard let sample = challenges.answer(data.dropFirst().prefix(16), at: now) else { return }
+                guard let sample = challenges.answer(data.dropFirst().prefix(16), at: now, bytes: data.count) else { return }
                 let measured = sample.roundTrip
                 lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
                 lastPongAt = now

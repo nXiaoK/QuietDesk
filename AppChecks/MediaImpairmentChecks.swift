@@ -368,6 +368,8 @@ private func fixturePacket(sequence: UInt32, idr: Bool, bytes: Int) -> VideoPack
 
 private struct Scenario {
     var name: String
+    // Use the relay media policy over the transparent ciphertext proxy.
+    var relayed = false
     var settings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
     var seconds: TimeInterval = 4
     var idrBytes = 96 * 1_024
@@ -593,7 +595,7 @@ private func play(_ scenario: Scenario) throws -> Outcome {
     client.onReady = {
         do {
             let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: proxyPort.rawValue,
-                                                settings: scenario.settings, udpEnabled: true)
+                                                settings: scenario.settings, udpEnabled: true, relayedDatagram: scenario.relayed)
             viewerMedia.update { $0 = media }
             media.onMediaSchedulingGap = { gap in
                 outcome.update { $0.viewerSchedulingGap = max($0.viewerSchedulingGap, gap) }
@@ -651,7 +653,17 @@ private func play(_ scenario: Scenario) throws -> Outcome {
         throw ImpairmentFailure(description: "Video never started: \(outcome.get().states) \(outcome.get().errors)")
     }
     // Another process holding the UDP number leaves the unimpaired session on TCP: nothing to measure.
-    guard outcome.get().states.last == "UDP 视频" else {
+    let udpLabel = scenario.relayed ? "中继 UDP 视频" : "UDP 视频"
+    if scenario.relayed {
+        let deadline = SessionClock.now + 5
+        while outcome.get().states.last != udpLabel && SessionClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if outcome.get().states.last == udpLabel {
+            outcome.update { $0.states = [udpLabel]; $0.switches.removeAll() }
+        }
+    }
+    guard outcome.get().states.last == udpLabel else {
         throw FixtureUnavailable(description: "Clean loopback did not start on UDP: \(outcome.get().states)")
     }
     proxy.arm(downlink: scenario.downlink, uplink: scenario.uplink, controlDelay: scenario.controlDelay,
@@ -711,6 +723,16 @@ private struct MediaImpairmentChecks {
             try expect(!outcome.usedTCP && outcome.recoveries == 0, "A clean link recovered or left UDP: \(outcome.states)")
             try expect(outcome.finalSettings.megabits == 12, "A clean link lowered the bitrate")
             try expect(outcome.decoded >= 180, "A clean link delivered too few frames")
+        }
+
+        var selective = Scenario(name: "Relay UDP tolerates loss of the usual challenge size", relayed: true)
+        // Drop every record whose ciphertext length matches a 1024-byte challenge here.
+        // This may also catch ordinary video fragments of the same size.
+        selective.downlink = Impairment(drop: { bytes, _ in bytes == 1_061 })
+        run(selective) { outcome in
+            try expect(outcome.toViewer.dropped >= 5, "No sustained challenge-sized loss")
+            try expect(!outcome.usedTCP && outcome.states.last == "中继 UDP 视频" && outcome.decoded >= 150,
+                       "Video with a working large datagram path fell back: \(outcome.states)")
         }
 
         var light = Scenario(name: "Two percent random loss in both directions is repaired on UDP without lowering quality")

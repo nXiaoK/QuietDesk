@@ -13,6 +13,19 @@ func runMediaPathPolicyChecks() {
                         isLocalNetwork: local, roundTripMilliseconds: roundTrip)
     }
 
+    run("Relay media probes require the exact echoed size and preserve legacy challenges") {
+        var challenges = MediaDatagramChallenges()
+        try check(challenges.nextBytes(testMedia: true) == 1_024, "First probe changed size")
+        challenges.sent(Data([1]), at: 0)
+        let media = challenges.nextBytes(testMedia: true)
+        try check(media == 1_101 && challenges.nextBytes(testMedia: false) == 1_024, "Wrong negotiated probe size")
+        challenges.sent(Data([2]), at: 0.1, bytes: media)
+        try check(challenges.answer(Data([2]), at: 0.2) == nil, "A truncated echo counted as a media-sized reply")
+        try check(challenges.answer(Data([2]), at: 0.3, bytes: media) != nil, "Original echo no longer valid")
+        try check(challenges.answer(Data([2]), at: 0.4, bytes: media) == nil, "Duplicate echo accepted")
+        try check(challenges.nextBytes(testMedia: true) == 1_024, "Standard probe was not interleaved")
+    }
+
     run("UDP probes measure their own send time after loss and keep delayed answers in flight") {
         var challenges = MediaDatagramChallenges()
         let lost = Data([1]), next = Data([2]), slow = Data([3]), newer = Data([4])

@@ -378,6 +378,8 @@ pub struct MediaControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_recovery: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_probe_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
 }
 
@@ -452,6 +454,7 @@ impl MediaControl {
             block_fec: None,
             datagram_audio: None,
             fast_recovery: None,
+            media_probe_v1: None,
             fast: None,
         }
     }
@@ -506,6 +509,7 @@ impl MediaControl {
             self.interleaved_fec_v1,
             self.datagram_audio,
             self.fast_recovery,
+            self.media_probe_v1,
         ];
         let general = self.token.as_ref().is_none_or(|token| token.len() == 32)
             && self.datagram_key.as_ref().is_none_or(|key| key.len() == 32)
@@ -636,6 +640,7 @@ pub struct HostMedia {
     udp_available: bool,
     udp_verified: bool,
     fast_recovery: bool,
+    media_probe: bool,
     pub(crate) capture_limits: window::CaptureLimits,
     pub(crate) datagram_audio: bool,
     /// Frames wait for the viewer to open a new stream.
@@ -716,6 +721,7 @@ impl HostMedia {
             session_id: self.session,
             token: Some(token),
             fast_recovery: self.fast_recovery.then_some(true),
+            media_probe_v1: self.media_probe.then_some(true),
             datagram_interactive: self.datagram_interactive.then_some(true),
             datagram_key: Some(key),
             dynamic_frame_window: self.capture_limits.dynamic.then_some(true),
@@ -741,6 +747,7 @@ impl HostMedia {
                     }
                     self.session = Some(Uuid::new_v4());
                     self.fast_recovery = control.fast_recovery == Some(true);
+                    self.media_probe = control.media_probe_v1 == Some(true);
                     self.datagram_interactive = control.datagram_interactive == Some(true);
                     self.credentials = Some((token, key));
                     self.capture_limits = window::CaptureLimits::from_request(control);

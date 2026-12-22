@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const PROBE_SIZE: usize = 1024;
+const MEDIA_PROBE_SIZE: usize = datagram_transport::MAX_DATAGRAM;
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const FAST_PROBE_INTERVAL: Duration = Duration::from_millis(50);
 const NONCE_LIFETIME: Duration = Duration::from_secs(1);
@@ -27,35 +28,38 @@ pub(crate) enum PathEvent {
 
 #[derive(Default)]
 struct Challenge {
-    outstanding: VecDeque<([u8; 16], Instant)>,
+    outstanding: VecDeque<([u8; 16], Instant, usize)>,
+    last_size: usize,
     received: bool,
     last_pong: Option<Instant>,
 }
 
 impl Challenge {
-    fn ping(&mut self, now: Instant, send: impl FnOnce(Vec<u8>) -> bool) {
+    fn ping(&mut self, now: Instant, test_media: bool, send: impl FnOnce(Vec<u8>) -> bool) {
         let mut nonce = [0; 16];
         if rand_bytes(&mut nonce).is_err() {
             return;
         }
-        let mut bytes = vec![0; PROBE_SIZE];
+        let size = if test_media && self.last_size == PROBE_SIZE { MEDIA_PROBE_SIZE } else { PROBE_SIZE };
+        let mut bytes = vec![0; size];
         bytes[0] = 1;
         bytes[1..17].copy_from_slice(&nonce);
         if send(bytes) {
-            self.outstanding.retain(|(_, sent)| now.duration_since(*sent) < NONCE_LIFETIME);
+            self.last_size = size;
+            self.outstanding.retain(|(_, sent, _)| now.duration_since(*sent) < NONCE_LIFETIME);
             if self.outstanding.len() == MAX_OUTSTANDING_PROBES {
                 self.outstanding.pop_front();
             }
-            self.outstanding.push_back((nonce, now));
+            self.outstanding.push_back((nonce, now, size));
         }
     }
 
     fn pong(&mut self, bytes: &[u8], now: Instant) -> Option<Duration> {
-        if bytes.len() != PROBE_SIZE {
+        if !matches!(bytes.len(), PROBE_SIZE | MEDIA_PROBE_SIZE) {
             return None;
         }
-        let matched = self.outstanding.iter().position(|(nonce, _)| bytes[1..17] == *nonce)?;
-        let (_, sent) = self.outstanding.remove(matched)?;
+        let matched = self.outstanding.iter().position(|(nonce, _, size)| bytes.len() == *size && bytes[1..17] == *nonce)?;
+        let (_, sent, _) = self.outstanding.remove(matched)?;
         let elapsed = now.checked_duration_since(sent)?;
         if elapsed >= NONCE_LIFETIME {
             return None;
@@ -90,9 +94,11 @@ struct Endpoint {
     host: bool,
     key: [u8; 32],
     session: uuid::Uuid,
+    media_probe: bool,
 }
 
 pub(crate) struct DatagramPath {
+    relayed: bool,
     credentials: Option<Endpoint>,
     recovery: Recovery,
     listen_after: Option<Instant>,
@@ -109,6 +115,7 @@ pub(crate) struct DatagramPath {
 impl DatagramPath {
     pub fn new(endpoint: Option<SocketAddr>) -> Self {
         Self {
+            relayed: false,
             credentials: None,
             recovery: Recovery::default(),
             listen_after: None,
@@ -121,6 +128,11 @@ impl DatagramPath {
             verified: false,
             rtt: Duration::from_millis(50),
         }
+    }
+
+    pub fn request_relay_probes(&mut self, request: &mut MediaControl, relayed: bool) {
+        self.relayed = relayed;
+        request.media_probe_v1 = relayed.then_some(true);
     }
 
     /// Called before sending the first host offer or processing the first accepted viewer offer.
@@ -136,7 +148,7 @@ impl DatagramPath {
         let (Some(session), Some(key)) = (offer.session_id, offer.datagram_key.as_deref().and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())) else {
             return false;
         };
-        let target = Endpoint { addr: endpoint, host, key, session };
+        let target = Endpoint { addr: endpoint, host, key, session, media_probe: (host || self.relayed) && offer.media_probe_v1 == Some(true) };
         if !self.start_driver(target) {
             return false;
         }
@@ -145,7 +157,7 @@ impl DatagramPath {
     }
 
     fn start_driver(&mut self, target: Endpoint) -> bool {
-        let Endpoint { addr, host, key, session } = target;
+        let Endpoint { addr, host, key, session, media_probe } = target;
         let io = if host {
             datagram_transport::observed_host(addr, key, session, self.host_observer.as_ref())
         } else {
@@ -165,7 +177,7 @@ impl DatagramPath {
         let (paused, pause_events) = watch::channel(self.paused);
         let (rtt, measured_rtt) = watch::channel(self.rtt);
         let (fresh_probe, probes) = watch::channel(None);
-        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt));
+        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe));
         self.driver = Some(PathDriver { send, events: received, paused, fresh_probe, rtt: measured_rtt, task });
         true
     }
@@ -293,6 +305,7 @@ async fn drive(
     mut pause_events: watch::Receiver<bool>,
     mut probes: watch::Receiver<Option<uuid::Uuid>>,
     measured_rtt: watch::Sender<Duration>,
+    media_probe: bool,
 ) {
     let mut challenge = Challenge::default();
     let mut resumed = Instant::now();
@@ -323,9 +336,12 @@ async fn drive(
             }
             _ = tokio::time::sleep_until(next_ping), if ready && !paused => {
                 let now = Instant::now();
-                next_ping = now + if pending_probe.is_some() { FAST_PROBE_INTERVAL } else { PROBE_INTERVAL };
-                challenge.ping(now, |ping| io.try_send(ping));
                 let last = challenge.last_pong.unwrap_or(resumed).max(resumed);
+                let age = now.duration_since(last);
+                let overdue = age >= Duration::from_millis(360);
+                let retry = media_probe && verified && age >= (*measured_rtt.borrow() * 2).clamp(Duration::from_millis(360), Duration::from_millis(600));
+                next_ping = now + if pending_probe.is_some() { FAST_PROBE_INTERVAL } else if retry { Duration::from_millis(75) } else { PROBE_INTERVAL };
+                challenge.ping(now, media_probe && (!verified || overdue), |ping| io.try_send(ping));
                 if (verified && now.duration_since(last) >= NONCE_LIFETIME) || (!verified && now.duration_since(resumed) >= PROBE_TIMEOUT) {
                     log::info!("media UDP challenge timed out");
                     break;
@@ -347,7 +363,7 @@ async fn drive(
             DatagramEvent::Data(mut bytes) => {
                 let now = Instant::now();
                 match bytes.first().copied() {
-                    Some(1) if bytes.len() == PROBE_SIZE => {
+                    Some(1) if bytes.len() == PROBE_SIZE || (media_probe && bytes.len() == MEDIA_PROBE_SIZE) => {
                         bytes[0] = 2;
                         io.try_send(bytes);
                         challenge.received = true;
@@ -449,10 +465,40 @@ mod tests {
     }
 
     #[test]
+    fn relay_media_probes_require_opt_in_and_a_matching_echo_size() {
+        let mut path = DatagramPath::new(Some("127.0.0.1:51000".parse().unwrap()));
+        let mut request = crate::media::ViewerMedia::request();
+        path.request_relay_probes(&mut request, false);
+        assert!(!serde_json::to_value(&request).unwrap().as_object().unwrap().contains_key("mediaProbeV1"));
+        path.request_relay_probes(&mut request, true);
+        assert_eq!(serde_json::to_value(&request).unwrap()["mediaProbeV1"], true);
+        request.validate().unwrap();
+        let mut host = crate::media::HostMedia::default();
+        let [crate::media::HostMediaEvent::Send(offer)] = &host.control(&request, false).unwrap()[..] else { panic!("missing offer") };
+        assert_eq!(offer.media_probe_v1, Some(true));
+        assert_eq!(MEDIA_PROBE_SIZE, 1101);
+
+        let mut challenge = Challenge::default();
+        let mut replies = Vec::new();
+        let now = Instant::now();
+        for enabled in [true, true, true, false] {
+            challenge.ping(now, enabled, |mut packet| {
+                packet[0] = 2;
+                replies.push(packet);
+                true
+            });
+        }
+        assert_eq!(replies.iter().map(Vec::len).collect::<Vec<_>>(), [1024, 1101, 1024, 1024]);
+        assert_eq!(challenge.pong(&replies[1][..1024], now), None);
+        assert!(challenge.pong(&replies[1], now).is_some());
+        assert_eq!(challenge.pong(&replies[1], now), None);
+    }
+
+    #[test]
     fn both_directions_and_a_fresh_matching_nonce_are_required() {
         fn send_probe(challenge: &mut Challenge, at: Instant) -> Vec<u8> {
             let mut pong = None;
-            challenge.ping(at, |mut data| {
+            challenge.ping(at, false, |mut data| {
                 assert_eq!(data.len(), PROBE_SIZE);
                 assert_eq!(data[0], 1);
                 data[0] = 2;

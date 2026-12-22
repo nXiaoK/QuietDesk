@@ -249,6 +249,10 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         caps
     }
 
+    fn relayed_datagrams(&self) -> bool {
+        self.relay.is_some()
+    }
+
     fn datagram_authenticated(&mut self, secret: [u8; 32]) {
         if let Some(relay) = &self.relay {
             relay.enable_peer_assist(secret);

@@ -872,6 +872,10 @@ impl ViewerPlatform for BridgeViewerPlatform {
         })
     }
 
+    fn relayed_datagrams(&self) -> bool {
+        self.relay_bridge.is_some()
+    }
+
     fn datagram_authenticated(&mut self, secret: [u8; 32]) {
         if let Some(bridge) = &self.relay_bridge {
             bridge.enable_peer_assist(secret);

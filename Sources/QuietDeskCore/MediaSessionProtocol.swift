@@ -51,6 +51,8 @@ public struct MediaControl: Codable, Sendable {
     public let referenceRefreshV1: Bool?
     /// DTLS-exported records can cross the local relay bridge in memory.
     public let relayMediaV1: Bool?
+    /// Both sides can echo a full media-sized challenge in addition to the legacy size.
+    public let mediaProbeV1: Bool?
     /// Both endpoints must opt into predictive NV12 screen updates.
     public let scrollPatchV1: Bool?
     // Prepare only, after fastRecovery was negotiated: this transaction uses that shorter exchange.
@@ -72,7 +74,7 @@ public struct MediaControl: Codable, Sendable {
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil,
                 reliableInputV1: Bool? = nil, timedFragmentsV1: Bool? = nil, interleavedFECV1: Bool? = nil,
-                referenceRefreshV1: Bool? = nil, relayMediaV1: Bool? = nil) {
+                referenceRefreshV1: Bool? = nil, relayMediaV1: Bool? = nil, mediaProbeV1: Bool? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -94,6 +96,7 @@ public struct MediaControl: Codable, Sendable {
         self.fastRecovery = fastRecovery
         self.referenceRefreshV1 = referenceRefreshV1
         self.relayMediaV1 = relayMediaV1
+        self.mediaProbeV1 = mediaProbeV1
         self.scrollPatchV1 = scrollPatchV1
         self.fast = fast
         self.peerAssistV1 = peerAssistV1
@@ -120,6 +123,7 @@ public struct MediaControl: Codable, Sendable {
               fecFragmentLimit.map({ operation == .request && $0 > 0 }) ?? true,
               fastRecovery == nil || operation == .request || operation == .offer,
               relayMediaV1 == nil || operation == .request || operation == .offer,
+              mediaProbeV1 == nil || operation == .request || operation == .offer,
               referenceRefreshV1 == nil || operation == .request || operation == .offer,
               scrollPatchV1 == nil || operation == .request || operation == .offer,
               fast == nil || operation == .prepare,

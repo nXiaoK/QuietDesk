@@ -41,7 +41,9 @@ const KID: &str = "key1";
 const WAIT: Duration = Duration::from_secs(12);
 
 fn work_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/rust-relay-ticket")
+    std::env::var_os("QUIETDESK_RELAY_TEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../work/rust-relay-ticket"))
 }
 
 fn relay_program() -> &'static Path {
@@ -490,6 +492,99 @@ fn circuit_relay(directory: &FixtureDir, identity: &Identity, host: Uuid) -> (Re
         let credential = RelayCredential::AccessKey([0x42; 32]);
         (relay, endpoint, credential.clone(), credential)
     }
+}
+
+#[tokio::test]
+async fn viewer_udp_bridge_recovers_on_demand_after_offline_without_reopening_tcp() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let signer = PKey::generate_ed25519().unwrap();
+    let (_relay, endpoint) = start_relay(&directory, &identity, Some(&signer));
+    let host_id = Uuid::new_v4();
+    let host = Tickets::new(&signer, host_id, None);
+    let viewer = Tickets::new(&signer, Uuid::new_v4(), Some(host_id));
+    timeout(WAIT, async {
+        let mut cfg = viewer_config(endpoint.clone(), identity.pin(), viewer.credential.clone(), host_id);
+        cfg.peer_assist = RelayPeerAssistMode::On;
+        let bridge = RelayViewerBridge::start(cfg).await.unwrap();
+        let bridge_addr = (Ipv4Addr::LOCALHOST, bridge.local_port());
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        client.send_to(b"while offline", bridge_addr).await.unwrap();
+        while bridge.last_error().is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(UdpSocket::bind(bridge_addr).await.is_err(), "failed lease released the bridge's port");
+        let queries = viewer.count();
+        bridge.notify_network_changed();
+        sleep(Duration::from_millis(450)).await;
+        assert_eq!(queries, viewer.count(), "idle bridge requested another ticket");
+
+        let (listener, udp) = desktop_listeners().await;
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint,
+            credential: host.credential,
+            device_id: host_id,
+            owner_key: [22; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            trust: identity.pin(),
+            peer_assist: RelayPeerAssistMode::Automatic,
+            on_status: None,
+            on_peer_path: None,
+        });
+        while registration.status() != RelayHostStatus::Online {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let mut control = bridge.connect_tcp().await.unwrap();
+        let (mut desktop, _) = listener.accept().await.unwrap();
+        let queries = viewer.count();
+        let mut buf = [0; 64];
+        client.send_to(b"again", bridge_addr).await.unwrap();
+        let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"again");
+        udp.send_to(b"delivered", from).await.unwrap();
+        let (n, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"delivered");
+        assert_eq!(viewer.count(), queries + 1);
+        desktop.write_all(b"tcp").await.unwrap();
+        control.read_exact(&mut buf[..3]).await.unwrap();
+        assert_eq!(&buf[..3], b"tcp");
+        bridge.stop();
+        while UdpSocket::bind(bridge_addr).await.is_err() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        registration.stop();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_udp_ticket_stops_requests_even_when_the_network_changes() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let signer = PKey::generate_ed25519().unwrap();
+    let (_relay, endpoint) = start_relay(&directory, &identity, Some(&signer));
+    let target = Uuid::new_v4();
+    let viewer = Tickets::new(&signer, Uuid::new_v4(), Some(target));
+    timeout(WAIT, async {
+        let bridge = RelayViewerBridge::start_with_mux_hint(viewer_config(endpoint, identity.pin(), viewer.credential.clone(), target), true).await.unwrap();
+        viewer.use_next(NextTicket::WrongTarget);
+        let addr = (Ipv4Addr::LOCALHOST, bridge.local_port());
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        socket.send_to(b"first", addr).await.unwrap();
+        while bridge.last_error().is_none() {
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(bridge.last_error().as_deref(), Some("中继节点不支持或未接受账号票据"));
+        let queries = viewer.count();
+        bridge.notify_network_changed();
+        socket.send_to(b"again", addr).await.unwrap();
+        sleep(Duration::from_millis(550)).await;
+        assert_eq!(queries, viewer.count());
+        bridge.stop();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

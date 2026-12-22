@@ -28,7 +28,7 @@ PLIST
 fi
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" AppChecks/MediaSessionChecks.swift -o "$binary"
+    "${core_objects[@]}" AppChecks/MediaFixturePort.swift AppChecks/MediaSessionChecks.swift -o "$binary"
 if [[ "${1:-}" == --managed-idle-proof ]]; then
     QUIETDESK_IDLE_NATIVE_MEDIA="$binary" go -C server test -p 2 ./internal/server -run '^TestWebPasskeyDesktopReverification$' -count=1 -v
 else

@@ -35,28 +35,6 @@ func packet(_ seq: UInt32, idr: Bool, largeIDR: Bool = false, hevc: Bool = false
     return VideoPacket(sequence:seq,sps:idr ? Data([0x67,0x42,0x00,0x1f]):Data(),pps:idr ? Data([0x68,0xce,0x06]):Data(),
         avcc:avcc)
 }
-func reserveMediaPort() throws -> (socket: Int32, port: UInt16) {
-    for _ in 0..<20 {
-        let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard udp >= 0, tcp >= 0 else {
-            if udp >= 0 { close(udp) };if tcp >= 0 { close(tcp) }
-            throw Failure(message:"Could not create fixture port reservations")
-        }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let reserved = withUnsafeMutablePointer(to:&address) { pointer in
-            pointer.withMemoryRebound(to:sockaddr.self,capacity:1) { raw in
-                bind(udp,raw,length) == 0 && getsockname(udp,raw,&length) == 0 && bind(tcp,raw,length) == 0
-            }
-        }
-        close(tcp)
-        if reserved { return (udp,UInt16(bigEndian:address.sin_port)) }
-        close(udp)
-    }
-    throw Failure(message:"No paired TCP/UDP fixture port was available")
-}
 enum PrepareHookCheck { case unchecked, boundStream, fallback }
 enum RecoveryConfigurationCheck { case none, restart, unchanged, bitrate }
 func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
@@ -74,14 +52,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let pickerTraffic = Box<[MessageKind]>([])
     let key = try PairingKey.generate(), settings = StreamSettings(longestEdge:1920,framesPerSecond:60,megabits:12)
     let queue = DispatchQueue(label:"session.loopback-listener")
-    // A random TCP port can already belong to UDP. Reserve both protocols before choosing it.
-    let reservation = try reserveMediaPort()
-    var udpReservation = reservation.socket
-    defer { if udpReservation >= 0 { close(udpReservation) } }
-    let params = try MediaSecureTransport.tlsParameters(key:key,roles:MediaChannelRole.desktopRoles)
-    params.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:reservation.port)!)
-    let listener = try NWListener(using:params)
-    let listenReady = DispatchSemaphore(value:0), committed = DispatchSemaphore(value:0), dataDone = DispatchSemaphore(value:0), pathStable = DispatchSemaphore(value:0)
+    let committed = DispatchSemaphore(value:0), dataDone = DispatchSemaphore(value:0), pathStable = DispatchSemaphore(value:0)
     let deliverySampled = DispatchSemaphore(value:0)
     let backlogEngaged = DispatchSemaphore(value: 0), backlogReleased = DispatchSemaphore(value: 0)
     let backlogChanges = Box<[Bool]>([])
@@ -124,7 +95,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let stallNextFrame = Box(false), stallDatagrams = Box(0)
     let localStallFinished = DispatchSemaphore(value:0)
     func nextPacket(_ idr: Bool) -> VideoPacket { sequence.update{$0 += 1}; return packet(sequence.get(),idr:idr,largeIDR:largeIDR,hevc:hevc,largePredicted:schedulingStall) }
-    listener.newConnectionHandler = { connection in
+    let (listener, port) = try MediaFixturePort.desktop(key: key, queue: queue) { connection, port in
         let peer = Peer(connection:connection); peers.update{$0.append(peer)}
         peer.onClose={ reason in if !reason.contains("test") { errors.update{$0.append(reason)} } }
         peer.onReady = { [weak peer] in
@@ -143,7 +114,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 return
             }
             do {
-                let session = try MediaSession.host(control:peer,key:key,port:listener.port!.rawValue,settings:settings,relayRouting:deliveryHints,
+                let session = try MediaSession.host(control:peer,key:key,port:port.rawValue,settings:settings,relayRouting:deliveryHints,
                     applicationOnly: applicationOnly, hostAllowsSensitiveTraffic: managedIdle ? allowsManagedTraffic : nil)
                 hostControl.update{$0=peer}
                 hostSession.update{$0=session}
@@ -216,11 +187,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         }
         peer.start()
     }
-    listener.stateUpdateHandler={ if case .ready=$0 { listenReady.signal() } }
-    listener.start(queue:queue)
-    try wait(listenReady,"listener ready")
-    close(udpReservation);udpReservation = -1
-    let connection=NWConnection(host:"127.0.0.1",port:listener.port!,using:try MediaSecureTransport.tlsParameters(key:key,roles:[.control]))
+    let connection=NWConnection(host:"127.0.0.1",port:port,using:try MediaSecureTransport.tlsParameters(key:key,roles:[.control]))
     let client=Peer(connection:connection)
     client.onClose={ reason in errors.update{$0.append("control \(reason)")} }
     client.onReady={
@@ -244,7 +211,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
             return
         }
         do {
-            let session=try MediaSession.viewer(control:client,key:key,host:"127.0.0.1",port:listener.port!.rawValue,settings:settings,udpEnabled:udp,relayRouting:deliveryHints)
+            let session=try MediaSession.viewer(control:client,key:key,host:"127.0.0.1",port:port.rawValue,settings:settings,udpEnabled:udp,relayRouting:deliveryHints)
             if delayedDatagramBinding { session.initialDatagramPathReady = { bindingReady.get() } }
             session.acceptsScrollPatches = patchViewer
             viewerSession.update{$0=session}
@@ -966,6 +933,19 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     }
   }
   if !CommandLine.arguments.contains("--skip-network") {
+   run("A busy UDP port releases candidate listeners and keeps the incumbent") {
+       let bound = try MediaFixturePort.listen(queue: DispatchQueue(label: "checks.port-collision"),
+                                              parameters: { NWParameters.tcp }) { connection, _ in connection.cancel() }
+       defer { bound.listener.cancel(); bound.reservation.releaseUDP() }
+       var attempts = 0
+       var cancelled: [Int] = []
+       let result = try? MediaFixturePort.open(attempts: 2) {
+           attempts += 1
+           return (attempts, bound.port.rawValue)
+       } stop: { cancelled.append($0) }
+       try require(result == nil && cancelled == [1, 2], "UDP collision left a listener open or skipped a retry")
+       try require(bound.listener.port == bound.port, "The incumbent listener was disturbed")
+   }
    run("Late dial-back binding starts on TCP and commits verified UDP without reconnecting") {
        try exercise(udp: true, auxiliary: true, rejectFirst: false, reconfigure: false, delayedDatagramBinding: true)
    }
@@ -1017,16 +997,6 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("Authenticated UDP interactive fast lane delivers cursor positions and sequenced pointer moves with TCP fallback") {
        let key = try PairingKey.generate()
        let queue = DispatchQueue(label: "checks.interactive-fast-lane")
-       let reservation = try reserveMediaPort()
-       let port = reservation.port
-       var udpReservation = reservation.socket
-       defer { if udpReservation >= 0 { close(udpReservation) } }
-       let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
-       parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
-       let listener = try NWListener(using: parameters)
-       defer { listener.cancel() }
-       let listenReady = DispatchSemaphore(value: 0)
-       let listenError = Box<NWError?>(nil)
        let committed = DispatchSemaphore(value: 0)
        let cursorDone = DispatchSemaphore(value: 0)
        let inputDone = DispatchSemaphore(value: 0)
@@ -1039,7 +1009,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        let reliableKeys = Box<[UInt16]>([])
        let controlInputs = Box<Int>(0)
        let cursorID = UUID()
-       listener.newConnectionHandler = { incoming in
+       let (listener, port) = try MediaFixturePort.desktop(key: key, queue: queue) { incoming, port in
            let peer = Peer(connection: incoming)
            peers.update { $0.append(peer) }
            peer.onReady = {
@@ -1047,7 +1017,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                    hostBox.get()?.acceptAuxiliary(peer, role: role)
                    return
                }
-               guard let host = try? MediaSession.host(control: peer, key: key, port: port, settings: StreamSettings()) else { return }
+               guard let host = try? MediaSession.host(control: peer, key: key, port: port.rawValue, settings: StreamSettings()) else { return }
                hostBox.update { $0 = host }
                host.onPrepareRecovery = { $0(true) }
                host.onProduceRecoveryFrame = { host.sendVideo(packet(1, idr: true)) }
@@ -1065,25 +1035,11 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
            }
            peer.start()
        }
-       listener.stateUpdateHandler = { state in
-           switch state {
-           case .ready:
-               listenReady.signal()
-           case .failed(let error):
-               listenError.update { $0 = error }
-               listenReady.signal()
-           default:
-               break
-           }
-       }
-       listener.start(queue: queue)
-       try wait(listenReady, "Interactive listener ready")
-       if let error = listenError.get() { throw error }
-       close(udpReservation); udpReservation = -1
-       let client = Peer(connection: NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+       defer { listener.cancel() }
+       let client = Peer(connection: NWConnection(host: "127.0.0.1", port: port,
                                                   using: try MediaSecureTransport.tlsParameters(key: key, roles: [.control])))
        client.onReady = {
-           guard let viewer = try? MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: port,
+           guard let viewer = try? MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: port.rawValue,
                                                        settings: StreamSettings(), udpEnabled: true) else { return }
            viewerBox.update { $0 = viewer }
            viewer.onVideo = { _, complete in complete(true) }
@@ -1133,14 +1089,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("Negotiated dynamic BDP frame window and parity FEC scale with RTT and deliver multi-fragment frames over UDP") {
        let key = try PairingKey.generate()
        let queue = DispatchQueue(label: "checks.dynamic-window-fec")
-       let reservation = try reserveMediaPort()
-       var udpReservation = reservation.socket
-       defer { if udpReservation >= 0 { close(udpReservation) } }
-       let port = reservation.port
        let highFPS = StreamSettings(longestEdge: 2560, framesPerSecond: 120, megabits: 60)
-       let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
-                                     on: NWEndpoint.Port(rawValue: port)!)
-       let listenReady = DispatchSemaphore(value: 0)
        let committed = DispatchSemaphore(value: 0)
        let hostResumed = DispatchSemaphore(value: 0)
        let windowExpanded = DispatchSemaphore(value: 0)
@@ -1157,7 +1106,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        let peers = Box<[Peer]>([])
        let windows = Box<[Int]>([])
        let receivedFrames = Box<Int>(0)
-       listener.newConnectionHandler = { incoming in
+       let (listener, port) = try MediaFixturePort.desktop(key: key, queue: queue) { incoming, port in
            let peer = Peer(connection: incoming)
            peers.update { $0.append(peer) }
            peer.onReady = {
@@ -1165,7 +1114,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                    hostBox.get()?.acceptAuxiliary(peer, role: role)
                    return
                }
-               guard let host = try? MediaSession.host(control: peer, key: key, port: port, settings: highFPS) else { return }
+               guard let host = try? MediaSession.host(control: peer, key: key, port: port.rawValue, settings: highFPS) else { return }
                hostBox.update { $0 = host }
                host.onFrameSent = {
                    if framesSent.modify({ $0 += 1; return $0 }) == 17 { tailQueued.signal() }
@@ -1187,14 +1136,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
            }
            peer.start()
        }
-       listener.stateUpdateHandler = { if case .ready = $0 { listenReady.signal() } }
-       listener.start(queue: queue)
-       try wait(listenReady, "Dynamic window listener ready")
-       close(udpReservation); udpReservation = -1
-       let client = Peer(connection: NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+       let client = Peer(connection: NWConnection(host: "127.0.0.1", port: port,
                                                   using: try MediaSecureTransport.tlsParameters(key: key, roles: [.control])))
        client.onReady = {
-           guard let viewer = try? MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: port,
+           guard let viewer = try? MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: port.rawValue,
                                                        settings: highFPS, udpEnabled: true) else { return }
            viewerBox.update { $0 = viewer }
            viewer.onVideo = { frame, complete in
@@ -1255,13 +1200,6 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        func runEarlyPrepareCase(sendPong: Bool) throws {
            let key = try PairingKey.generate()
            let queue = DispatchQueue(label: "checks.early-udp-prepare")
-           let reservation = try reserveMediaPort()
-           var udpReservation = reservation.socket
-           defer { if udpReservation >= 0 { close(udpReservation) } }
-           let port = reservation.port
-           let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
-                                         on: NWEndpoint.Port(rawValue: port)!)
-           let listenReady = DispatchSemaphore(value: 0)
            let offerReceived = DispatchSemaphore(value: 0)
            let hostPingSeen = DispatchSemaphore(value: 0)
            let transactionSettled = DispatchSemaphore(value: 0)
@@ -1272,11 +1210,11 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
            let preparedCount = Box(0)
            let outcomeBox = Box<MediaControl.Operation?>(nil)
            let txID = UUID()
-           listener.newConnectionHandler = { incoming in
+           let (listener, port) = try MediaFixturePort.desktop(key: key, queue: queue) { incoming, port in
                let peer = Peer(connection: incoming)
                peers.update { $0.append(peer) }
                peer.onReady = {
-                   guard let host = try? MediaSession.host(control: peer, key: key, port: port, settings: StreamSettings()) else { return }
+                   guard let host = try? MediaSession.host(control: peer, key: key, port: port.rawValue, settings: StreamSettings()) else { return }
                    hostBox.update { $0 = host }
                    host.onPrepareRecovery = { complete in
                        preparedCount.update { $0 += 1 }
@@ -1287,11 +1225,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                }
                peer.start()
            }
-           listener.stateUpdateHandler = { if case .ready = $0 { listenReady.signal() } }
-           listener.start(queue: queue)
-           try wait(listenReady, "Early UDP prepare listener ready")
-           close(udpReservation); udpReservation = -1
-           let client = Peer(connection: NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+           let client = Peer(connection: NWConnection(host: "127.0.0.1", port: port,
                                                       using: try MediaSecureTransport.tlsParameters(key: key, roles: [.control])))
            client.onMessageHandled = { message, resume in
                if message.kind == .mediaControl, let control = try? MediaControl.read(message.payload) {
@@ -1321,7 +1255,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
            guard let offer = offerBox.get(), let sessionID = offer.sessionID, let datagramKey = offer.datagramKey else {
                throw Failure(message: "Offer lacked session credentials")
            }
-           let dtlsConn = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!,
+           let dtlsConn = NWConnection(host: "127.0.0.1", port: port,
                                        using: try MediaSecureTransport.dtlsParameters(sessionKey: datagramKey,
                                                                                       identity: Data(sessionID.uuidString.utf8)))
            let datagramPeer = try BoundedDatagramPeer(connection: dtlsConn,

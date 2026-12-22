@@ -49,7 +49,7 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     "${core_objects[@]}" Sources/QuietDesk/Capture.swift Sources/QuietDesk/OrganizationWatermark.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift \
     Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/EmbeddedTailnet.swift \
     AppChecks/RelayOpaqueProxy.swift AppChecks/WireRegistryChecks.swift AppChecks/DesktopTransitionInterop.swift \
-    AppChecks/WindowsInteropChecks.swift -o "$build_directory/WindowsInteropChecks"
+    AppChecks/MediaFixturePort.swift AppChecks/WindowsInteropChecks.swift -o "$build_directory/WindowsInteropChecks"
 fixture_directory="$(mktemp -d "$check_root/fixture.XXXXXX")"
 trap 'rm -rf "$fixture_directory"' EXIT
 if [[ "${1:-}" == "--idconnect-only" ]]; then

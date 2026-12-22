@@ -51,69 +51,10 @@ private struct Impairment {
     var firstCopyLoss: (sizes: Range<Int>, promptWithin: TimeInterval)?
 }
 
-private func reservePort() throws -> (descriptor: Int32, port: NWEndpoint.Port) {
-    for _ in 0..<20 {
-        let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard udp >= 0, tcp >= 0 else {
-            if udp >= 0 { close(udp) }; if tcp >= 0 { close(tcp) }
-            throw ImpairmentFailure(description: "Could not create fixture port reservations")
-        }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr.s_addr = inet_addr("127.0.0.1")
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let reserved = withUnsafeMutablePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
-                bind(udp, raw, length) == 0 && getsockname(udp, raw, &length) == 0 && bind(tcp, raw, length) == 0
-            }
-        }
-        close(tcp)
-        if reserved, let port = NWEndpoint.Port(rawValue: UInt16(bigEndian: address.sin_port)) { return (udp, port) }
-        close(udp)
-    }
-    throw ImpairmentFailure(description: "No paired TCP/UDP fixture port was available")
-}
-
 private func plainTCP() -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.noDelay = true
     return NWParameters(tls: nil, tcp: tcp)
-}
-
-private func waitUntilListening(_ listener: NWListener, queue: DispatchQueue) -> Bool {
-    let settled = DispatchSemaphore(value: 0), ready = Shared(false)
-    listener.stateUpdateHandler = { state in
-        switch state {
-        case .ready: ready.update { $0 = true }; settled.signal()
-        case .failed, .cancelled: settled.signal()
-        default: break
-        }
-    }
-    listener.start(queue: queue)
-    let listening = settled.wait(timeout: .now() + 5) == .success && ready.get()
-    listener.stateUpdateHandler = nil
-    if !listening { listener.cancel() }
-    return listening
-}
-
-// Network.framework can refuse a loopback number that raw sockets just bound, for instance while many
-// outbound connections hold it. Move to a fresh TCP/UDP pair instead of failing the scenario; the
-// returned descriptor keeps the UDP number reserved until the caller closes it.
-private func listenOnFreePair(queue: DispatchQueue, parameters: () throws -> NWParameters,
-                              accept: @escaping (NWConnection, NWEndpoint.Port) -> Void)
-    throws -> (listener: NWListener, port: NWEndpoint.Port, udpReservation: Int32) {
-    for _ in 0..<40 {
-        let reservation = try reservePort()
-        let configured = try parameters()
-        configured.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: reservation.port)
-        let listener = try NWListener(using: configured)
-        let port = reservation.port
-        listener.newConnectionHandler = { accept($0, port) }
-        if waitUntilListening(listener, queue: queue) { return (listener, port, reservation.descriptor) }
-        close(reservation.descriptor)
-    }
-    throw FixtureUnavailable(description: "No loopback TCP/UDP port pair could be bound")
 }
 
 // Forwards TLS and DTLS ciphertext between the viewer and the host. Each UDP direction applies
@@ -161,19 +102,24 @@ private final class ImpairmentProxy: @unchecked Sendable {
 
     func start() throws -> NWEndpoint.Port {
         for _ in 0..<10 {
-            let bound = try listenOnFreePair(queue: queue, parameters: plainTCP) { [weak self] connection, _ in
+            let bound = try MediaFixturePort.listen(queue: queue, timeout: .seconds(5), attempts: 40, parameters: plainTCP) { [weak self] connection, _ in
                 self?.relayTCP(connection)
             }
-            close(bound.udpReservation)
             let udpParameters = NWParameters.udp
             udpParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: bound.port)
-            let udp = try NWListener(using: udpParameters)
-            udp.newConnectionHandler = { [weak self] in self?.relayUDP($0) }
-            if waitUntilListening(udp, queue: queue) {
+            do {
+                let udp = try NWListener(using: udpParameters)
+                udp.newConnectionHandler = { [weak self] in self?.relayUDP($0) }
+                bound.reservation.releaseUDP()
+                try MediaFixturePort.start(udp, on: queue, timeout: .seconds(5))
                 queue.sync { listeners = [bound.listener, udp] }
                 return bound.port
+            } catch NWError.posix(.EADDRINUSE) {
+                bound.listener.cancel()
+            } catch {
+                bound.listener.cancel()
+                throw error
             }
-            bound.listener.cancel()
         }
         throw FixtureUnavailable(description: "Impairment proxy could not bind a TCP/UDP port pair")
     }
@@ -500,7 +446,7 @@ private func play(_ scenario: Scenario) throws -> Outcome {
         source.resume()
     }
 
-    let bound = try listenOnFreePair(queue: DispatchQueue(label: "checks.media-impairment.host"), parameters: {
+    let bound = try MediaFixturePort.listen(queue: DispatchQueue(label: "checks.media-impairment.host"), timeout: .seconds(5), attempts: 40, parameters: {
         try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     }) { connection, port in
         let peer = Peer(connection: connection)
@@ -558,7 +504,7 @@ private func play(_ scenario: Scenario) throws -> Outcome {
         peer.start()
     }
     let listener = bound.listener, hostPort = bound.port
-    close(bound.udpReservation)
+    bound.reservation.releaseUDP()
     let proxy = ImpairmentProxy(hostPort: hostPort, seed: scenario.seed)
     let proxyPort = try proxy.start()
     let client = Peer(connection: NWConnection(host: "127.0.0.1", port: proxyPort,

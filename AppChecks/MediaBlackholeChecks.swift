@@ -23,44 +23,6 @@ private func waitBlackhole(_ semaphore: DispatchSemaphore, _ message: @autoclosu
     if semaphore.wait(timeout: .now() + seconds) != .success { throw BlackholeCheckFailure(description: message()) }
 }
 
-private final class BlackholePortReservation {
-    let port: NWEndpoint.Port
-    private var descriptor: Int32
-
-    init() throws {
-        for _ in 0..<20 {
-            let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP), tcp = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-            guard udp >= 0, tcp >= 0 else {
-                if udp >= 0 { close(udp) }; if tcp >= 0 { close(tcp) }
-                throw BlackholeCheckFailure(description: "Could not create fixture port reservations")
-            }
-            var address = sockaddr_in()
-            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            address.sin_family = sa_family_t(AF_INET)
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let reserved = withUnsafeMutablePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { raw in
-                    bind(udp, raw, length) == 0 && getsockname(udp, raw, &length) == 0 && bind(tcp, raw, length) == 0
-                }
-            }
-            close(tcp)
-            if reserved {
-                descriptor = udp
-                port = NWEndpoint.Port(rawValue: UInt16(bigEndian: address.sin_port))!
-                return
-            }
-            close(udp)
-        }
-        throw BlackholeCheckFailure(description: "No paired TCP/UDP fixture port was available")
-    }
-
-    func release() {
-        if descriptor >= 0 { close(descriptor); descriptor = -1 }
-    }
-
-    deinit { release() }
-}
-
 private func blackholeTCPParameters() -> NWParameters {
     let tcp = NWProtocolTCP.Options()
     tcp.noDelay = true
@@ -292,38 +254,18 @@ private final class LoopbackMediaBlackhole {
     }
 
     func start() throws -> NWEndpoint.Port {
-        let tcpReady = DispatchSemaphore(value: 0)
-        let tcpIsReady = BlackholeBox(false)
-        let reservation = try BlackholePortReservation()
-        let tcpParameters = blackholeTCPParameters()
-        tcpParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: reservation.port)
-        let tcp = try NWListener(using: tcpParameters)
-        tcp.newConnectionHandler = { [weak self] connection in self?.acceptTCP(connection) }
-        tcp.stateUpdateHandler = { state in
-            if case .ready = state { tcpIsReady.update { $0 = true }; tcpReady.signal() }
-            if case .failed = state { tcpReady.signal() }
+        let bound = try MediaFixturePort.listen(queue: tcpQueue, parameters: blackholeTCPParameters) { [weak self] connection, _ in
+            self?.acceptTCP(connection)
         }
-        tcpListener = tcp
-        tcp.start(queue: tcpQueue)
-        try waitBlackhole(tcpReady, "Transparent TCP proxy did not bind loopback")
-        guard tcpIsReady.get(), let proxyPort = tcp.port else { throw BlackholeCheckFailure(description: "Transparent TCP proxy failed") }
-
-        let udpReady = DispatchSemaphore(value: 0)
-        let udpIsReady = BlackholeBox(false)
-        let udpParameters = NWParameters.udp
-        udpParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: proxyPort)
-        reservation.release()
-        let udp = try NWListener(using: udpParameters)
+        tcpListener = bound.listener
+        let parameters = NWParameters.udp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: bound.port)
+        let udp = try NWListener(using: parameters)
         udp.newConnectionHandler = { [weak self] connection in self?.acceptUDP(connection) }
-        udp.stateUpdateHandler = { state in
-            if case .ready = state { udpIsReady.update { $0 = true }; udpReady.signal() }
-            if case .failed = state { udpReady.signal() }
-        }
         udpListener = udp
-        udp.start(queue: queue)
-        try waitBlackhole(udpReady, "Transparent UDP proxy did not bind the TCP proxy port")
-        try requireBlackhole(udpIsReady.get(), "Transparent UDP proxy failed")
-        return proxyPort
+        bound.reservation.releaseUDP()
+        try MediaFixturePort.start(udp, on: queue, timeout: .seconds(8))
+        return bound.port
     }
 
     func snapshot() -> Statistics { queue.sync { statistics } }
@@ -459,11 +401,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
     let diagnostics = PerformanceDiagnostics(enabled: true)
     let hostQueue = DispatchQueue(label: "checks.media-blackhole.host", qos: .userInteractive)
-    let reservation = try BlackholePortReservation()
-    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
-    parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: reservation.port)
-    let listener = try NWListener(using: parameters)
-    let listenerReady = DispatchSemaphore(value: 0), committedTCP = DispatchSemaphore(value: 0)
+    let committedTCP = DispatchSemaphore(value: 0)
     let predictedFrame = DispatchSemaphore(value: 0), controlPong = DispatchSemaphore(value: 0)
     let hostSession = BlackholeBox<MediaSession?>(nil), viewerSession = BlackholeBox<MediaSession?>(nil)
     let hostPeers = BlackholeBox<[Peer]>([]), errors = BlackholeBox<[String]>([]), states = BlackholeBox<[String]>([])
@@ -517,7 +455,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
         return packet(sequence.get(), idr: idr)
     }
 
-    listener.newConnectionHandler = { connection in
+    let (listener, hostPort) = try MediaFixturePort.desktop(key: key, queue: hostQueue) { connection, port in
         guard hostPeers.get().count < 8 else { recordError("Fixture host connection bound exceeded"); connection.cancel(); return }
         let peer = Peer(connection: connection, heartbeatInterval: 0.25)
         hostPeers.update { $0.append(peer) }
@@ -531,7 +469,6 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                 return
             }
             do {
-                guard let port = listener.port else { throw BlackholeCheckFailure(description: "Host port disappeared") }
                 let media = try MediaSession.host(control: peer, key: key, port: port.rawValue, settings: settings, relayRouting: wholeFrameLoss)
                 hostSession.update { $0 = media }
                 if referenceRefresh {
@@ -574,11 +511,6 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
         }
         peer.start()
     }
-    listener.stateUpdateHandler = { if case .ready = $0 { listenerReady.signal() } }
-    listener.start(queue: hostQueue)
-    try waitBlackhole(listenerReady, "Host TLS listener did not bind loopback")
-    guard let hostPort = listener.port else { throw BlackholeCheckFailure(description: "Host TLS port is missing") }
-    reservation.release()
     let proxy = LoopbackMediaBlackhole(hostPort: hostPort, blockAllUDP: blockAllUDP, probeDelay: probeDelay)
     defer {
         teardown.update { $0 = true }

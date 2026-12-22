@@ -200,72 +200,6 @@ private enum CheckFEC: String, CaseIterable {
     case legacy, xor, block
 }
 
-// Let the real TCP listener claim its port first. A successful test bind
-// followed by close() leaves a gap in which another connection can take it.
-private final class InteropMediaPort {
-    private let descriptor: Shared<Int32?>
-
-    private init?(reserving port: UInt16) throws {
-        let udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard udp >= 0 else { throw Failure("Could not reserve the fixture's UDP socket") }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = port.bigEndian
-        let result = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(udp, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
-        }
-        if result != 0 {
-            let error = errno
-            close(udp)
-            if error == EADDRINUSE { return nil }
-            throw Failure("Could not reserve UDP port \(port) (\(error))")
-        }
-        descriptor = Shared(udp)
-    }
-
-    static func open<T>(reserveUDP: Bool = true, start: () throws -> (T, UInt16), stop: (T) -> Void) throws -> (T, UInt16, InteropMediaPort?) {
-        for _ in 0..<20 {
-            let (tcp, port) = try start()
-            guard reserveUDP else { return (tcp, port, nil) }
-            do {
-                if let udp = try InteropMediaPort(reserving: port) { return (tcp, port, udp) }
-            } catch {
-                stop(tcp)
-                throw error
-            }
-            stop(tcp)
-        }
-        throw Failure("No paired TCP/UDP fixture port available")
-    }
-
-    static func start(_ listener: NWListener, on queue: DispatchQueue, timeout: DispatchTimeInterval) throws -> UInt16 {
-        let ready = DispatchSemaphore(value: 0)
-        let failed = Shared<NWError?>(nil)
-        listener.stateUpdateHandler = { state in
-            switch state {
-            case .ready: ready.signal()
-            case .failed(let error): failed.update { $0 = error }; ready.signal()
-            default: break
-            }
-        }
-        listener.start(queue: queue)
-        guard ready.wait(timeout: .now() + timeout) == .success, failed.get() == nil, let actual = listener.port?.rawValue else {
-            listener.cancel()
-            throw Failure("The loopback listener did not start: \(failed.get()?.localizedDescription ?? "timeout")")
-        }
-        return actual
-    }
-
-    func releaseUDP() {
-        descriptor.update { fd in
-            if let socket = fd { close(socket); fd = nil }
-        }
-    }
-
-    deinit { releaseUDP() }
-}
-
 /// Forwards loopback ciphertext. Halting only its UDP half leaves the bound TCP roles available.
 private final class InteropMediaRoute: @unchecked Sendable {
     enum FragmentLoss {
@@ -291,7 +225,7 @@ private final class InteropMediaRoute: @unchecked Sendable {
         self.pongDelay = pongDelay
         forwarding = forwardUDP
         guard let upstream = NWEndpoint.Port(rawValue: target) else { throw Failure("Invalid fixture port") }
-        let (proxy, port, reservation) = try InteropMediaPort.open {
+        let (proxy, port, reservation) = try MediaFixturePort.open {
             let proxy = try RelayOpaqueProxy(target: target)
             let ready = DispatchSemaphore(value: 0)
             proxy.onReady = { ready.signal() }
@@ -319,7 +253,7 @@ private final class InteropMediaRoute: @unchecked Sendable {
             self.receive(from: outgoing, to: incoming, video: true)
         }
         reservation?.releaseUDP()
-        do { _ = try InteropMediaPort.start(udp, on: queue, timeout: .seconds(5)) }
+        do { try MediaFixturePort.start(udp, on: queue, timeout: .seconds(5)) }
         catch { stop(); throw error }
     }
 
@@ -1418,7 +1352,7 @@ private final class MacHost: @unchecked Sendable {
     private let advertiseMedia: Bool
     private let advertiseCapabilities: Bool
     private let fec: CheckFEC?
-    private let mediaPort: InteropMediaPort?
+    private let mediaPort: MediaFixturePort?
     private let legacyMedia: Bool
     private let cursorImage: CursorImage?
     private let initialCursorNegotiation: Bool
@@ -1492,7 +1426,7 @@ private final class MacHost: @unchecked Sendable {
             inputSources: sources, capsLockState: { false }, pointerLocation: { state.get().pointer })
         // Reconnect cases must retain their explicit port, even on failure.
         let accept = Shared<((NWConnection) -> Void)?>(nil)
-        let (server, boundPort, reservation) = try InteropMediaPort.open(reserveUDP: advertiseMedia && port == .any) {
+        let (server, boundPort, reservation) = try MediaFixturePort.open(reserveUDP: advertiseMedia && port == .any) {
             let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
             parameters.allowLocalEndpointReuse = true
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
@@ -1501,7 +1435,7 @@ private final class MacHost: @unchecked Sendable {
                 guard let receive = accept.get() else { connection.cancel(); return }
                 receive(connection)
             }
-            return (listener, try InteropMediaPort.start(listener, on: DispatchQueue(label: "interop.listener"), timeout: .seconds(10)))
+            return (listener, try MediaFixturePort.start(listener, on: DispatchQueue(label: "interop.listener"), timeout: .seconds(10)))
         } stop: { $0.cancel() }
         listener = server
         mediaPort = reservation

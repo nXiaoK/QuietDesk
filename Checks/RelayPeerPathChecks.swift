@@ -846,6 +846,21 @@ func runRelayPeerPathChecks() {
         for _ in 0..<20 { _ = network.sendVideo(Data([23])); network.run(for: 0.1) }
         try check(network.bothDirect && network.sendVideo(Data([23])),
                   "The viewer reported a direct path while the host sent video through the relay: \(network.viewer.agent.state) \(network.host.agent.state)")
+        network.run(for: 10)
+        try check(network.bothDirect, "Old keepalive losses retired a recovered path: \(network.viewer.states)")
+    }
+    run("Automatic selection returns to the relay on recurring direct probe loss") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.announce(); network.run(for: 2)
+        try check(network.bothDirect, "Direct path did not establish")
+        for _ in 0..<12 {
+            network.dropViewerToHost = true
+            network.run(for: 0.3)
+            network.dropViewerToHost = false
+            network.run(for: 0.7)
+        }
+        try check(network.viewer.agent.state == .relayFaster && network.host.agent.selected == nil,
+                  "Recurring probe loss was ignored: \(network.viewer.states)")
     }
     run("Dual-stack relay matches observed IPv6 ports separately from interface candidates") {
         let target = RelayPeerAddress(host: "2001:db8::4", port: 3021)

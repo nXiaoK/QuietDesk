@@ -649,10 +649,14 @@ public final class RelayPeerAgent {
         let probeLossy = directSamples.count >= 10 && relaySamples.count >= 5 && directLoss >= 0.1 && directLoss > relayLoss + 0.05
         let mediaLoss = mediaLossSample.flatMap { now - $0.at <= 3 ? $0.loss : nil } ?? 0
         let mediaLossy = relaySamples.count >= 5 && mediaLoss >= 0.08 && mediaLoss > relayLoss + 0.05
-        guard Self.slower(direct, than: relay) || probeLossy || mediaLossy else { degradedSince = nil; return false }
+        let slow = Self.slower(direct, than: relay)
+        guard slow || probeLossy || mediaLossy else { degradedSince = nil; return false }
         let since = degradedSince ?? now
         degradedSince = since
-        return now - since >= timing.degradedFor
+        guard now - since >= timing.degradedFor else { return false }
+        // Keep the full comparison window for recurring bursts. A single
+        // old burst cannot retire a path with ten healthy keepalives.
+        return slow || mediaLossy || directSamples.suffix(10).contains(false)
     }
 
     private func probeRelay(_ now: TimeInterval) -> [Action] {

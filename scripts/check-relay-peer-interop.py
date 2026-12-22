@@ -46,11 +46,15 @@ def simulate(pair, scenario):
     incoming = [[], []]
     expected = scenario not in ("viewer-off", "host-off", "blocked")
     first = [0, 500 if scenario == "late-host" else 0]
-    before = after = dropped = suppressed = 0
+    before = after = dropped = suppressed = replies = 0
+    stays_direct = expected and scenario != "recurring-loss"
     # Failure detected by the viewer uses a 30 s hold-down without a new candidate.
-    stable_at = {"host-gap": 36000, "legacy-gap": 40000}.get(scenario, 6000)
+    stable_at = {"host-gap": 36000, "legacy-gap": 40000, "recurring-loss": 20000}.get(scenario, 6000)
     try:
-        for ms in range(0, stable_at + 3000, 50):
+        # An isolated outage can still bias the loss history several seconds
+        # after re-nomination. Watch past the full five-second downgrade timer.
+        tail = 10000 if scenario.startswith("gap-") else 3000
+        for ms in range(0, stable_at + tail, 50):
             reconnect = scenario == "reconnect" and ms == 3000
             if not peers or reconnect:
                 while peers:
@@ -75,8 +79,8 @@ def simulate(pair, scenario):
                     raise AssertionError(f"unavailable path selected at {ms} ms")
                 if scenario == "legacy-gap" and ms == 7000 and selected:
                     raise AssertionError(f"side {side} retained a stale nomination")
-                if expected and ms >= stable_at and selected != ports[other]:
-                    raise AssertionError(f"side {side} did not recover the current binding at {ms} ms")
+                if ms >= stable_at and selected != (ports[other] if stays_direct else 0):
+                    raise AssertionError(f"side {side} selected the wrong path at {ms} ms")
                 if 1500 <= ms < 3000:
                     before += frames
                 if ms >= stable_at:
@@ -95,6 +99,12 @@ def simulate(pair, scenario):
                         if side == 1 and scenario == "host-gap" and 3000 <= ms < 4050:
                             dropped += 1
                             continue
+                        if side == 1 and scenario == "recurring-loss" and ms >= 3000 and base64.b64decode(payload, validate=True)[5] == 2:
+                            # Drop bursts of CheckAck, keeping video and nominations live.
+                            replies += 1
+                            if (replies - 1) % 18 < 5:
+                                dropped += 1
+                                continue
                         if side == 0 and scenario == "legacy-gap" and ms >= 3000:
                             # Legacy viewers kept checking, but never repeated a confirmed
                             # nomination (QDP1 kind 3). Allow nominations in the next round.
@@ -113,15 +123,18 @@ def simulate(pair, scenario):
             raise AssertionError("loss injection missed every packet")
         if scenario == "legacy-gap" and not (dropped and suppressed):
             raise AssertionError("did not exercise both the outage and missing re-nomination")
-        if (before, after) != ((30, 60) if expected else (0, 0)):
-            raise AssertionError(f"wrong direct payload counts {before}/30 and {after}/60")
+        if scenario == "recurring-loss" and dropped <= 5:
+            raise AssertionError("did not exercise a second loss burst")
+        counts = (30 if expected else 0, tail // 50 if stays_direct else 0)
+        if (before, after) != counts:
+            raise AssertionError(f"wrong direct payload counts {before}, {after} (expected {counts})")
     finally:
         for peer in peers:
             stop(peer)
 
 
 def main(swift, rust):
-    cases = ("normal", "first-loss", "late-host", "gap-850", "gap-1050",
+    cases = ("normal", "first-loss", "late-host", "gap-850", "gap-1050", "recurring-loss",
              "host-gap", "legacy-gap", "rebind", "reconnect", "duplicates", "blocked", "viewer-off", "host-off")
     binaries = {"Swift": swift, "Rust": rust}
     for viewer, host in itertools.product(binaries, repeat=2):

@@ -102,11 +102,14 @@ impl PathQuality {
         };
         let loss = self.direct.loss();
         let lossy = self.direct.samples.len() >= 10 && self.relay.samples.len() >= 5 && loss >= 0.1 && loss > self.relay.loss() + 0.05;
-        if !(slower(direct, relay) || lossy) {
+        let slow = slower(direct, relay);
+        if !(slow || lossy) {
             self.degraded_since = None;
             return false;
         }
-        now - *self.degraded_since.get_or_insert(now) >= 5.0
+        // Preserve the long window for recurring bursts, but require a
+        // recent miss before downgrading on packet loss alone.
+        now - *self.degraded_since.get_or_insert(now) >= 5.0 && (slow || self.direct.samples.iter().rev().take(10).any(|ok| !ok))
     }
 }
 
@@ -184,6 +187,17 @@ mod tests {
         assert_eq!(relayed.len(), 1);
         assert_eq!(relayed[0].0, QdpKind::Check);
         assert_eq!(relayed[0].1.len(), 8);
+    }
+
+    #[test]
+    fn recovered_keepalives_do_not_turn_an_isolated_outage_into_sustained_loss() {
+        let mut quality = super::PathQuality::default();
+        for i in 0..32 {
+            let now = f64::from(i) * 0.25;
+            quality.record(false, Some(0.08), now);
+            quality.record(true, (!(6..10).contains(&i)).then_some(0.03), now);
+            assert!(!quality.degraded(now), "healthy direct probe {i} triggered a downgrade");
+        }
     }
 
     #[test]

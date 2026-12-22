@@ -780,11 +780,43 @@ fn remember_mux_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
 
 type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
 
+// One viewer owns one active datagram lease. Its 50 ms peer tick publishes
+// fresh proof and consumes requests without blocking the media event loop.
+#[derive(Default)]
+enum RecoveryState {
+    #[default]
+    Idle,
+    Ready(Instant),
+    Requested(Instant),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MediaRecovery(Arc<Mutex<RecoveryState>>);
+
+impl MediaRecovery {
+    pub(crate) fn request(&self, now: Instant) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, RecoveryState::Ready(at) if now.saturating_duration_since(at) < Duration::from_millis(150)) {
+            *state = RecoveryState::Requested(now);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn poll(&self, now: Instant, eligible: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        let release = eligible && matches!(*state, RecoveryState::Requested(at) if now.saturating_duration_since(at) < Duration::from_millis(150));
+        *state = if eligible && !release { RecoveryState::Ready(now) } else { RecoveryState::Idle };
+        release
+    }
+}
+
 /// The sessions one viewer bridge or host registration shares among its requests. Bulk circuits get a
 /// session of their own so their loss recovery cannot stall signaling and control.
 #[derive(Clone, Default)]
 struct RelayLink {
     peer_monitor: diagnostics::Monitor,
+    media_recovery: MediaRecovery,
     session: RelaySession,
     bulk: RelaySession,
 }
@@ -792,7 +824,7 @@ struct RelayLink {
 impl RelayLink {
     /// The same link with requests placed on its bulk session.
     fn bulk(&self) -> Self {
-        Self { session: self.bulk.clone(), bulk: self.bulk.clone(), peer_monitor: self.peer_monitor.clone() }
+        Self { session: self.bulk.clone(), ..self.clone() }
     }
 
     async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {

@@ -205,6 +205,7 @@ impl RelayPeerAgent {
         }
         match self.phase {
             PeerPhase::Direct { .. } => return Vec::new(),
+            PeerPhase::Idle { next_s: Some(until) } if self.state == RelayPeerPathState::Relay && now_s < until => return Vec::new(),
             PeerPhase::Checking { started_s, first_ok_s } if !self.remotes.is_empty() => {
                 let retained = self.remotes.iter().any(|r| r.rtt_s.is_some());
                 self.phase = PeerPhase::Checking { started_s, first_ok_s: first_ok_s.filter(|_| retained) };
@@ -232,6 +233,22 @@ impl RelayPeerAgent {
         }
         let pkt = self.seal(QdpKind::Data, payload, false)?;
         Some((pkt, target))
+    }
+
+    pub(super) fn can_release_video(&self, now_s: f64) -> bool {
+        self.side == 0 && self.selected.is_some() && matches!(self.phase, PeerPhase::Direct { .. }) && self.quality.recent_relay(now_s).is_some()
+    }
+
+    pub(super) fn direct_media_failed(&mut self, now_s: f64) -> Vec<PeerAction> {
+        if !self.can_release_video(now_s) {
+            return Vec::new();
+        }
+        let selected = self.selected.take();
+        let mut actions = self.release_notice(selected);
+        self.pending.clear();
+        self.phase = PeerPhase::Idle { next_s: Some(now_s + 60.0) };
+        actions.extend(self.set_state(RelayPeerPathState::Relay));
+        actions
     }
 
     pub fn direct_send_failed(&mut self, now_s: f64) -> Vec<PeerAction> {

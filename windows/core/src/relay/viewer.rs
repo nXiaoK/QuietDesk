@@ -244,6 +244,10 @@ impl RelayViewerBridge {
         self.authorize(secret.into());
     }
 
+    pub(crate) fn media_recovery(&self) -> super::MediaRecovery {
+        self.link.media_recovery.clone()
+    }
+
     pub(crate) fn authorize(&self, grant: PeerGrant) {
         let _ = self.signal_tx.send(LeaseSignal::EnableAssist(grant));
     }
@@ -343,6 +347,7 @@ async fn serve_viewer_udp(
     let mut backoff_ms = 250;
     loop {
         state.received = false;
+        link.media_recovery.poll(tokio::time::Instant::now(), false);
         let Err(error) = run_viewer_udp_lease(local_udp, cfg, link, &mut signals, &mut state).await else { return };
         *last_error.lock().unwrap() = Some(error.to_string());
         if let Some(callback) = &cfg.on_peer_path {
@@ -493,7 +498,10 @@ async fn run_viewer_udp_lease(
                 write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await?;
             }
             _ = tokio::time::sleep_until(lease.announce_at) => lease.announce().await,
-            _ = peer_tick.tick(), if lease.checking_peers() => lease.tick().await,
+            _ = peer_tick.tick(), if lease.checking_peers() => {
+                lease.tick().await;
+                lease.check_media_recovery(&link.media_recovery).await;
+            }
         }
     }
     Ok(())

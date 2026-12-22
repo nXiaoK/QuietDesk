@@ -231,6 +231,16 @@ impl DatagramLease {
         }
     }
 
+    pub async fn check_media_recovery(&mut self, recovery: &super::MediaRecovery) {
+        if let Some(agent) = &mut self.agent {
+            let now = self.started.elapsed().as_secs_f64();
+            if recovery.poll(Instant::now(), agent.can_release_video(now)) {
+                let actions = agent.direct_media_failed(now);
+                self.dispatch(actions).await;
+            }
+        }
+    }
+
     async fn dispatch(&mut self, actions: Vec<PeerAction>) {
         for action in actions {
             match action {

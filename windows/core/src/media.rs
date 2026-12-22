@@ -1167,6 +1167,7 @@ impl ViewerMediaEvent {
 #[derive(Default)]
 pub struct ViewerMedia {
     progress: Progress,
+    pub(crate) relay_recovery: Option<crate::relay::MediaRecovery>,
     relay_probe: bool,
     udp_trials: UdpTrials,
     datagram_interactive: bool,
@@ -1339,12 +1340,25 @@ impl ViewerMedia {
             return Ok(Vec::new());
         }
         let retry = if self.transaction.is_some() { self.udp_trials.retry_opener() } else { self.udp_trials.retry_playback(now) };
-        if !retry {
-            let reason = if self.udp_trials.playback_failed() { cause::DEGRADED } else { cause::MEDIA_TIMEOUT };
+        let reason = if self.udp_trials.playback_failed() { cause::DEGRADED } else { cause::MEDIA_TIMEOUT };
+        if self.udp_trials.relay_trial.is_some() {
             return self.update_udp(false, now, reason);
         }
-        let abort = self.abandon(failure::DELIVERY, Some(1000)).map(|control| control.message().map(ViewerMediaEvent::Send)).transpose()?;
-        self.retry_at = Some(now + Duration::from_secs(1));
+        let try_relay = (!retry || self.transaction.is_some())
+            && self.committed_path() == Some(MediaPath::Udp)
+            && self.relay_recovery.as_ref().is_some_and(|recovery| recovery.request(now));
+        let delay = if try_relay {
+            // Leave time for the lease tick to send the two releases and for the
+            // abort to reach the host before requesting the next keyframe.
+            self.udp_trials.relay_trial = Some(reason);
+            150
+        } else if !retry {
+            return self.update_udp(false, now, reason);
+        } else {
+            1000
+        };
+        let abort = self.abandon(failure::DELIVERY, Some(delay)).map(|control| control.message().map(ViewerMediaEvent::Send)).transpose()?;
+        self.retry_at = Some(now + Duration::from_millis(delay.into()));
         Ok(abort.into_iter().collect())
     }
 
@@ -1703,7 +1717,9 @@ impl ViewerMedia {
             self.retry_at = Some(now + Self::RETRY_DELAY);
         } else if self.retry_at.is_some_and(|at| now >= at) {
             self.retry_at = None;
-            let reason = if self.udp_verified && self.active.is_some_and(|active| active.path != MediaPath::Udp) {
+            let reason = if let Some(reason) = self.udp_trials.relay_trial.filter(|_| self.udp_verified) {
+                reason
+            } else if self.udp_verified && self.active.is_some_and(|active| active.path != MediaPath::Udp) {
                 cause::RECOVERY_PROBE
             } else if self.epochs.0 == 0 && self.udp_available {
                 if self.relay_probe { cause::RELAY_HANDSHAKE } else { cause::PROBE_TIMEOUT }
@@ -2306,6 +2322,49 @@ mod tests {
             assert_eq!(pair.host.gate(), Gate::Closed);
             pair.decode(2);
             assert_eq!(pair.host.gate(), Gate::Open);
+        }
+    }
+
+    #[test]
+    fn a_committed_direct_stream_can_try_relay_udp_once_before_switching_to_tcp() {
+        for usable in [true, false] {
+            let mut pair = Pair::new();
+            pair.offer_udp();
+            pair.bind_video();
+            pair.verify_udp();
+            let ready = pair.host.prepared().unwrap();
+            pair.viewer_receives(ready);
+            assert_eq!(pair.encode(1, key_frame()), "udp");
+            pair.decode(1);
+            let recovery = crate::relay::MediaRecovery::default();
+            pair.viewer.relay_recovery = Some(recovery.clone());
+            assert!(!recovery.request(pair.now));
+            assert!(!recovery.poll(pair.now, true));
+            assert!(!recovery.request(pair.now + Duration::from_secs(1)));
+            for attempt in 1..=3 {
+                assert!(!recovery.poll(pair.now, true));
+                let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+                pair.viewer_events(events);
+                let rescue = attempt == 3;
+                assert_eq!(recovery.poll(pair.now, true), rescue);
+                assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(if rescue { 150 } else { 1000 })));
+                pair.now = pair.viewer.deadline().unwrap();
+                let retry = pair.viewer.tick(pair.now).unwrap();
+                pair.viewer_events(retry);
+                let ready = pair.host.prepared().unwrap();
+                assert_eq!(ready.path.as_deref(), Some("udp"));
+                pair.viewer_receives(ready);
+                if rescue && !usable {
+                    let failure = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+                    pair.viewer_events(failure);
+                    assert_eq!(pair.viewer.frame_path(), MediaPath::Tcp);
+                    assert!(!recovery.poll(pair.now, true));
+                } else {
+                    assert_eq!(pair.encode(1 + attempt, key_frame()), "udp");
+                    pair.decode(1 + attempt);
+                    assert_eq!(pair.viewer.committed_path(), Some(MediaPath::Udp));
+                }
+            }
         }
     }
 

@@ -68,7 +68,7 @@ impl PathQuality {
         self.degraded_since = None;
     }
 
-    fn recent_relay(&self, now: f64) -> Option<f64> {
+    pub(super) fn recent_relay(&self, now: f64) -> Option<f64> {
         self.relay.rtt.filter(|_| self.relay.last_reply.is_some_and(|at| now - at <= 3.0))
     }
 
@@ -197,6 +197,29 @@ mod tests {
             quality.record(false, Some(0.08), now);
             quality.record(true, (!(6..10).contains(&i)).then_some(0.03), now);
             assert!(!quality.degraded(now), "healthy direct probe {i} triggered a downgrade");
+        }
+    }
+
+    #[test]
+    fn only_the_viewer_can_release_a_direct_stream_to_a_live_relay() {
+        for mode in [RelayPeerAssistMode::Automatic, RelayPeerAssistMode::On] {
+            let mut viewer = candidate(mode, RelayCandidateKind::Srflx, 0.03);
+            viewer.selected = Some(viewer.remotes[0].addr);
+            viewer.phase = PeerPhase::Direct { since_s: 0.5 };
+            viewer.state = RelayPeerPathState::Direct(RelayCandidateKind::Srflx);
+            let mut host = RelayPeerAgent::new(1, [1; 16], [2; 32], mode, false).unwrap();
+            assert!(viewer.direct_media_failed(1.0).is_empty());
+            viewer.quality.record(false, Some(0.05), 1.0);
+            assert!(viewer.direct_media_failed(4.1).is_empty());
+            viewer.quality.record(false, Some(0.05), 4.2);
+            let actions = viewer.direct_media_failed(4.3);
+            assert_eq!(actions.len(), 3);
+            let PeerAction::SendViaRelay(release) = &actions[0] else { panic!("missing release") };
+            assert_eq!(host.open(release, true).unwrap().0, QdpKind::Release);
+            assert!(viewer.selected.is_none());
+            assert!(viewer.direct_media_failed(4.4).is_empty());
+            assert!(viewer.tick(60.0).is_empty());
+            assert!(!viewer.tick(65.0).is_empty());
         }
     }
 

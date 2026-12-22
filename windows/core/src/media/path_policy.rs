@@ -5,12 +5,14 @@ use tokio::time::Instant;
 
 #[derive(Default)]
 pub(super) struct UdpTrials {
+    pub relay_trial: Option<u8>,
     failed_openers: usize,
     interrupted: VecDeque<Instant>,
 }
 
 impl UdpTrials {
     pub fn opened(&mut self) {
+        self.relay_trial = None;
         self.failed_openers = 0;
     }
 

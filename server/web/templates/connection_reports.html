@@ -38,7 +38,12 @@
     {{end}}
   </dl>
   {{with $video.Changes}}<p class="panel-sub">之后的 UDP 路径变化 · {{.}}。切换和关闭连接都可能触发变化，不能单凭路径变化确认画面送达。</p>{{end}}
-  {{if and .RelayAttempted (not .RelayUDP)}}<p class="panel-sub">已尝试中继 UDP，尚无该路径的关键帧确认。探测或心跳成功时，画面仍可能无法送达。</p>{{end}}
+  {{if and .RelayAttempted (not .RelayUDP)}}<p class="panel-sub">本次连接中已尝试中继 UDP，尚无该路径的关键帧确认。探测或心跳成功时，画面仍可能无法送达。</p>{{end}}
+  {{with .P2PToTCP}}
+  <h3>P2P 至 TCP 期间的中继 UDP</h3>
+  {{range .}}<p class="report-detail">{{.Summary}}</p>{{end}}
+  <p class="panel-sub">按同一媒体跟踪号分别列出每次回落。建连时的中继画面和仅变更 UDP 目的地不计入恢复请求。</p>
+  {{end}}
   {{if not $r.Final}}<p class="panel-sub">尚未收到结束记录。这里显示最后一次上报的状态，无法据此判断是否仍在线。</p>{{end}}
   <p class="panel-sub">跟踪号用于关联两端记录，请结合时间和角色核对。横线表示该端未提供此项。</p>
 </section>

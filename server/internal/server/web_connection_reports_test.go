@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
 	"strconv"
 	"strings"
@@ -120,7 +121,7 @@ func TestWebConnectionReports(t *testing.T) {
 	if len(rows[0]) != len(rows[1]) || rows[1][38] != "yuv420" || rows[1][39] != original {
 		t.Fatal("incorrect chroma or disruption picture in CSV")
 	}
-	if fields := rows[1]; strings.Join(fields[len(fields)-4:], ",") != "3970,画面恢复超时,45,813" {
+	if fields := rows[1]; strings.Join(fields[40:44], ",") != "3970,画面恢复超时,45,813" {
 		t.Fatal("missing failure time or wrong event metrics")
 	}
 	var audits int
@@ -230,6 +231,63 @@ func TestWebOrderedP2PPaths(t *testing.T) {
 		}
 		if page := admin.get(path, http.StatusOK).body; !strings.Contains(page, "共 2 条记录") || !strings.Contains(page, "同一媒体跟踪号") {
 			t.Fatal("list/filter mismatch", transport)
+		}
+	}
+}
+
+func TestWebP2PToTCPAccountsOnlyForInterveningRelayVideo(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	admin := phaseBrowser(f, phaseAccount(t, f, "fallback-admin", "admin"))
+	c := f.device()
+	f.logIn(c, phaseAccount(t, f, "fallback-user", "user").Username)
+	item := wire.ConnectionReport{ReportID: strings.Repeat("f", 32), Version: "1.0.0", Role: "viewer", Result: "ended",
+		StartedAt: f.clock().Unix(), DurationMS: 7000, Media: []wire.MediaTransition{
+			{AtMS: 10, Phase: 1, Path: 1, ConnectionID: 6, RelayedUDP: true},
+			{AtMS: 80, Phase: 2, Path: 1, ConnectionID: 6, RelayedUDP: true},
+			{AtMS: 90, Phase: 7, Path: 1, ConnectionID: 6, DirectPeer: true},
+			{AtMS: 920, Phase: 1, Path: 1, ConnectionID: 6, RelayedUDP: true, DirectPeer: true},
+			{AtMS: 950, Phase: 1, Path: 1, ConnectionID: 7, RelayedUDP: true},
+			{AtMS: 990, Phase: 7, Path: 1, ConnectionID: 6, RelayedUDP: true},
+			{AtMS: 1000, Phase: 2, Path: 2, ConnectionID: 6},
+			{AtMS: 1100, Phase: 2, Path: 2, ConnectionID: 6},
+			{AtMS: 3000, Phase: 2, Path: 3, ConnectionID: 6},
+			{AtMS: 2000, Phase: 2, Path: 1, ConnectionID: 6, DirectPeer: true},
+			{AtMS: 2400, Phase: 1, Path: 1, ConnectionID: 6, RelayedUDP: true},
+			{AtMS: 4000, Phase: 2, Path: 1, ConnectionID: 6, DirectPeer: true},
+			{AtMS: 4300, Phase: 2, Path: 1, ConnectionID: 6, RelayedUDP: true},
+			{AtMS: 5000, Phase: 2, Path: 2, ConnectionID: 6},
+		}}
+	signed[wire.OKResponse](t, c, http.MethodPost, wire.ConnectionReportPath, item, http.StatusOK)
+	path := "/admin/connection-reports?transport=p2pThenTCP"
+	var reports []struct {
+		ID       int64
+		RelayUDP bool
+		P2PToTCP []struct {
+			ConnectionID, P2PAtMs, TCPAtMs         uint64
+			RelayRequestedAtMs, RelayConfirmedAtMs *uint64
+		}
+	}
+	if err := json.Unmarshal([]byte(admin.get(path+"&format=json", http.StatusOK).body), &reports); err != nil ||
+		len(reports) != 1 || !reports[0].RelayUDP || len(reports[0].P2PToTCP) != 3 {
+		t.Fatal("missing P2P to TCP records", err)
+	}
+	events := reports[0].P2PToTCP
+	if first := events[0]; first.ConnectionID != 6 || first.P2PAtMs != 90 || first.TCPAtMs != 1000 || first.RelayRequestedAtMs != nil || first.RelayConfirmedAtMs != nil {
+		t.Fatal("initial relay video or unrelated event mistaken for a recovery", first)
+	}
+	if events[1].RelayRequestedAtMs == nil || *events[1].RelayRequestedAtMs != 2400 || events[1].RelayConfirmedAtMs != nil ||
+		events[2].RelayConfirmedAtMs == nil || *events[2].RelayConfirmedAtMs != 4300 {
+		t.Fatal("missing or conflated request and keyframe")
+	}
+	detail := admin.get(path+"&id="+strconv.FormatInt(reports[0].ID, 10), http.StatusOK).body
+	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(admin.get(path+"&format=csv", http.StatusOK).body, "\ufeff"))).ReadAll()
+	if err != nil || len(rows) != 2 || len(rows[0]) != len(rows[1]) || rows[0][44] != "P2P 至 TCP 期间的中继 UDP" {
+		t.Fatal("missing CSV column", err)
+	}
+	for _, s := range []string{"未记录中继 UDP 请求或关键帧", "中继 UDP 请求 +2400 ms", "中继 UDP 关键帧 +4300 ms"} {
+		if !strings.Contains(html.UnescapeString(detail), s) || !strings.Contains(rows[1][44], s) {
+			t.Fatal("missing per-fallback evidence", s)
 		}
 	}
 }

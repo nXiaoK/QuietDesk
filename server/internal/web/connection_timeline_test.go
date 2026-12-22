@@ -11,7 +11,7 @@ func TestConnectionReportCSVUsesFailureSnapshot(t *testing.T) {
 	var row connectionReportRow
 	lastFields := func() string {
 		fields := reportCSVRow(row)
-		return strings.Join(fields[len(fields)-4:], ",")
+		return strings.Join(fields[40:44], ",")
 	}
 	age := uint32(190)
 	row.Report.Media = []wire.MediaTransition{

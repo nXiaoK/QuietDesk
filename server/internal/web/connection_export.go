@@ -44,15 +44,21 @@ func reportCSVRow(row connectionReportRow) []string {
 			last = i
 		}
 	}
-	if last < 0 {
-		return append(fields, "", "", "", "", "")
+	if last >= 0 {
+		m := r.Media[last]
+		var picture string
+		if m.Picture != nil {
+			picture = formatPicture(*m.Picture)
+		}
+		fields = append(fields, picture, fmt.Sprint(m.AtMS), codeText(mediaReasons[:], m.Cause), reportMetric(m.PongAgeMS), reportMetric(m.VideoAgeMS))
+	} else {
+		fields = append(fields, "", "", "", "", "")
 	}
-	m := r.Media[last]
-	var picture string
-	if m.Picture != nil {
-		picture = formatPicture(*m.Picture)
+	var paths []string
+	for _, f := range row.P2PToTCP {
+		paths = append(paths, f.Summary())
 	}
-	return append(fields, picture, fmt.Sprint(m.AtMS), codeText(mediaReasons[:], m.Cause), reportMetric(m.PongAgeMS), reportMetric(m.VideoAgeMS))
+	return append(fields, strings.Join(paths, " / "))
 }
 
 func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Request, s *Session, f reportQuery, format string) {
@@ -87,7 +93,8 @@ func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Requ
 		writer = csv.NewWriter(response)
 		if err := writer.Write([]string{"记录", "开始 UTC", "接收 UTC", "账号", "设备名称", "设备 ID", "平台", "版本", "角色", "入口", "结果", "原因", "对端平台", "控制线路", "视频线路", "P2P", "中继 UDP 已确认关键帧", "TCP", "时长 ms", "接通 ms", "首帧 ms", "往返 ms", "编码", "宽", "高", "目标帧率", "目标码率 kbps", "发送字节", "接收字节", "媒体跟踪号", "打洞跟踪号", "媒体事件数", "打洞事件数", "已尝试中继 UDP",
 			"最后确认的关键帧路径", "关键帧确认偏移 ms", "之后的 UDP 路径变化", "最近一次 P2P 视频包验证失败偏移 ms",
-			"最后上报的 HEVC 色度", "事发时画面配置", "最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms"}); err != nil {
+			"最后上报的 HEVC 色度", "事发时画面配置", "最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms",
+			"P2P 至 TCP 期间的中继 UDP"}); err != nil {
 			return
 		}
 	} else {

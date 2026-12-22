@@ -44,6 +44,7 @@ type connectionReportRow struct {
 	RelayUDP       bool                  `json:"relayUDP"`
 	RelayAttempted bool                  `json:"relayUDPAttempted"`
 	TCP            bool                  `json:"tcp"`
+	P2PToTCP       []p2pFallback         `json:"p2pToTCP,omitempty"`
 	Report         wire.ConnectionReport `json:"report"`
 }
 
@@ -154,6 +155,9 @@ func (w *Web) reportRows(ctx context.Context, f reportQuery, before int64, limit
 		}
 		if err := json.Unmarshal(payload, &row.Report); err != nil {
 			return nil, err
+		}
+		if row.P2P && row.TCP {
+			row.P2PToTCP = p2pFallbacks(row.Report.Media)
 		}
 		result = append(result, row)
 	}

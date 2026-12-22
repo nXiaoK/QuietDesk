@@ -484,7 +484,19 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             ])
         }
 
-        if backupAddress != nil {
+        let reporting = environment["QUIETDESK_VERIFY_CONNECTION_REPORTS"] == "1"
+        if reporting {
+            let current = try android.call("account.state")
+            guard let owner = (current["account"] as? [String: Any])?["id"] as? String,
+                  current["connectionReportRevision"] == nil else { throw CheckFailure("Expected reporting off by default") }
+            _ = try android.call("account.connectionReports.set", [
+                "enabled": true, "revision": "", "server": url, "accountID": owner, "deviceUUID": androidID,
+            ])
+            let updated = try android.call("account.state")
+            try require((updated["connectionReportRevision"] as? String)?.count == 32 &&
+                        updated["telemetryRevision"] == nil, "Expected only connection reporting to be enabled")
+        }
+        if backupAddress != nil || reporting {
             host.denyAccount.update { $0 = true }
             let rejected = try android.open(nid: nid, autoReconnect: true)
             defer { android.close(rejected) }
@@ -499,7 +511,8 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             host.denyAccount.update { $0 = false }
             host.exchangeLanes.update { $0.removeAll() }
             print("PASS Android preserved explicit account denial without trying the backup")
-
+        }
+        if backupAddress != nil {
             let cancelled = try android.open(nid: nid, autoReconnect: true)
             defer { android.close(cancelled) }
             let _: Bool = try await awaitCondition("Android opened the cancellable account handshake") {
@@ -588,6 +601,7 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             let mapped = try android.map(["op": "status", "id": mapping])
             guard ended && state["phase"] as? String == "loggedOut" && mapped["state"] as? String == "stopped",
                   let own = state["device"] as? [String: Any] else { return nil }
+            try require(state["connectionReportRevision"] == nil, "Device removal retained connection reporting consent")
             try require(state["account"] is NSNull && own["uuid"] as? String == androidID && own["nid"] as? Int == 0,
                         "Removal did not preserve only the Android installation identity")
             return true

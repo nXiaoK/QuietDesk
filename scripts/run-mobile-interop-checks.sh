@@ -118,7 +118,8 @@ export QUIETDESK_MOBILE_ID_FIXTURE_BIN="$id_fixture"
 source scripts/mobile-account-fixture.sh
 trap stop_mobile_account_fixture EXIT
 start_mobile_account_fixture "$check_root/account-fixture"
-"$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib"
+QUIETDESK_VERIFY_CONNECTION_REPORTS=1 "$build_directory/MobileInteropChecks" "$dylib" "$relay_bin" "$tailnet_dylib"
+python3 scripts/check-connection-reports.py "$fixture_root/data/quietdesk.db" ios
 stop_mobile_account_fixture
 QUIETDESK_ANDROID_ACCOUNT_CHECK_DIR="$check_root" \
     QUIETDESK_ANDROID_ACCOUNT_RUST_TARGET_DIR="$CARGO_TARGET_DIR" \

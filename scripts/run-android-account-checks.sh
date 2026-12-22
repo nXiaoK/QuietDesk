@@ -45,5 +45,10 @@ else
         echo "A local IPv4 interface is required to publish the synthetic account host." >&2
         exit 1
     fi
-    "$check_root/AndroidAccountChecks" "${args[@]}" "$ip"
+    if [[ -z "${QUIETDESK_MOBILE_ACCOUNT_FIXTURE_SCRIPT:-}" ]]; then
+        QUIETDESK_VERIFY_CONNECTION_REPORTS=1 "$check_root/AndroidAccountChecks" "${args[@]}" "$ip"
+        python3 scripts/check-connection-reports.py "$fixture_root/data/quietdesk.db" android
+    else
+        "$check_root/AndroidAccountChecks" "${args[@]}" "$ip"
+    fi
 fi

@@ -3719,6 +3719,15 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
     try require(enrollmentElapsed <= .seconds(30), "The iOS enrollment link missed the directory target")
     print("PASS iOS enrollment link reached the live directory in \(enrollmentElapsed)")
 
+    if ProcessInfo.processInfo.environment["QUIETDESK_VERIFY_CONNECTION_REPORTS"] == "1" {
+        guard let preference = AccountTelemetry(viewerState, kind: .connections), !preference.enabled else {
+            throw MobileCheckFailure("Connection reporting must be supported and off by default")
+        }
+        try await preference.setEnabled(true, through: account)
+        try await account.refresh()
+        try require(AccountTelemetry(account.snapshot, kind: .connections)?.enabled == true &&
+                    account.snapshot?.telemetryRevision == nil, "The two diagnostic preferences are not independent")
+    }
     let store = MobileDeviceStore(directory: directory, secrets: InMemoryMobileSecretStore())
     let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false, account: account)
     defer { viewer.disconnect() }
@@ -3808,6 +3817,7 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
     let _: Bool = try await awaitAccountCondition("remote removal signs out and stops account routes") {
         guard let state = account.snapshot, state.phase == .loggedOut, state.account == nil,
               case .ended = viewer.phase, !maps.isActive(rule.id) else { return nil }
+        try require(state.connectionReportRevision == nil, "Removed device retained permission to report")
         try require(state.device.uuid == viewerState.device.uuid && state.server.url == server,
                     "Device removal cleared locally retained identity or server settings")
         return true

@@ -303,7 +303,7 @@ mod tests {
             assert_eq!(initial.payload, b"first");
             assert!(other.try_recv(&mut [0; 2048]).is_err());
             if mode == RelayPeerAssistMode::Off {
-                assert!(!lease.enable([1; 32], mode, true));
+                assert!(!lease.enable([1; 32].into(), mode, true));
                 assert!(timeout(Duration::from_millis(40), aux.recv(&mut [0; 2048])).await.is_err());
                 continue;
             }

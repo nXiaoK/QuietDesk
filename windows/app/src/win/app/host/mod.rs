@@ -850,7 +850,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let address = stream.get_ref().local_addr().ok();
                         let media_report = report.clone();
                         let connections = HostConnections {
-                            relay_assist: registration.map(|relay| Arc::new(move |peer, secret| relay.enable_peer_assist_for(peer,secret)) as host::RelayAssistObserver),
+                            relay_assist: registration.as_ref().and_then(|relay| relay.assist_observer()),
                             routed_auxiliary: Some(accepted),
                             deny_control,
                             datagram: address,

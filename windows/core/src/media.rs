@@ -293,6 +293,7 @@ pub enum MediaOperation {
     Abort,
     Recover,
     Stats,
+    PeerCandidates,
 }
 
 mod base64_key {
@@ -380,6 +381,12 @@ pub struct MediaControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_probe_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_assist_v1: Option<bool>,
+    #[serde(rename = "peerDatagramID", default, skip_serializing_if = "Option::is_none", with = "base64_key")]
+    pub peer_datagram_id: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_candidates: Option<Vec<crate::relay::RelayCandidate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
 }
 
@@ -455,8 +462,15 @@ impl MediaControl {
             datagram_audio: None,
             fast_recovery: None,
             media_probe_v1: None,
+            peer_assist_v1: None,
+            peer_datagram_id: None,
+            peer_candidates: None,
             fast: None,
         }
+    }
+
+    pub(crate) fn peer_candidates(session: Uuid, id: [u8; 16], candidates: Vec<crate::relay::RelayCandidate>) -> Self {
+        Self { session_id: Some(session), peer_datagram_id: Some(id.to_vec()), peer_candidates: Some(candidates), ..Self::new(MediaOperation::PeerCandidates) }
     }
 
     pub(crate) fn binding(operation: MediaOperation, session: Uuid, token: &[u8; 32], role: &str) -> Self {
@@ -510,12 +524,14 @@ impl MediaControl {
             self.datagram_audio,
             self.fast_recovery,
             self.media_probe_v1,
+            self.peer_assist_v1,
         ];
         let general = self.token.as_ref().is_none_or(|token| token.len() == 32)
             && self.datagram_key.as_ref().is_none_or(|key| key.len() == 32)
             && self.path.as_deref().is_none_or(|path| matches!(path, "udp" | "tcp" | "shared"))
             && (self.media_failure.is_none() || matches!(operation, Abort | Recover))
             && (negotiating || flags.iter().all(Option::is_none))
+            && (operation == PeerCandidates || (self.peer_datagram_id.is_none() && self.peer_candidates.is_none()))
             && self.receive_frame_window.is_none_or(|window| operation == Request && window > 0)
             && (self.decode_window_v1.is_none() || operation == Request && self.dynamic_frame_window == Some(true))
             && self.fec_fragment_limit.is_none_or(|limit| operation == Request && limit > 0)
@@ -539,6 +555,21 @@ impl MediaControl {
                     && self.transport_epoch.is_some()
                     && self.codec_epoch.is_some()
                     && self.path.is_some()
+            }
+            PeerCandidates => {
+                self.session_id.is_some()
+                    && no_identity
+                    && no_transaction
+                    && self.peer_datagram_id.as_ref().is_some_and(|id| id.len() == 16)
+                    && self.peer_candidates.as_ref().is_some_and(|list| {
+                        list.len() <= crate::relay::MAX_PEER_CANDIDATES
+                            && list.iter().all(|candidate| {
+                                candidate.kind == crate::relay::RelayCandidateKind::Host
+                                    && candidate.port != 0
+                                    && crate::relay::RelayCandidate::canonical_ip(&candidate.address, false)
+                                        .is_some_and(|ip| ip.to_string() == candidate.address)
+                            })
+                    })
             }
             Recover => self.session_id.is_some() && self.transport_epoch.is_some() && self.codec_epoch.is_some(),
             Stats => {
@@ -756,7 +787,7 @@ impl HostMedia {
                 return Ok(self.offer().map(|offer| HostMediaEvent::Send(Box::new(offer))).into_iter().collect());
             }
             Bind | Bound => return Err(DeskError::invalid("控制通道不接受媒体绑定消息")),
-            Offer | Stats | Recover | Commit => return Ok(Vec::new()),
+            Offer | Stats | Recover | Commit | PeerCandidates => return Ok(Vec::new()),
             Prepare | Ready | DecodedReady | Committed | Abort => {}
         }
         let Some(session) = self.session.filter(|session| control.session_id == Some(*session)) else { return Ok(Vec::new()) };
@@ -1342,7 +1373,7 @@ impl ViewerMedia {
         }
         let Some(session) = self.session.filter(|session| control.session_id == Some(*session)) else { return Ok(Vec::new()) };
         match control.operation {
-            Stats | DecodedReady | Committed => return Ok(Vec::new()),
+            Stats | DecodedReady | Committed | PeerCandidates => return Ok(Vec::new()),
             Recover => {
                 let named = (control.transport_epoch, control.codec_epoch);
                 let current = self.active().map(|stream| (Some(stream.transport_epoch), Some(stream.codec_epoch)));

@@ -386,11 +386,14 @@ pub trait ViewerPlatform {
     /// providing the 32-byte HKDF secret for `QDP1` relay-assisted direct UDP hole punching.
     fn datagram_authenticated(&mut self, _secret: [u8; 32]) {}
     /// Media uses the local bridge to an authenticated relay, not the desktop socket directly.
-    fn relayed_datagrams(&self) -> bool {
-        false
-    }
-    fn relay_video_limit(&self, _committed_udp: bool) -> Option<i64> {
+    fn relay_bridge(&self) -> Option<&crate::relay::RelayViewerBridge> {
         None
+    }
+    fn relayed_datagrams(&self) -> bool {
+        self.relay_bridge().is_some()
+    }
+    fn relay_video_limit(&self, committed_udp: bool) -> Option<i64> {
+        self.relay_bridge()?.video_limit(committed_udp)
     }
     fn confirmed_quality_for_host(
         &mut self,
@@ -1042,6 +1045,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::MediaControl => {
                 let control = MediaControl::read(&message)?;
+                if control.operation == MediaOperation::PeerCandidates {
+                    self.datagrams.peer_control.receive(control);
+                    return Ok(());
+                }
                 if control.operation == MediaOperation::Stats {
                     if self.media.is_none() {
                         return Err(DeskError::invalid("当前连接未协商媒体会话"));
@@ -1054,7 +1061,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if control.operation == MediaOperation::Offer {
                     let media = self.media.as_mut().ok_or_else(|| DeskError::invalid("当前连接未协商媒体会话"))?;
                     if !media.has_offer() {
-                        media.set_udp_available(self.datagrams.offer(&control, false));
+                        let udp = self.datagrams.offer(&control, false);
+                        media.set_udp_available(udp);
+                        if udp {
+                            self.datagrams.peer_control.accept_offer(&control, self.peer);
+                        }
                         self.auxiliary.offer(&control);
                     }
                 }
@@ -1451,6 +1462,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             if self.datagrams.enabled() {
                 self.datagrams.request_relay_probes(&mut request, self.platform.relayed_datagrams());
+                self.datagrams.peer_control.request(&mut request, self.platform.relay_bridge().is_some_and(|bridge| bridge.peer_control));
                 request.request_fragment_features();
                 media.request_interactive(&mut request);
                 if self.audio.supported {
@@ -1612,7 +1624,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match event {
             PathEvent::Verified => {
                 if let Some(secret) = self.datagrams.peer_assist_secret() {
-                    self.platform.datagram_authenticated(secret);
+                    if let Some(bridge) = self.platform.relay_bridge() {
+                        bridge.authorize(self.datagrams.peer_control.grant(secret));
+                    } else {
+                        self.platform.datagram_authenticated(secret);
+                    }
                 }
                 self.update_media(|media| media.set_udp_verified(true, Instant::now()))
             }

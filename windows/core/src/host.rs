@@ -747,7 +747,7 @@ struct HostSession<'a, P: HostPlatform> {
 }
 
 /// The address comes from the completed DTLS handshake on this desktop.
-pub type RelayAssistObserver = Arc<dyn Fn(std::net::SocketAddr, [u8; 32]) + Send + Sync>;
+pub type RelayAssistObserver = Arc<dyn Fn(std::net::SocketAddr, crate::relay::PeerGrant) + Send + Sync>;
 
 #[derive(Default)]
 pub struct HostConnections {
@@ -812,7 +812,8 @@ pub async fn run_with_relay_assist<P: HostPlatform>(
 ) -> DeskError {
     let mut connections = connections.into();
     if connections.relay_assist.is_none() {
-        connections.relay_assist = peer_assist_observer.map(|callback| Arc::new(move |_, secret| callback(secret)) as RelayAssistObserver);
+        connections.relay_assist =
+            peer_assist_observer.map(|callback| Arc::new(move |_, grant: crate::relay::PeerGrant| callback(grant.secret)) as RelayAssistObserver);
     }
     run_with_auxiliary(peer, incoming, platform, options, commands, events, connections).await
 }
@@ -1447,7 +1448,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 if let (Some(observer), Some(peer), Some(secret)) =
                     (&self.peer_assist_observer, self.datagrams.authenticated_peer(), self.datagrams.peer_assist_secret())
                 {
-                    observer(peer, secret);
+                    observer(peer, self.datagrams.peer_control.grant(secret));
                 }
                 let update = self.media.set_udp_verified(true);
                 self.apply_media_update(update)?;
@@ -1517,6 +1518,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         if control.operation == MediaOperation::Offer {
             let udp = self.datagrams.offer(&control, true);
+            control.path = Some(if udp { "udp" } else { "tcp" }.into());
+            if udp {
+                self.datagrams.peer_control.offer(&mut control, self.peer);
+            }
             self.media.set_udp_available(udp);
             if !udp {
                 control.datagram_interactive = None;
@@ -1526,7 +1531,6 @@ impl<P: HostPlatform> HostSession<'_, P> {
             if udp && let Some(features) = self.fragment_features {
                 features.advertise(&mut control);
             }
-            control.path = Some(if udp { "udp" } else { "tcp" }.into());
             self.auxiliary.offer(&control);
         }
         if control.operation == MediaOperation::Commit
@@ -1787,7 +1791,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if let (Some(path), Some(epoch)) = (&control.path, control.transport_epoch) {
             log::info!("viewer media {:?} on {path} (epoch {epoch})", control.operation);
         }
+        if control.operation == MediaOperation::PeerCandidates {
+            self.datagrams.peer_control.receive(control);
+            return Ok(());
+        }
         if control.operation == MediaOperation::Request {
+            self.datagrams.peer_control.accept_request(&control, self.peer_assist_observer.is_some() && self.datagrams.enabled());
             self.fragment_features.get_or_insert_with(|| FragmentFeatures::from_peer(&control));
             if self.assist.is_none() && self.platform.uses_stream_canvas() {
                 // Legacy input datagrams carry no media epoch. Keep input ordered with the
@@ -3220,10 +3229,13 @@ mod tests {
             let mut media = ViewerMedia::default();
             let mut request = ViewerMedia::request();
             media.request_interactive(&mut request);
+            request.peer_assist_v1 = Some(true);
+            request.relay_routing = Some(true);
             media.set_udp_available(true);
             viewer.send(&request.message().unwrap()).unwrap();
             let offer = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(offer.datagram_interactive, Some(true));
+            assert_eq!(offer.peer_assist_v1, Some(true));
             assert!(bound.try_recv().is_err(), "the offer alone authorized peer assistance");
             let mut path = DatagramPath::new(Some(address));
             assert!(path.offer(&offer, false));
@@ -3231,7 +3243,12 @@ mod tests {
             assert!(matches!(path.next().await, PathEvent::Verified));
             let (source, secret) = bound.recv().await.unwrap();
             assert!(source.ip().is_loopback() && source.port() != 0);
-            assert_eq!(Some(secret), path.peer_assist_secret());
+            assert_eq!(Some(secret.secret), path.peer_assist_secret());
+            let mut publication = secret.subscribe([7; 16]).expect("the first UDP offer must bind the control channel");
+            publication.publish(&[]);
+            let candidates = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();
+            assert_eq!(candidates.session_id, offer.session_id);
+            assert_eq!(candidates.peer_datagram_id, Some(vec![7; 16]));
             let [ViewerMediaEvent::Send(prepare)] = &media.set_udp_verified(true, Instant::now()).unwrap()[..] else { panic!("expected prepare") };
             viewer.send(prepare).unwrap();
             let ready = MediaControl::read(&next(&mut from_host, MessageKind::MediaControl).await).unwrap();

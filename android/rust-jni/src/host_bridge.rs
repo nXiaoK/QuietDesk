@@ -671,6 +671,25 @@ impl MobileHostInstance {
         }
     }
 
+    fn relay_assist_for(&self, peer: SocketAddr) -> Option<host::RelayAssistObserver> {
+        if let Some(relay) = self
+            .platform_relay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|r| r.owns_local_endpoint(peer))
+        {
+            return relay.assist_observer();
+        }
+        self.relays
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.registration.owns_local_endpoint(peer))?
+            .registration
+            .assist_observer()
+    }
+
     fn manual_relay_id(&self, peer: SocketAddr) -> Option<Uuid> {
         self.relays
             .lock()
@@ -1312,17 +1331,12 @@ async fn serve_mobile_host(
         let (aux_tx, aux_rx) = mpsc::channel(4);
         let local_addr = stream.get_ref().local_addr().ok();
         let observed_udp = instance.clone();
-        let relay_assist_inst = instance.clone();
         let connections = HostConnections {
-            relay_assist: Some(Arc::new(move |peer, secret| {
-                let regs = relay_assist_inst.relays.lock().unwrap();
-                for bound in regs.iter() {
-                    bound.registration.enable_peer_assist_for(peer, secret);
-                }
-                if let Some(reg) = relay_assist_inst.platform_relay.lock().unwrap().as_ref() {
-                    reg.enable_peer_assist_for(peer, secret);
-                }
-            })),
+            relay_assist: stream
+                .get_ref()
+                .peer_addr()
+                .ok()
+                .and_then(|peer| instance.relay_assist_for(peer)),
             auxiliary: Some(aux_rx),
             relay_device_id,
             deny_control: authorization.deny_control(),

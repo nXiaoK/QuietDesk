@@ -1,5 +1,6 @@
 //! The QDR1 sequence space, QDP1 agent and bounded early packets belong to
 //! exactly one lease. TCP signalling, credentials and cancellation stay with each role.
+use super::desktop::{self, PeerGrant, Subscription};
 use super::sockets::RelaySockets;
 use super::{LeaseKey, PeerAction, RelayCandidate, RelayDatagram, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState, RelayReplayWindow};
 use crate::error::{DeskError, Result};
@@ -80,7 +81,9 @@ pub(super) struct DatagramLease {
     pub registered: bool,
     started: Instant,
     agent: Option<RelayPeerAgent>,
-    candidates: Vec<RelayCandidate>,
+    node_candidates: Vec<RelayCandidate>,
+    desktop_candidates: Vec<RelayCandidate>,
+    pub desktop: Option<Subscription>,
     early: VecDeque<Vec<u8>>,
     on_path: Option<PathHandler>,
 }
@@ -103,7 +106,9 @@ impl DatagramLease {
             registered: false,
             started,
             agent: None,
-            candidates: Vec::new(),
+            node_candidates: Vec::new(),
+            desktop_candidates: Vec::new(),
+            desktop: None,
             early: VecDeque::new(),
             on_path,
         }
@@ -155,30 +160,53 @@ impl DatagramLease {
         self.agent.is_some()
     }
 
-    pub fn enable(&mut self, secret: [u8; 32], mode: RelayPeerAssistMode, loopback: bool) -> bool {
-        if !self.support.enabled || mode == RelayPeerAssistMode::Off || self.agent.is_some() {
+    pub fn enable(&mut self, grant: PeerGrant, mode: RelayPeerAssistMode, loopback: bool) -> bool {
+        if mode == RelayPeerAssistMode::Off || self.agent.is_some() {
             return false;
         }
-        self.agent = RelayPeerAgent::new(self.side, self.id, secret, mode, loopback).ok();
-        self.agent.is_some()
+        let desktop = grant.subscribe(self.id);
+        if !self.support.enabled && desktop.is_none() {
+            return false;
+        }
+        let Ok(agent) = RelayPeerAgent::new(self.side, self.id, grant.secret, mode, loopback) else { return false };
+        self.agent = Some(agent);
+        self.desktop = desktop;
+        true
+    }
+
+    pub fn publish(&mut self) -> Option<Vec<RelayCandidate>> {
+        self.agent.as_ref()?;
+        let local = self.socket.local_candidates();
+        if let Some(desktop) = &mut self.desktop {
+            desktop.publish(&local);
+        }
+        self.support.enabled.then_some(local)
     }
 
     pub async fn start_checks(&mut self) {
-        if !self.candidates.is_empty()
-            && let Some(agent) = &mut self.agent
-        {
-            let actions = agent.update_candidates(&self.candidates, self.started.elapsed().as_secs_f64());
-            self.dispatch(actions).await;
-        }
+        self.apply_candidates().await;
         while let Some(packet) = self.early.pop_front() {
             self.peer_packet(&packet, None).await;
         }
     }
 
     pub async fn update_candidates(&mut self, candidates: Vec<RelayCandidate>) {
-        self.candidates = candidates.into_iter().take(super::MAX_PEER_CANDIDATES).filter(|c| self.socket.supports(c)).collect();
+        if !self.support.enabled {
+            return;
+        }
+        self.node_candidates = candidates.into_iter().take(super::MAX_PEER_CANDIDATES).filter(|c| self.socket.supports(c)).collect();
+        self.apply_candidates().await;
+    }
+
+    pub async fn update_desktop(&mut self, candidates: Vec<RelayCandidate>) {
+        self.desktop_candidates = candidates.into_iter().filter(|c| self.socket.supports(c)).collect();
+        self.apply_candidates().await;
+    }
+
+    async fn apply_candidates(&mut self) {
         if let Some(agent) = &mut self.agent {
-            let actions = agent.update_candidates(&self.candidates, self.started.elapsed().as_secs_f64());
+            let merged = desktop::merged(&self.node_candidates, &self.desktop_candidates);
+            let actions = agent.update_candidates(&merged, self.started.elapsed().as_secs_f64());
             self.dispatch(actions).await;
         }
     }

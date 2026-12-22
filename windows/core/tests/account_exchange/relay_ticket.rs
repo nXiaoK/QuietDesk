@@ -810,11 +810,12 @@ async fn each_desktop_has_its_own_authenticated_peer_lease_even_after_a_quick_re
             assert_eq!(&buf[..n], &[i + 10]);
             // Neither a different socket nor an unscoped update when
             // multiple desktops coexist may claim this lease first.
-            registration.enable_peer_assist_for(client.local_addr().unwrap(), [111; 32]);
+            let observer = registration.assist_observer().unwrap();
+            observer(client.local_addr().unwrap(), [111; 32].into());
             if i == 3 {
                 registration.enable_peer_assist([100; 32]);
             }
-            registration.enable_peer_assist_for(from, [i; 32]);
+            observer(from, [i; 32].into());
             bridge.enable_peer_assist([i; 32]);
             assert!(
                 timeout(Duration::from_secs(3), rx.wait_for(|path| matches!(path, RelayPeerPathState::Direct(_)))).await.is_ok_and(|r| r.is_ok()),

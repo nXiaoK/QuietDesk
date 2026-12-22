@@ -37,6 +37,9 @@ mod android_trust;
 pub use android_trust::install_android_relay_system_anchors;
 mod budget;
 mod candidates;
+mod desktop;
+pub(crate) use desktop::DesktopCandidates;
+pub use desktop::PeerGrant;
 mod mux;
 mod path_quality;
 mod sockets;
@@ -1927,7 +1930,7 @@ pub struct RelayViewerConfig {
 }
 
 enum LeaseSignal {
-    EnableAssist([u8; 32]),
+    EnableAssist(PeerGrant),
     NetworkChanged,
 }
 
@@ -1987,6 +1990,7 @@ fn forget_ticket_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
 }
 
 pub struct RelayViewerBridge {
+    pub(crate) peer_control: bool,
     local_port: u16,
     signal_tx: mpsc::UnboundedSender<LeaseSignal>,
     stop_tx: watch::Sender<bool>,
@@ -2038,6 +2042,7 @@ impl RelayViewerBridge {
             return Err(DeskError::Network("无法绑定本机回环中继桥接端口".into()));
         };
 
+        let peer_control = udp_socket.is_some() && config.peer_assist != RelayPeerAssistMode::Off;
         let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let last_error = Arc::new(Mutex::new(None));
@@ -2107,7 +2112,7 @@ impl RelayViewerBridge {
             });
         }
 
-        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups, budget, link })
+        Ok(Self { peer_control, local_port, signal_tx, stop_tx, last_error, setups, budget, link })
     }
 
     /// The relay still carries TCP when only probes have gone direct.
@@ -2143,7 +2148,11 @@ impl RelayViewerBridge {
     }
 
     pub fn enable_peer_assist(&self, secret: [u8; 32]) {
-        let _ = self.signal_tx.send(LeaseSignal::EnableAssist(secret));
+        self.authorize(secret.into());
+    }
+
+    pub(crate) fn authorize(&self, grant: PeerGrant) {
+        let _ = self.signal_tx.send(LeaseSignal::EnableAssist(grant));
     }
 
     pub fn notify_network_changed(&self) {
@@ -2226,7 +2235,7 @@ async fn forward_viewer_tcp(
 // a lease key, endpoint, relay or peer sequence window across a lease boundary.
 #[derive(Default)]
 struct ViewerUdpState {
-    assist_secret: Option<[u8; 32]>,
+    grant: Option<PeerGrant>,
     received: bool,
 }
 
@@ -2269,7 +2278,7 @@ async fn run_viewer_udp_lease(
     let (first_len, mut client_addr) = loop {
         tokio::select! {
             signal = signal_rx.recv() => match signal {
-                Some(LeaseSignal::EnableAssist(secret)) => state.assist_secret = Some(secret),
+                Some(LeaseSignal::EnableAssist(grant)) => state.grant = Some(grant),
                 Some(LeaseSignal::NetworkChanged) => {}
                 None => return Ok(()),
             },
@@ -2314,7 +2323,7 @@ async fn run_viewer_udp_lease(
     let lease_key = LeaseKey { key: lease_key, short: ready.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2")) };
 
     let mut lease = udp::DatagramLease::new(net_udp, 0, lease_id, lease_key, cfg.on_peer_path.clone());
-    let mut resume = state.assist_secret.map(LeaseSignal::EnableAssist);
+    let mut resume = state.grant.clone().map(LeaseSignal::EnableAssist);
     lease.register(&local_buf[..first_len], support).await?;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
@@ -2328,31 +2337,26 @@ async fn run_viewer_udp_lease(
             maybe_sig = async {
                 if resume.is_some() { resume.take() } else { signal_rx.recv().await }
             } => {
-                match maybe_sig {
-                    Some(LeaseSignal::EnableAssist(secret)) => {
-                        state.assist_secret = Some(secret);
-                        if lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
-                            let mut assist_msg = RelayMessage::new(RelayOp::Assist);
-                            assist_msg.datagram_id = Some(lease_id.to_vec());
-                            assist_msg.candidates = Some(lease.socket.local_candidates());
-                            write_relay_message(&mut tls, &assist_msg).await?;
-                            lease.start_checks().await;
-                        }
+                if outbound_proxy::required(Scope::Relay) { return Ok(()); }
+                let starting = match maybe_sig {
+                    Some(LeaseSignal::EnableAssist(grant)) => {
+                        state.grant = Some(grant.clone());
+                        if !lease.enable(grant, cfg.peer_assist, cfg.endpoint.is_loopback()) { continue; }
+                        true
                     }
                     Some(LeaseSignal::NetworkChanged) => {
-                        if outbound_proxy::required(Scope::Relay) {
-                            return Ok(());
-                        }
                         lease.network_changed().await;
-                        if lease.checking_peers() {
-                            let mut assist_msg = RelayMessage::new(RelayOp::Assist);
-                            assist_msg.datagram_id = Some(lease_id.to_vec());
-                            assist_msg.candidates = Some(lease.socket.local_candidates());
-                            write_relay_message(&mut tls, &assist_msg).await?;
-                        }
+                        false
                     }
                     None => break,
+                };
+                if let Some(candidates) = lease.publish() {
+                    let mut msg = RelayMessage::new(RelayOp::Assist);
+                    msg.datagram_id = Some(lease_id.to_vec());
+                    msg.candidates = Some(candidates);
+                    write_relay_message(&mut tls, &msg).await?;
                 }
+                if starting { lease.start_checks().await; }
             }
             local_pkt = local_udp.recv_from(&mut local_buf) => {
                 if local_pkt.as_ref().is_err_and(sockets::transient) { continue; }
@@ -2364,6 +2368,7 @@ async fn run_viewer_udp_lease(
                 client_addr = src;
                 lease.send_media(inner).await;
             }
+            candidates = desktop::Subscription::next(&mut lease.desktop) => lease.update_desktop(candidates).await,
             net_pkt = lease.socket.recv_from(&mut net_buf) => {
                 let (n, src) = net_pkt?;
                 if let Some(inner) = lease.receive(&net_buf[..n], src).await {
@@ -2423,19 +2428,20 @@ pub struct RelayHostConfig {
 }
 
 enum HostControlSignal {
-    EnableAssist { peer: Option<SocketAddr>, secret: [u8; 32] },
+    EnableAssist { peer: Option<SocketAddr>, secret: PeerGrant },
     SendAssist { lease_id: [u8; 16], candidates: Vec<RelayCandidate> },
     LeaseEnded([u8; 16]),
 }
 
 enum HostLeaseSignal {
-    EnableAssist([u8; 32]),
+    EnableAssist(PeerGrant),
     PeerCandidates(Vec<RelayCandidate>),
     Close,
 }
 
 pub struct RelayHostRegistration {
     device_id: Uuid,
+    assist_enabled: bool,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     stop_tx: watch::Sender<bool>,
     status: Arc<Mutex<RelayHostStatus>>,
@@ -2445,6 +2451,7 @@ pub struct RelayHostRegistration {
 impl RelayHostRegistration {
     pub fn start(config: RelayHostConfig) -> Self {
         let device_id = config.device_id;
+        let assist_enabled = config.peer_assist != RelayPeerAssistMode::Off;
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let status = Arc::new(Mutex::new(RelayHostStatus::Connecting));
@@ -2506,7 +2513,7 @@ impl RelayHostRegistration {
             routes.close();
         });
 
-        Self { device_id, ctrl_tx, stop_tx, status, local_endpoints }
+        Self { device_id, assist_enabled, ctrl_tx, stop_tx, status, local_endpoints }
     }
 
     pub fn device_id(&self) -> Uuid {
@@ -2529,13 +2536,19 @@ impl RelayHostRegistration {
     /// Compatibility for a single active lease. Never cache this credential
     /// for a future desktop or broadcast it to unrelated viewers.
     pub fn enable_peer_assist(&self, secret: [u8; 32]) {
-        let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist { peer: None, secret });
+        let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist { peer: None, secret: secret.into() });
     }
 
-    pub fn enable_peer_assist_for(&self, peer: SocketAddr, secret: [u8; 32]) {
-        if peer.ip().is_loopback() && peer.port() != 0 {
-            let _ = self.ctrl_tx.send(HostControlSignal::EnableAssist { peer: Some(peer), secret });
+    pub fn assist_observer(&self) -> Option<crate::host::RelayAssistObserver> {
+        if !self.assist_enabled || outbound_proxy::required(Scope::Relay) {
+            return None;
         }
+        let sender = self.ctrl_tx.clone();
+        Some(Arc::new(move |peer, grant| {
+            if peer.ip().is_loopback() && peer.port() != 0 && !outbound_proxy::required(Scope::Relay) {
+                let _ = sender.send(HostControlSignal::EnableAssist { peer: Some(peer), secret: grant });
+            }
+        }))
     }
 
     pub fn stop(&self) {
@@ -2917,10 +2930,9 @@ async fn run_host_udp_lease(
                 match maybe_sig {
                     Some(HostLeaseSignal::EnableAssist(secret)) => {
                         if lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
-                            let _ = ctrl_tx.send(HostControlSignal::SendAssist {
-                                lease_id,
-                                candidates: lease.socket.local_candidates(),
-                            });
+                            if let Some(candidates) = lease.publish() {
+                                let _ = ctrl_tx.send(HostControlSignal::SendAssist { lease_id, candidates });
+                            }
                             lease.start_checks().await;
                         }
                     }
@@ -2940,6 +2952,7 @@ async fn run_host_udp_lease(
                 }
                 lease.send_media(inner).await;
             }
+            candidates = desktop::Subscription::next(&mut lease.desktop) => lease.update_desktop(candidates).await,
             net_pkt = lease.socket.recv_from(&mut net_buf) => {
                 let Ok((n, src)) = net_pkt else { break };
                 if let Some(inner) = lease.receive(&net_buf[..n], src).await {

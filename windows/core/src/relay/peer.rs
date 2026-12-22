@@ -70,7 +70,7 @@ enum PeerPhase {
     ExpiredHostPath { addr: SocketAddr, notify_after_s: f64 },
     Checking { started_s: f64, first_ok_s: Option<f64> },
     VerifyingVideo { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64 },
-    Nominating { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64 },
+    Nominating { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64, can_retry: bool },
     Direct { since_s: f64 },
 }
 
@@ -316,9 +316,19 @@ impl RelayPeerAgent {
         Vec::new()
     }
 
+    fn fastest_reply(&self, exclude: Option<SocketAddr>, since_s: f64) -> Option<&RemoteEntry> {
+        self.remotes
+            .iter()
+            .filter(|r| Some(r.addr) != exclude && r.last_reply_s >= since_s)
+            .filter_map(|r| r.rtt_s.map(|rtt| (r, rtt)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(r, _)| r)
+    }
+
     fn nominate(&mut self, target: SocketAddr, kind: RelayCandidateKind, now_s: f64) -> Vec<PeerAction> {
+        let can_retry = matches!(self.phase, PeerPhase::Checking { .. });
         self.round.nomination = true;
-        self.phase = PeerPhase::Nominating { target, kind, tx_id: self.next_tx_id(), started_s: now_s, next_send_s: now_s };
+        self.phase = PeerPhase::Nominating { target, kind, tx_id: self.next_tx_id(), started_s: now_s, next_send_s: now_s, can_retry };
         self.viewer_tick(now_s)
     }
 
@@ -549,8 +559,7 @@ impl RelayPeerAgent {
                     actions.extend(self.send_check(None, now_s, true));
                 }
                 if let Some(first_ok) = first_ok_s
-                    && let Some(best) =
-                        self.remotes.iter().filter(|r| r.rtt_s.is_some()).min_by(|a, b| a.rtt_s.unwrap().partial_cmp(&b.rtt_s.unwrap()).unwrap())
+                    && let Some(best) = self.fastest_reply(None, f64::NEG_INFINITY)
                 {
                     let settled = self.remotes.iter().all(|r| r.rtt_s.is_some());
                     match self.quality.choice(self.mode, best, settled, first_ok, now_s) {
@@ -588,14 +597,23 @@ impl RelayPeerAgent {
                 bytes[..8].copy_from_slice(&tx_id.to_be_bytes());
                 self.seal(QdpKind::VideoProbe, &bytes, false).map(|p| PeerAction::SendDirect(p, target)).into_iter().collect()
             }
-            PeerPhase::Nominating { target, kind, tx_id, started_s, next_send_s } => {
+            PeerPhase::Nominating { target, kind, tx_id, started_s, next_send_s, can_retry } => {
                 if now_s - started_s >= 1.0 {
+                    // A check can succeed before the host verifies the reverse mapping.
+                    // Only retry once. A video probe authorizes its own address only.
+                    if can_retry
+                        && !self.video_probe_supported
+                        && let Some(other) = self.fastest_reply(Some(target), now_s - 3.0)
+                        && matches!(self.quality.choice(self.mode, other, true, started_s, now_s), path_quality::Choice::Nominate)
+                    {
+                        return self.nominate(other.addr, other.kind, now_s);
+                    }
                     return self.fail(now_s);
                 }
                 if now_s < next_send_s {
                     return Vec::new();
                 }
-                self.phase = PeerPhase::Nominating { target, kind, tx_id, started_s, next_send_s: now_s + 0.1 };
+                self.phase = PeerPhase::Nominating { target, kind, tx_id, started_s, next_send_s: now_s + 0.1, can_retry };
                 self.seal(QdpKind::Nominate, &tx_id.to_be_bytes(), false).map(|pkt| vec![PeerAction::SendDirect(pkt, target)]).unwrap_or_default()
             }
             PeerPhase::Direct { since_s } => {

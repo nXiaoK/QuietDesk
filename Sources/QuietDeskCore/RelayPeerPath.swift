@@ -194,7 +194,7 @@ public final class RelayPeerAgent {
         case idle(next: TimeInterval?)
         case checking(started: TimeInterval, firstSuccess: TimeInterval?)
         case verifyingVideo(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval)
-        case nominating(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval)
+        case nominating(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval, canRetry: Bool)
         case direct(since: TimeInterval)
         case expiredHostPath(RelayPeerAddress, notifyAfter: TimeInterval)
         case relayPreferred(until: TimeInterval)
@@ -206,6 +206,9 @@ public final class RelayPeerAgent {
         var sent = 0
         var roundTrip: TimeInterval?
         var lastReply: TimeInterval = -.infinity
+        var fastLAN: Bool {
+            kind == .host && IPv4Address(address.host)?.isPrivateLAN == true && (roundTrip ?? .infinity) <= 0.05
+        }
     }
     private struct Pending { let target: RelayPeerAddress?; let sent: TimeInterval; let keepalive: Bool }
 
@@ -373,7 +376,7 @@ public final class RelayPeerAgent {
                 resetTargetOrder()
                 return []
             }
-            if case .nominating(let target, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
+            if case .nominating(let target, _, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
                 return []
             }
             if case .verifyingVideo(let target, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
@@ -557,7 +560,7 @@ public final class RelayPeerAgent {
             if let reply = seal(.nominateAck, payload, viaRelay: false) { actions.append(.send(reply, source)) }
             return (nil, actions)
         case .nominateAck:
-            guard side == 0, source != nil, case .nominating(let target, let kind, let id, _, _) = phase,
+            guard side == 0, source != nil, case .nominating(let target, let kind, let id, _, _, _) = phase,
                   Self.transaction(payload) == id else { return (nil, []) }
             selected = target; phase = .direct(since: now)
             lastDirectReceive = now; lastKeepalive = now; lastRenominate = now; degradedSince = nil; mediaLossSample = nil; directSamples.removeAll()
@@ -601,9 +604,19 @@ public final class RelayPeerAgent {
         return nominate(target, kind, now: now)
     }
 
-    private func nominate(_ target: RelayPeerAddress, _ kind: RelayCandidate.Kind, now: TimeInterval) -> [Action] {
+    private func fastestReply(excluding target: RelayPeerAddress? = nil, since: TimeInterval = -.infinity) -> Remote? {
+        remotes.lazy.filter { $0.address != target && $0.roundTrip != nil && $0.lastReply >= since }
+            .min { ($0.roundTrip ?? .infinity) < ($1.roundTrip ?? .infinity) }
+    }
+
+    private func preferRelay(over remote: Remote, relayRTT: TimeInterval?) -> Bool {
+        guard mode == .automatic, !remote.fastLAN, let direct = remote.roundTrip, let relayRTT else { return false }
+        return Self.slower(direct, than: relayRTT)
+    }
+
+    private func nominate(_ target: RelayPeerAddress, _ kind: RelayCandidate.Kind, now: TimeInterval, canRetry: Bool = false) -> [Action] {
         round.nomination = true
-        phase = .nominating(target, kind, transaction: nextTransaction(), started: now, nextSend: now)
+        phase = .nominating(target, kind, transaction: nextTransaction(), started: now, nextSend: now, canRetry: canRetry)
         return viewerTick(now)
     }
 
@@ -631,14 +644,12 @@ public final class RelayPeerAgent {
                 if let packet = seal(.attempt, Data(), viaRelay: true) { actions.append(.sendViaRelay(packet)) }
             }
             if now - lastRelayProbe >= timing.checkingRelayProbe { actions += probeRelay(now) }
-            if let firstSuccess, let best = remotes.filter({ $0.roundTrip != nil }).min(by: { $0.roundTrip! < $1.roundTrip! }),
-               let direct = best.roundTrip {
+            if let firstSuccess, let best = fastestReply() {
                 let settled = now - firstSuccess >= timing.grace || remotes.allSatisfy { $0.roundTrip != nil }
-                let fastLAN = best.kind == .host && IPv4Address(best.address.host)?.isPrivateLAN == true && direct <= 0.05
                 let recentRelay = recentRelayRTT(now)
-                let relayKnown = fastLAN || recentRelay != nil || mode == .on || now - firstSuccess >= timing.relayWait
+                let relayKnown = best.fastLAN || recentRelay != nil || mode == .on || now - firstSuccess >= timing.relayWait
                 guard settled, relayKnown else { return actions }
-                if mode == .automatic, !fastLAN, let relay = recentRelay, Self.slower(direct, than: relay) {
+                if preferRelay(over: best, relayRTT: recentRelay) {
                     // With a single candidate, allSatisfy is true on the first reply. Let later
                     // probes correct startup jitter before committing to the relay retry interval.
                     if remotes.count == 1, now - firstSuccess < timing.grace { return actions }
@@ -651,7 +662,7 @@ public final class RelayPeerAgent {
                     phase = .verifyingVideo(best.address, best.kind, transaction: nextTransaction(), started: now, nextSend: now)
                     return actions + viewerTick(now)
                 }
-                return actions + nominate(best.address, best.kind, now: now)
+                return actions + nominate(best.address, best.kind, now: now, canRetry: true)
             }
             return now - started >= timing.attempt ? actions + fail(now) : actions
         case .verifyingVideo(let target, let kind, let id, let started, let nextSend):
@@ -664,10 +675,17 @@ public final class RelayPeerAgent {
             var payload = Data(); payload.put(id)
             payload.append(Data(repeating: 0, count: Self.maximumPayloadBytes - payload.count))
             return seal(.videoProbe, payload, viaRelay: false).map { [.send($0, target)] } ?? []
-        case .nominating(let target, let kind, let id, let started, let nextSend):
-            if now - started >= timing.nominate { return fail(now) }
+        case .nominating(let target, let kind, let id, let started, let nextSend, let canRetry):
+            if now - started >= timing.nominate {
+                // A check can succeed before the host verifies the reverse mapping.
+                // Never reuse the video probe of one address to nominate another.
+                guard canRetry, !videoProbeSupported,
+                      let other = fastestReply(excluding: target, since: now - 3),
+                      !preferRelay(over: other, relayRTT: recentRelayRTT(now)) else { return fail(now) }
+                return nominate(other.address, other.kind, now: now)
+            }
             guard now >= nextSend else { return [] }
-            phase = .nominating(target, kind, transaction: id, started: started, nextSend: now + 0.1)
+            phase = .nominating(target, kind, transaction: id, started: started, nextSend: now + 0.1, canRetry: canRetry)
             var payload = Data(); payload.put(id)
             return seal(.nominate, payload, viaRelay: false).map { [.send($0, target)] } ?? []
         case .direct(let since):

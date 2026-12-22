@@ -37,6 +37,8 @@ private final class SimulatedPeerNetwork {
     var largeChecks = 0
     var largeReplies = 0
     var dropNominationAck = false
+    var blockFirstNominationTarget = false
+    var nominationTargets: [RelayPeerAddress] = []
     var sameLAN = false
     var clockStep = 10
     private(set) var milliseconds = 0
@@ -117,6 +119,10 @@ private final class SimulatedPeerNetwork {
     }
 
     func send(_ data: Data, from sender: Endpoint, to destination: RelayPeerAddress) {
+        if sender === viewer, data.count > 5, data[5] == RelayPeerAgent.Kind.nominate.rawValue {
+            if nominationTargets.last != destination { nominationTargets.append(destination) }
+            if blockFirstNominationTarget, destination == nominationTargets.first { return }
+        }
         if data.count == RelayPeerAgent.overhead + RelayPeerAgent.maximumPayloadBytes,
            data[5] == RelayPeerAgent.Kind.videoProbe.rawValue {
             if sender === host {
@@ -547,6 +553,21 @@ func runRelayPeerPathChecks() {
         try check(summaries.map(\.reason) == [.waitingForAuthorization, .disabled, .notNegotiated, .notStarted, .noCandidates] &&
                   summaries.allSatisfy { $0.peerTrace == 1326419176 && $0.statusOnly && $0.checksIssued == 0 },
                   "Gate status counted as a failed round or lost lease correlation")
+    }
+    run("An unconfirmed nomination can use one other verified route without a new round") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .fullCone, hostNAT: .fullCone)
+        network.sameLAN = true
+        network.blockFirstNominationTarget = true
+        network.announce()
+        network.run(for: 1)
+        try check(!network.bothDirect && network.nominationTargets.count == 1, "The first nomination did not get its full window")
+        network.run(for: 1.6)
+        try check(network.bothDirect && network.nominationTargets.count == 2 &&
+                  network.viewer.agent.selected == network.nominationTargets.last &&
+                  network.viewer.states.filter { $0 == .checking }.count == 1, "No direct path via the second verified address")
+        try check(network.sendVideo(Data([7])), "No host return path after nomination retry")
+        network.run(for: 0.1)
+        try check(network.viewer.delivered.last == Data([7]), "Video missed the second path")
     }
     run("Peer probe diagnostics distinguish one-way checks and missing nomination acknowledgement") {
         let oneWay = try SimulatedPeerNetwork(viewerNAT: .fullCone, hostNAT: .fullCone)

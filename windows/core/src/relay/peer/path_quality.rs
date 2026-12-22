@@ -263,6 +263,58 @@ mod tests {
     }
 
     #[test]
+    fn nomination_retry_requires_a_fresh_reply_and_a_new_acknowledgement() {
+        let mut viewer = candidate(RelayPeerAssistMode::Automatic, RelayCandidateKind::Srflx, 0.002);
+        let mut host = RelayPeerAgent::new(1, [1; 16], [2; 32], RelayPeerAssistMode::On, false).unwrap();
+        let primary = viewer.remotes[0].addr;
+        let other = "192.168.1.3:51112".parse().unwrap();
+        relay_ack(&mut viewer);
+        // The original host ack arrives late. A signalled but unverified route is not a fallback.
+        for (port, rtt, seen) in [(51113, None, 0.1), (51114, Some(0.003), -4.0), (51112, Some(0.006), 0.1)] {
+            let mut r = RemoteEntry::new(SocketAddr::new(primary.ip(), port), RelayCandidateKind::Srflx, 0.0);
+            r.rtt_s = rtt;
+            r.last_reply_s = seen;
+            viewer.remotes.push(r);
+        }
+        let client = "192.168.1.4:60000".parse().unwrap();
+        let mut entry = RemoteEntry::new(client, RelayCandidateKind::Host, 0.0);
+        entry.rtt_s = Some(0.002);
+        host.remotes.push(entry);
+        let first = viewer.tick(0.5);
+        let old = host.receive(direct_packet(&first, QdpKind::Nominate), Some(client), 0.51).1;
+        let second = viewer.tick(1.51);
+        assert!(matches!(viewer.phase, PeerPhase::Nominating { target, .. } if target == other));
+        viewer.receive(direct_packet(&old, QdpKind::NominateAck), Some(primary), 1.52);
+        assert_eq!(viewer.selected(), None);
+        let new = host.receive(direct_packet(&second, QdpKind::Nominate), Some(client), 1.53).1;
+        viewer.receive(direct_packet(&new, QdpKind::NominateAck), Some(other), 1.54);
+        assert_eq!(viewer.selected(), Some(other));
+    }
+
+    #[test]
+    fn nomination_retry_is_bounded_and_preserves_relay_and_video_checks() {
+        for (slow, verified_video) in [(false, false), (true, false), (false, true)] {
+            let mut viewer = candidate(RelayPeerAssistMode::Automatic, RelayCandidateKind::Srflx, 0.002);
+            relay_ack(&mut viewer);
+            for port in [51112, 51113] {
+                let mut r = RemoteEntry::new(SocketAddr::new(viewer.remotes[0].addr.ip(), port), RelayCandidateKind::Srflx, 0.0);
+                r.rtt_s = Some(if slow { 0.2 } else { 0.008 });
+                r.last_reply_s = 0.2;
+                viewer.remotes.push(r);
+            }
+            viewer.video_probe_supported = verified_video;
+            viewer.nominate(viewer.remotes[0].addr, RelayCandidateKind::Srflx, 0.5);
+            viewer.tick(1.51);
+            if !slow && !verified_video {
+                assert!(matches!(viewer.phase, PeerPhase::Nominating { target, .. } if target.port() == 51112));
+                viewer.tick(2.52);
+            }
+            assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+            assert!(viewer.tick(31.0).is_empty());
+        }
+    }
+
+    #[test]
     fn authenticated_video_echo_precedes_nomination_even_on_network_refresh() {
         let (mut viewer, mut host, actions) = recover_video(true, true);
         let addr = viewer.remotes[0].addr;

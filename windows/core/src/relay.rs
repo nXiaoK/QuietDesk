@@ -1285,6 +1285,7 @@ pub struct RelayPeerAgent {
     last_attempt_sent_s: f64,
     last_keepalive_s: f64,
     last_renominate_s: f64,
+    candidates_changed_s: Option<f64>,
     direct_seq: u64,
     relay_seq: u64,
     direct_replay: RelayReplayWindow,
@@ -1323,6 +1324,7 @@ impl RelayPeerAgent {
             last_attempt_sent_s: -1e9,
             last_keepalive_s: 0.0,
             last_renominate_s: 0.0,
+            candidates_changed_s: None,
             direct_seq: 0,
             relay_seq: 0,
             direct_replay: RelayReplayWindow::default(),
@@ -1340,28 +1342,52 @@ impl RelayPeerAgent {
 
     pub fn update_candidates(&mut self, candidates: &[RelayCandidate], now_s: f64) -> Vec<PeerAction> {
         let mut merged = candidates::signalled(candidates, now_s, self.allow_loopback);
+        let signalled = !merged.is_empty();
         for learned in &self.remotes {
             if learned.kind == RelayCandidateKind::Prflx && !merged.iter().any(|r| r.addr == learned.addr) && merged.len() < candidates::MAX_REMOTES {
                 merged.push(learned.clone());
             }
         }
-        let same_set = merged.len() == self.remotes.len() && merged.iter().all(|m| self.remotes.iter().any(|o| o.addr == m.addr));
+        let mut same_set = merged.len() == self.remotes.len();
+        for remote in &mut merged {
+            if let Some(known) = self.remotes.iter().find(|old| old.addr == remote.addr) {
+                *remote = RemoteEntry { kind: remote.kind, ..known.clone() };
+            } else {
+                same_set = false;
+            }
+        }
         if same_set {
+            for remote in &mut self.remotes {
+                if let Some(updated) = merged.iter().find(|r| r.addr == remote.addr) {
+                    remote.kind = updated.kind;
+                }
+            }
+            // A validated host challenge can arrive before the first signalling message.
+            if signalled && self.side == 0 && self.mode != RelayPeerAssistMode::Off && matches!(self.phase, PeerPhase::Idle { next_s: None }) {
+                return self.start_attempt(now_s);
+            }
             return Vec::new();
         }
+        if !self.remotes.is_empty() {
+            self.candidates_changed_s = Some(now_s);
+        }
         self.remotes = merged;
+        self.cursor = 0;
         if self.mode == RelayPeerAssistMode::Off {
             return Vec::new();
         }
         if self.side == 1 {
-            self.reschedule(now_s);
-            self.host_checks_until_s = now_s + 5.0;
-            let mut out = if self.selected.is_none() { self.set_state(RelayPeerPathState::Checking) } else { Vec::new() };
-            out.extend(self.due_check(now_s));
-            return out;
+            return self.begin_host_checks(now_s);
         }
-        if matches!(self.phase, PeerPhase::Direct { .. }) {
-            return Vec::new();
+        match self.phase {
+            PeerPhase::Direct { .. } => return Vec::new(),
+            PeerPhase::Checking { started_s, first_ok_s } if !self.remotes.is_empty() => {
+                let retained = self.remotes.iter().any(|r| r.rtt_s.is_some());
+                self.phase = PeerPhase::Checking { started_s, first_ok_s: first_ok_s.filter(|_| retained) };
+                return Vec::new();
+            }
+            PeerPhase::Nominating { target, .. } if self.remotes.iter().any(|r| r.addr == target) => return Vec::new(),
+            _ => {}
         }
         self.failures = 0;
         self.start_attempt(now_s)
@@ -1544,11 +1570,7 @@ impl RelayPeerAgent {
                 if self.side != 1 || normalized_src.is_some() || self.mode == RelayPeerAssistMode::Off {
                     return (None, Vec::new());
                 }
-                self.reschedule(now_s);
-                self.host_checks_until_s = now_s + 5.0;
-                let mut actions = if self.selected.is_none() { self.set_state(RelayPeerPathState::Checking) } else { Vec::new() };
-                actions.extend(self.due_check(now_s));
-                (None, actions)
+                (None, self.begin_host_checks(now_s))
             }
         }
     }
@@ -1634,6 +1656,16 @@ impl RelayPeerAgent {
         }
     }
 
+    fn begin_host_checks(&mut self, now_s: f64) -> Vec<PeerAction> {
+        if now_s >= self.host_checks_until_s {
+            self.reschedule(now_s);
+        }
+        self.host_checks_until_s = now_s + 5.0;
+        let mut actions = if self.selected.is_none() { self.set_state(RelayPeerPathState::Checking) } else { Vec::new() };
+        actions.extend(self.host_tick(now_s));
+        actions
+    }
+
     fn host_tick(&mut self, now_s: f64) -> Vec<PeerAction> {
         let mut actions = Vec::new();
         if let Some(sel) = self.selected {
@@ -1690,6 +1722,12 @@ impl RelayPeerAgent {
         }
         if now_s - since_s >= 300.0 {
             self.failures = 0;
+        }
+        if self.candidates_changed_s.take().is_some_and(|changed| now_s - changed < 10.0) {
+            self.selected = None;
+            self.phase = PeerPhase::Idle { next_s: Some(now_s + 1.0) };
+            actions.extend(self.set_state(RelayPeerPathState::Unreachable));
+            return actions;
         }
         actions.extend(self.fail(now_s));
         actions
@@ -1750,11 +1788,17 @@ impl RelayPeerAgent {
         if let Some(pos) = self.remotes.iter().position(|r| r.addr == addr) {
             return Some(pos);
         }
-        if self.remotes.len() < candidates::MAX_REMOTES {
-            self.remotes.push(RemoteEntry::new(addr, RelayCandidateKind::Prflx, now_s));
-            return Some(self.remotes.len() - 1);
+        if self.remotes.len() == candidates::MAX_REMOTES {
+            let (oldest, _) = self
+                .remotes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.kind == RelayCandidateKind::Prflx && self.selected != Some(r.addr))
+                .min_by(|(_, a), (_, b)| a.last_reply_s.total_cmp(&b.last_reply_s))?;
+            self.remotes.remove(oldest);
         }
-        None
+        self.remotes.push(RemoteEntry::new(addr, RelayCandidateKind::Prflx, now_s));
+        Some(self.remotes.len() - 1)
     }
 
     fn set_state(&mut self, next: RelayPeerPathState) -> Vec<PeerAction> {

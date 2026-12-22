@@ -120,3 +120,106 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::relay::{PeerAction, PeerPhase, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState};
+
+    fn agent(side: u8) -> RelayPeerAgent {
+        RelayPeerAgent::new(side, [1; 16], [2; 32], RelayPeerAssistMode::On, false).unwrap()
+    }
+
+    fn peer(port: u16) -> RelayCandidate {
+        RelayCandidate { kind: RelayCandidateKind::Srflx, address: "203.0.113.1".into(), port }
+    }
+
+    #[test]
+    fn delayed_signalling_nominates_even_if_a_direct_challenge_already_taught_the_only_address() {
+        let mut viewer = agent(0);
+        let mut host = agent(1);
+        let dest = "203.0.113.1:40000".parse().unwrap();
+        let origin = "198.51.100.1:41000".parse().unwrap();
+        let probe = |actions: Vec<PeerAction>| {
+            actions
+                .into_iter()
+                .find_map(|a| match a {
+                    PeerAction::SendDirect(bytes, _) => Some(bytes),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let hello = probe(host.send_check(Some(origin), 0.0, false));
+        let check = probe(viewer.receive(&hello, Some(dest), 0.01).1);
+        let reply = probe(host.receive(&check, Some(origin), 0.02).1);
+        viewer.receive(&reply, Some(dest), 0.03);
+        assert!(viewer.verified(dest));
+        assert!(viewer.update_candidates(&[], 0.04).is_empty());
+        assert_eq!(viewer.state(), RelayPeerPathState::Relay);
+        let started = viewer.update_candidates(&[peer(40000)], 0.1);
+        assert!(started.iter().any(|a| matches!(a, PeerAction::SendViaRelay(_))));
+        assert_eq!(viewer.state(), RelayPeerPathState::Checking);
+        assert_eq!(viewer.remotes[0].kind, RelayCandidateKind::Srflx);
+        assert!(viewer.update_candidates(&[peer(40000)], 0.2).is_empty());
+    }
+
+    #[test]
+    fn refreshing_during_retry_preserves_verified_targets_deadlines_and_backoff() {
+        let mut viewer = agent(0);
+        viewer.update_candidates(&[peer(40000)], 0.0);
+        viewer.tick(5.0);
+        viewer.tick(35.0);
+        for i in 1..5 {
+            assert!(viewer.update_candidates(&[peer(40000), peer(40000 + i)], 35.0 + f64::from(i)).is_empty());
+        }
+        viewer.tick(40.0);
+        assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+        assert!(viewer.tick(99.0).is_empty());
+        viewer.tick(100.0);
+        viewer.remotes.iter_mut().find(|r| r.addr.port() == 40000).unwrap().rtt_s = Some(0.02);
+        viewer.phase = PeerPhase::Checking { started_s: 100.0, first_ok_s: Some(100.1) };
+        viewer.update_candidates(&[peer(40000), peer(40008)], 100.2);
+        assert!(viewer.verified("203.0.113.1:40000".parse().unwrap()));
+        viewer.tick(100.6);
+        assert!(matches!(viewer.phase, PeerPhase::Nominating { .. }));
+        viewer.update_candidates(&[peer(40000), peer(40012)], 100.62);
+        assert!(matches!(viewer.phase, PeerPhase::Nominating { .. }));
+    }
+
+    #[test]
+    fn recent_rebinding_gets_one_quick_retry_only_after_the_old_path_fails() {
+        let mut viewer = agent(0);
+        viewer.update_candidates(&[peer(40000)], 0.0);
+        let original = viewer.remotes[0].addr;
+        viewer.selected = Some(original);
+        viewer.phase = PeerPhase::Direct { since_s: 1.0 };
+        viewer.last_direct_recv_s = 10.0;
+        viewer.update_candidates(&[peer(41000)], 10.1);
+        assert_eq!(viewer.selected(), Some(original));
+        viewer.tick(11.0);
+        assert!(viewer.selected().is_none());
+        assert!(viewer.tick(11.9).is_empty());
+        assert!(viewer.tick(12.0).iter().any(|a| matches!(a, PeerAction::SendDirect(_, addr) if addr.port()==41000)));
+        viewer.tick(17.0);
+        assert!(viewer.tick(18.0).is_empty());
+        assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+    }
+
+    #[test]
+    fn proved_mapping_can_replace_the_oldest_unselected_learned_target() {
+        let mut host = agent(1);
+        host.update_candidates(&[peer(40000)], 0.0);
+        for i in 1..MAX_REMOTES {
+            let addr = format!("198.51.100.1:{}", 30000 + i).parse().unwrap();
+            let idx = host.index_for_verified(addr, i as f64).unwrap();
+            host.remotes[idx].last_reply_s = i as f64;
+        }
+        let selected = host.remotes[1].addr;
+        host.selected = Some(selected);
+        let fresh = "203.0.113.5:60000".parse().unwrap();
+        assert!(host.index_for_verified(fresh, 30.0).is_some());
+        assert_eq!(host.remotes.len(), MAX_REMOTES);
+        assert!(host.remotes.iter().any(|r| r.addr == selected));
+        assert!(host.remotes.iter().any(|r| r.kind == RelayCandidateKind::Srflx));
+    }
+}

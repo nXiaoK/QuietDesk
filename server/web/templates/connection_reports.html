@@ -3,7 +3,7 @@
 {{if .RelayUDP}}<span class="badge badge-info" title="中继 UDP 已确认关键帧">中继 UDP</span>
 {{else if .RelayAttempted}}<span class="badge badge-neutral" title="已选择或请求中继 UDP，未记录该路径的关键帧确认">中继 UDP 未确认</span>{{end}}
 {{if .TCP}}<span class="badge badge-warn">TCP</span>{{end}}
-{{if not (or .P2P .RelayAttempted .TCP)}}{{if .Report.MediaRoute}}{{.Report.MediaRoute}}{{else}}—{{end}}{{end}}
+{{if not (or .P2P .RelayAttempted .TCP)}}{{or .LastMedia "—"}}{{end}}
 {{end}}
 
 {{define "connection-reports"}}{{$d:=.Data}}{{$q:=$d.Query}}
@@ -22,6 +22,8 @@
     <div><dt>最后上报</dt><dd>{{.Received}}</dd></div>
     <div><dt>记录时长</dt><dd>{{.Duration}}</dd></div>
     <div><dt>结束原因</dt><dd>{{or .Reason "—"}}</dd></div>
+    <div><dt>连接入口</dt><dd>{{or .Entry "—"}}</dd></div>
+    <div><dt>最后上报的视频路径</dt><dd>{{or .LastMedia "—"}}</dd></div>
     <div><dt>接通耗时</dt><dd>{{with $r.ConnectedMS}}{{.}} ms{{else}}—{{end}}</dd></div>
     <div><dt>首帧耗时</dt><dd>{{with $r.FirstFrameMS}}{{.}} ms{{else}}—{{end}}</dd></div>
     <div><dt>往返延时</dt><dd>{{with $r.RoundTripMS}}{{.}} ms{{else}}—{{end}}</dd></div>
@@ -66,7 +68,8 @@
 </div>
 <section class="session-log record-panel">
   <div class="panel-head"><div><h2>连接记录{{if $d.Failed}} <span class="badge badge-warn">失败、中断或拒绝 {{$d.Failed}}</span>{{end}}</h2>
-    <p class="panel-sub">按上报端分别计数，路径可能重叠。中继 UDP 仅统计已确认关键帧的记录。每台设备最多保留 512 条，最长 {{$d.RetainDays}} 天。</p></div>
+    <p class="panel-sub">按上报端分别计数，路径可能重叠。中继 UDP 仅统计已确认关键帧的记录。每台设备最多保留 512 条，最长 {{$d.RetainDays}} 天。</p>
+    {{if or (eq ($q.Get "transport") "p2pThenTCP") (eq ($q.Get "transport") "p2pThenRelayUDP")}}<p class="panel-sub">仅匹配同一媒体跟踪号下，先记录 P2P、再确认所选路径的时间线。缺失或已截断的事件不参与判断。</p>{{end}}</div>
     {{if $d.Rows}}<div class="action-row"><a class="btn btn-ghost" href="{{$d.Link "format" "csv"}}">导出筛选结果 CSV</a>
       <a class="btn" href="{{$d.Link "format" "json"}}">导出含日志的 JSON</a></div>{{end}}
   </div>

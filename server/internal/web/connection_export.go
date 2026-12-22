@@ -29,12 +29,25 @@ func reportMetric[T uint32 | uint64](value *T) string {
 
 func reportCSVRow(row connectionReportRow) []string {
 	r := row.Report
-	return []string{row.DetailID(), row.Start(), row.Received(), reportCSVText(row.Account), reportCSVText(row.Device), strconv.Itoa(row.NID),
+	fields := []string{row.DetailID(), row.Start(), row.Received(), reportCSVText(row.Account), reportCSVText(row.Device), strconv.Itoa(row.NID),
 		reportCSVText(row.Platform), r.Version, r.Role, r.Entry, r.Result, r.Reason, r.PeerPlatform, r.ControlRoute, r.MediaRoute,
 		strconv.FormatBool(row.P2P), strconv.FormatBool(row.RelayUDP), strconv.FormatBool(row.TCP), fmt.Sprint(r.DurationMS),
 		reportMetric(r.ConnectedMS), reportMetric(r.FirstFrameMS), reportMetric(r.RoundTripMS), r.Codec, fmt.Sprint(r.Width), fmt.Sprint(r.Height),
 		fmt.Sprint(r.FPS), fmt.Sprint(r.VideoKbps), reportMetric(r.SentBytes), reportMetric(r.ReceivedBytes), fmt.Sprint(row.ConnectionID),
 		fmt.Sprint(row.PeerTrace), fmt.Sprint(len(r.Media)), fmt.Sprint(len(r.Peers)), strconv.FormatBool(row.RelayAttempted)}
+	// A normal end can follow an earlier disruption. Keep the event and
+	// heartbeat measurements together instead of using the last session RTT.
+	last := -1
+	for i, m := range r.Media {
+		if m.Cause >= 14 && m.Cause <= 16 && (last < 0 || m.AtMS >= r.Media[last].AtMS) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return append(fields, "", "", "", "")
+	}
+	m := r.Media[last]
+	return append(fields, fmt.Sprint(m.AtMS), codeText(mediaReasons[:], m.Cause), reportMetric(m.PongAgeMS), reportMetric(m.VideoAgeMS))
 }
 
 func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Request, s *Session, f reportQuery, format string) {
@@ -67,7 +80,8 @@ func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Requ
 			return
 		}
 		writer = csv.NewWriter(response)
-		if err := writer.Write([]string{"记录", "开始 UTC", "接收 UTC", "账号", "设备名称", "设备 ID", "平台", "版本", "角色", "入口", "结果", "原因", "对端平台", "控制线路", "视频线路", "P2P", "中继 UDP 已确认关键帧", "TCP", "时长 ms", "接通 ms", "首帧 ms", "往返 ms", "编码", "宽", "高", "目标帧率", "目标码率 kbps", "发送字节", "接收字节", "媒体跟踪号", "打洞跟踪号", "媒体事件数", "打洞事件数", "已尝试中继 UDP"}); err != nil {
+		if err := writer.Write([]string{"记录", "开始 UTC", "接收 UTC", "账号", "设备名称", "设备 ID", "平台", "版本", "角色", "入口", "结果", "原因", "对端平台", "控制线路", "视频线路", "P2P", "中继 UDP 已确认关键帧", "TCP", "时长 ms", "接通 ms", "首帧 ms", "往返 ms", "编码", "宽", "高", "目标帧率", "目标码率 kbps", "发送字节", "接收字节", "媒体跟踪号", "打洞跟踪号", "媒体事件数", "打洞事件数", "已尝试中继 UDP",
+			"最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms"}); err != nil {
 			return
 		}
 	} else {

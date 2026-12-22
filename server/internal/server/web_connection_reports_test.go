@@ -36,7 +36,7 @@ func TestWebConnectionReports(t *testing.T) {
 	}
 	zero := uint64(0)
 	age := uint32(45)
-	event := wire.ConnectionReport{Version: "0.7.129", Role: "viewer", StartedAt: f.clock().Unix(), Result: "ended", ControlRoute: "relay", DurationMS: 4500, FirstFrameMS: &zero,
+	event := wire.ConnectionReport{Version: "0.7.129", Role: "viewer", Entry: "id", StartedAt: f.clock().Unix(), Result: "ended", ControlRoute: "relay", MediaRoute: "relayTCP", DurationMS: 4500, FirstFrameMS: &zero,
 		Media: []wire.MediaTransition{{AtMS: 800, Phase: 2, Path: 1, RelayedUDP: true, ConnectionID: 990}, {AtMS: 4200, Phase: 2, Path: 2, Cause: 15, PongAgeMS: &age, ConnectionID: 990}},
 		Peers: []wire.PeerObservation{{AtMS: 2300, Reason: 11, PeerTrace: 770}}}
 	for i := 1; i <= 70; i++ {
@@ -75,7 +75,7 @@ func TestWebConnectionReports(t *testing.T) {
 	}
 	detail := "?id=" + strconv.FormatInt(id, 10)
 	page := admin.get(path+detail, http.StatusOK)
-	for _, text := range []string{"连接时间线", "直连已建立", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON"} {
+	for _, text := range []string{"连接时间线", "直连已建立", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP"} {
 		if !strings.Contains(page.body, text) {
 			t.Fatal("missing detail", text)
 		}
@@ -103,6 +103,9 @@ func TestWebConnectionReports(t *testing.T) {
 	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(download.body, "\ufeff"))).ReadAll()
 	if err != nil || len(rows) != 71 || rows[1][4] != "'=device <tag>" || rows[1][10] != "interrupted" {
 		t.Fatal("CSV formula, rows or order", err)
+	}
+	if fields := rows[1]; strings.Join(fields[len(fields)-4:], ",") != "4200,画面恢复超时,45," {
+		t.Fatal("missing failure time or wrong event metrics")
 	}
 	var audits int
 	if err = f.db.QueryRow("SELECT count(*) FROM audit WHERE action='admin.connection-reports.export'").Scan(&audits); err != nil || audits != 4 {
@@ -155,7 +158,7 @@ func TestRelayUDPSelectionNeedsKeyframeConfirmation(t *testing.T) {
 	send()
 	url := path + "?transport=relayUnconfirmed"
 	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(admin.get(url+"&format=csv", http.StatusOK).body, "\ufeff"))).ReadAll()
-	if err != nil || len(rows) != 2 || rows[1][16] != "false" || rows[1][len(rows[1])-1] != "true" {
+	if err != nil || len(rows) != 2 || rows[1][16] != "false" || rows[1][33] != "true" {
 		t.Fatal("unconfirmed relay CSV", err)
 	}
 	var reports []struct{ P2P, RelayUDP, RelayUDPAttempted, TCP bool }
@@ -171,5 +174,43 @@ func TestRelayUDPSelectionNeedsKeyframeConfirmation(t *testing.T) {
 	send()
 	if !strings.Contains(admin.get(path+"?transport=relayUDP", http.StatusOK).body, "共 1 条记录") {
 		t.Fatal("lost committed relay")
+	}
+}
+
+func TestWebOrderedP2PPaths(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	admin := phaseBrowser(f, phaseAccount(t, f, "ordered-admin", "admin"))
+	c := f.device()
+	f.logIn(c, phaseAccount(t, f, "ordered-user", "user").Username)
+	send := func(n int, media ...wire.MediaTransition) {
+		item := wire.ConnectionReport{ReportID: fmt.Sprintf("%032x", n), Version: "1.0.0", Role: "viewer", Result: "ended",
+			StartedAt: f.clock().Unix(), DurationMS: 4000, Media: media}
+		signed[wire.OKResponse](t, c, http.MethodPost, wire.ConnectionReportPath, item, http.StatusOK)
+	}
+	p := wire.MediaTransition{AtMS: 1500, Phase: 7, Path: 1, ConnectionID: 6, RelayedUDP: true, DirectPeer: true}
+	node := wire.MediaTransition{AtMS: 2000, Phase: 2, Path: 1, ConnectionID: 6, RelayedUDP: true}
+	tcp := wire.MediaTransition{AtMS: 2600, Phase: 2, Path: 3, ConnectionID: 6}
+	send(1, node, p) // arrival order is not necessarily timestamp order
+	send(2, p, tcp)
+	send(3, p, node, tcp)
+	p.AtMS = 3000
+	send(4, node, tcp, p) // TCP to P2P upgrade
+	p.AtMS = 1000
+	p.ConnectionID++
+	send(5, p, node, tcp) // separate media connections in one report
+	p.ConnectionID--
+	node.Phase, tcp.Phase = 1, 1
+	send(6, p, node, tcp) // attempts, no confirmed fallback
+	for transport, last := range map[string]string{"p2pThenTCP": "2", "p2pThenRelayUDP": "1"} {
+		path := "/admin/connection-reports?transport=" + transport
+		var got []struct{ Report wire.ConnectionReport }
+		if err := json.Unmarshal([]byte(admin.get(path+"&format=json", http.StatusOK).body), &got); err != nil ||
+			len(got) != 2 || !strings.HasSuffix(got[0].Report.ReportID, "3") || !strings.HasSuffix(got[1].Report.ReportID, last) {
+			t.Fatalf("%s wrong order or path, got %d rows, error %v", transport, len(got), err)
+		}
+		if page := admin.get(path, http.StatusOK).body; !strings.Contains(page, "共 2 条记录") || !strings.Contains(page, "同一媒体跟踪号") {
+			t.Fatal("list/filter mismatch", transport)
+		}
 	}
 }

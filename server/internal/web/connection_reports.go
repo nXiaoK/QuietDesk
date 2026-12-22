@@ -16,6 +16,21 @@ import (
 
 const connectionReportsPath = "/admin/connection-reports"
 
+// Summary flags are cumulative and don't encode order. Match a later committed
+// path on the same media connection, never a probe, retry or a separate dial.
+// Only inspect the bounded timeline of rows with both summary flags.
+const afterP2P = ` AND EXISTS (
+    SELECT 1 FROM json_each(r.payload, '$.mediaTransitions') m
+    GROUP BY json_extract(m.value,'$.connectionID')
+    HAVING MIN(CASE WHEN json_extract(m.value,'$.phase') IN (2,7)
+                     AND json_extract(m.value,'$.path')=1 AND json_extract(m.value,'$.directPeer')=1
+                    THEN json_extract(m.value,'$.atMs') END)
+         < MAX(CASE WHEN json_extract(m.value,'$.phase')=2 AND `
+const confirmedAt = ` THEN json_extract(m.value,'$.atMs') END))`
+const tcpAfterP2P = "r.p2p=1 AND r.tcp=1" + afterP2P + `json_extract(m.value,'$.path') IN (2,3)` + confirmedAt
+const nodeAfterP2P = "r.p2p=1 AND r.relay_udp=1" + afterP2P + `json_extract(m.value,'$.path')=1
+    AND json_extract(m.value,'$.relayedUDP')=1 AND COALESCE(json_extract(m.value,'$.directPeer'),0)=0` + confirmedAt
+
 type connectionReportRow struct {
 	ID             int64                 `json:"id"`
 	ReceivedAt     int64                 `json:"receivedAt"`
@@ -79,6 +94,7 @@ func parseReportQuery(q url.Values, cutoff int64) (reportQuery, error) {
 			clause := map[string]string{
 				"p2p": "r.p2p=1", "relayUDP": "r.relay_udp=1", "tcp": "r.tcp=1",
 				"mixed": "r.p2p=1 AND r.tcp=1", "noP2P": "r.p2p=0",
+				"p2pThenTCP": tcpAfterP2P, "p2pThenRelayUDP": nodeAfterP2P,
 				"relayUnconfirmed": "r.relay_attempted=1 AND r.relay_udp=0",
 			}[value]
 			if clause == "" {
@@ -222,6 +238,20 @@ func (row connectionReportRow) Reason() string {
 func (row connectionReportRow) Route() string {
 	return map[string]string{"direct": "直连", "relay": "中继", "tailnet": "组网", "unavailable": "待定"}[row.Report.ControlRoute]
 }
+func (row connectionReportRow) Entry() string {
+	return map[string]string{
+		"account": "账号设备", "id": "设备 ID", "manual": "手动连接", "lan": "局域网", "relay": "中继",
+		"invite": "邀请", "assist": "临时协助", "incoming": "接入请求", "unattended": "无人值守", "browser": "浏览器",
+	}[row.Report.Entry]
+}
+func (row connectionReportRow) LastMedia() string {
+	return map[string]string{
+		"negotiating": "协商中", "reconnecting": "重连中", "paused": "暂停", "udpTrial": "探测 UDP",
+		"directCompatibleTCP": "直连共享 TCP", "relayCompatibleTCP": "中继共享 TCP", "tailnetCompatibleTCP": "组网共享 TCP",
+		"directTCP": "直连 TCP", "relayTCP": "中继 TCP", "tailnetTCP": "组网 TCP",
+		"directUDP": "直连 UDP", "relayUDP": "中继 UDP", "tailnetUDP": "组网 UDP", "punchedUDP": "P2P",
+	}[row.Report.MediaRoute]
+}
 func (row connectionReportRow) Picture() string {
 	report := row.Report
 	var details []string
@@ -251,6 +281,10 @@ func (p connectionLogPage) Selects() []connectionFilter {
 		{"platform", "平台", []connectionOption{{"macos", "macOS"}, {"windows", "Windows"}, {"ios", "iOS / iPadOS"}, {"android", "Android"}, {"linux", "Linux"}}},
 		{"role", "角色", []connectionOption{{"viewer", "主控"}, {"host", "被控"}}},
 		{"result", "结果", []connectionOption{{"connecting", "连接发起"}, {"connected", "已接通"}, {"ended", "已结束"}, {"failed", "失败"}, {"interrupted", "中断"}, {"denied", "拒绝"}, {"cancelled", "取消"}}},
-		{"transport", "路径记录", []connectionOption{{"p2p", "P2P"}, {"relayUDP", "中继 UDP 已确认关键帧"}, {"relayUnconfirmed", "中继 UDP 未确认关键帧"}, {"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"}}},
+		{"transport", "路径记录", []connectionOption{
+			{"p2p", "P2P"}, {"p2pThenRelayUDP", "P2P 后切至中继 UDP"}, {"p2pThenTCP", "P2P 后切至 TCP"},
+			{"relayUDP", "中继 UDP 已确认关键帧"}, {"relayUnconfirmed", "中继 UDP 未确认关键帧"},
+			{"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"},
+		}},
 	}
 }

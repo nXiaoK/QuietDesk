@@ -2,6 +2,7 @@
 
 use crate::tailnet_bridge;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError, DeviceId, SessionId};
+use quietdesk_core::connection_report::{ConnectionAttempt, Entry, Role};
 use quietdesk_core::error::{DeskError, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,6 +98,8 @@ pub struct AccountState {
     pub directory_epoch: u64,
     #[serde(default)]
     pub relay_epoch: u64,
+    #[serde(default)]
+    connection_report_revision: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -114,6 +117,8 @@ struct AccountFeatures {
     platform_relay: bool,
     #[serde(default)]
     temporary_assist: bool,
+    #[serde(default)]
+    connection_reports: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -171,6 +176,13 @@ impl AccountState {
 
     fn peer_cutoff(&self, owner: (Uuid, u64), peer: Uuid) -> Option<i64> {
         (self.owner() == Some(owner) && self.lists(peer)).then(|| self.revocation_cutoff(peer))
+    }
+
+    fn report_revision(&self) -> Option<&str> {
+        (self.signed_in()
+            && self.server.features.connection_reports
+            && quietdesk_core::connection_report::valid_revision(&self.connection_report_revision))
+        .then_some(self.connection_report_revision.as_str())
     }
 
     pub fn signed_in(&self) -> bool {
@@ -267,7 +279,21 @@ pub fn active() -> Result<Arc<Kernel>> {
         .ok_or_else(|| DeskError::invalid("尚未登录账号"))
 }
 
+pub fn begin_report(role: Role, entry: Entry) -> ConnectionAttempt {
+    active()
+        .map(|k| k.begin_report(role, entry))
+        .unwrap_or_default()
+}
+
 impl Kernel {
+    pub fn begin_report(self: &Arc<Self>, role: Role, entry: Entry) -> ConnectionAttempt {
+        let snapshot = self.state.borrow();
+        snapshot
+            .report_revision()
+            .map(|revision| ConnectionAttempt::start(self.clone(), revision, role, entry))
+            .unwrap_or_default()
+    }
+
     fn start(config: &Value) -> Result<Self> {
         let abi = Abi::load()?;
         let config =
@@ -510,12 +536,15 @@ pub fn execute(input: &str) -> String {
                 "account.state"
                     | "account.logout"
                     | "account.settings.set"
+                    | "account.connectionReports.set"
                     | "account.devices.remove"
             ) && let Ok(reply) = serde_json::from_str::<Value>(&raw)
                 && let Some(result) = reply.get("result")
             {
                 match operation {
-                    "account.settings.set" | "account.devices.remove" => {
+                    "account.settings.set"
+                    | "account.devices.remove"
+                    | "account.connectionReports.set" => {
                         let _ = kernel.refresh_state();
                     }
                     _ => kernel.observe(operation, result, generation),
@@ -529,6 +558,27 @@ pub fn execute(input: &str) -> String {
 
 #[cfg(test)]
 mod account_line_tests {
+    #[test]
+    fn reports_require_current_membership_feature_and_separate_consent() {
+        let revision = "b".repeat(32);
+        let mut state = serde_json::json!({"rev": 3, "phase": "loggedIn", "account":{"id":uuid::Uuid::new_v4()},
+            "server":{"features":{"connectionReports":true}}, "telemetryRevision":revision});
+        let read = |s: &serde_json::Value| {
+            serde_json::from_value::<super::AccountState>(s.clone())
+                .unwrap()
+                .report_revision()
+                .map(str::to_owned)
+        };
+        assert!(read(&state).is_none());
+        state["connectionReportRevision"] = serde_json::json!(revision);
+        assert_eq!(read(&state).unwrap(), revision);
+        state["phase"] = serde_json::json!("loggedOut");
+        assert!(read(&state).is_none());
+        state["phase"] = serde_json::json!("loggedIn");
+        state["server"]["features"] = serde_json::json!({});
+        assert!(read(&state).is_none());
+    }
+
     use super::*;
 
     #[test]

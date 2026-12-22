@@ -35,6 +35,9 @@ use quietdesk_core::clipboard::{
 };
 use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::collaboration::{Effect, Point, Surface, SurfaceAction};
+use quietdesk_core::connection_report::{
+    Control as ReportControl, Entry as ReportEntry, Reason as ReportReason, Role as ReportRole,
+};
 use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
@@ -1897,6 +1900,16 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     VIEWERS.lock().unwrap().insert(handle, bridge.clone());
 
+    let entry = if cfg.account_secret.is_some() || cfg.account_approved.is_some() {
+        ReportEntry::Id
+    } else if account_target.is_some() || team_device.is_some() {
+        ReportEntry::Account
+    } else if legacy.as_ref().is_some_and(|(_, _, relay)| relay.is_some()) {
+        ReportEntry::Relay
+    } else {
+        ReportEntry::Manual
+    };
+    let report = account_bridge::begin_report(ReportRole::Viewer, entry);
     let host = cfg.host;
     let port = cfg.port;
     let auto_reconnect = cfg.auto_reconnect
@@ -1920,6 +1933,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         let run_identity = identity.clone();
         let run_storage = storage_dir.clone();
 
+        let current = &report;
         let end = reliability::run(
             quality,
             auto_reconnect,
@@ -2107,6 +2121,14 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 }
             },
             move |(stream, hello, relay_bridge, tailnet_bridge, account_route), attempt| {
+                let control = if relay_bridge.is_some() {
+                    ReportControl::Relay
+                } else if tailnet_bridge.is_some() || account_route.as_ref().is_some_and(|route| route.diagnostic_route() == "tailnet") {
+                    ReportControl::Tailnet
+                } else {
+                    ReportControl::Direct
+                };
+                let attempt = attempt.with_report(current.select(control));
                 let proxied_direct = account_route.as_ref().map_or_else(
                     || relay_bridge.is_none() && tailnet_bridge.is_none() && outbound_proxy::required(ProxyScope::Direct),
                     |route| route.proxied_direct(),
@@ -2211,6 +2233,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         )
         .await;
 
+        report.finish(ReportReason::viewer(&end)).await;
         session_ref.shared.lock().unwrap().events.push_back(json!({
             "event": "ended",
             "reason": end.reason,

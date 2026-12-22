@@ -11,6 +11,9 @@ mod platform_relay;
 mod trust;
 
 use crate::account_session::RouteKind;
+use quietdesk_core::connection_report::{
+    Control as ReportControl, Entry as ReportEntry, Reason as ReportReason, Role as ReportRole,
+};
 
 use openssl::rand::rand_bytes;
 use quietdesk_core::audio::{AudioEncoder, INTERLEAVED_SAMPLES};
@@ -1296,6 +1299,18 @@ async fn serve_mobile_host(
             .peer_addr()
             .map(|peer| instance.session_route(peer))
             .unwrap_or_default();
+        let entry = match &authorization {
+            Authorization::Account(grant) if grant.is_id() => ReportEntry::Id,
+            Authorization::Account(_) => ReportEntry::Account,
+            _ => ReportEntry::Incoming,
+        };
+        let report = crate::account_bridge::begin_report(ReportRole::Host, entry);
+        let control = match route {
+            Some(RouteKind::Relay) => ReportControl::Relay,
+            Some(RouteKind::Line) => ReportControl::Tailnet,
+            None if relay_device_id.is_some() => ReportControl::Relay,
+            None => ReportControl::Direct,
+        };
         let mut id_session = match &authorization {
             Authorization::Account(grant) => match grant.begin_id(route).await {
                 Ok(session) if grant.valid() && !*stop_rx.borrow() => session,
@@ -1332,6 +1347,7 @@ async fn serve_mobile_host(
         let local_addr = stream.get_ref().local_addr().ok();
         let observed_udp = instance.clone();
         let connections = HostConnections {
+            report: report.select(control),
             relay_assist: stream
                 .get_ref()
                 .peer_addr()
@@ -1513,6 +1529,13 @@ async fn serve_mobile_host(
         ingress.reset_transports();
         peer.finished().await;
         drop(organization_session);
+        report
+            .finish(if ending {
+                ReportReason::Local
+            } else {
+                ReportReason::error(&reason)
+            })
+            .await;
         if let Some(session) = &mut id_session {
             session.finish("ok");
         }

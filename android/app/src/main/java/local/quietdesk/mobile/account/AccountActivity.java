@@ -93,11 +93,13 @@ public final class AccountActivity extends Activity {
                 error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" +
                 mailUnavailable(server) + "|" + failure.isEmpty();
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
-            TelemetryPreference preference = TelemetryPreference.from(state);
             key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" +
                     state.optJSONObject("account") + "|" + supportsTemporaryAssistance(server) + "|" +
-                    (SessionNotesScope.from(state) != null) + "|" + (preference == null ? "absent" : preference.enabled()) +
-                    "|" + state.optLong("directoryEpoch", -1);
+                    (SessionNotesScope.from(state) != null) + "|" + state.optLong("directoryEpoch", -1);
+            for (var kind : TelemetryPreference.Kind.values()) {
+                TelemetryPreference preference = TelemetryPreference.from(state, kind);
+                key += "|" + (preference == null ? "absent" : preference.enabled());
+            }
         }
         if (!key.equals(renderKey)) {
             renderKey = key;
@@ -241,7 +243,9 @@ public final class AccountActivity extends Activity {
             button("添加其他设备", true, this::showEnrollmentQr);
             button("确认其他设备的设备码", false, () -> textDialog("确认另一台设备", "设备码", "", this::lookupCode));
             button("网页管理", false, this::openWebManagement);
-            renderTelemetry(TelemetryPreference.from(snapshot));
+            for (var kind : TelemetryPreference.Kind.values()) {
+                renderTelemetry(TelemetryPreference.from(snapshot, kind));
+            }
             JSONArray notices = snapshot.optJSONArray("notices");
             if (notices != null) {
                 for (int i = 0; i < notices.length(); i++) {
@@ -272,20 +276,26 @@ public final class AccountActivity extends Activity {
 
     private void renderTelemetry(TelemetryPreference preference) {
         if (preference == null) return;
-        title("本设备的故障统计");
+        String name = preference.kind().title;
+        boolean connections = preference.kind() == TelemetryPreference.Kind.CONNECTIONS;
+        title("本设备的" + name);
         String description = preference.enabled() ? "已开启 · " : "已关闭 · ";
-        add(ui.text(description + preference.server() + "\n只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。",
-                14, ui.muted, false), 6);
-        button(preference.enabled() ? "关闭故障统计" : "开启故障统计…", false, () -> {
+        String summary = connections
+                ? "逐次记录连接和传输切换。管理员可按账号和设备查看和导出，最多保留 14 天。"
+                : "只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。";
+        add(ui.text(description + preference.server() + "\n" + summary, 14, ui.muted, false), 6);
+        button(preference.enabled() ? "关闭" + name : "开启" + name + "…", false, () -> {
             if (changingTelemetry) return;
             if (preference.enabled()) { changeTelemetry(preference); return; }
             if (HostCaptureService.isRemoteControlAllowed()) {
-                message("请先关闭本机远程控制，再在本机开启故障统计。");
+                message("请先关闭本机远程控制，再在本机开启" + name + "。");
                 return;
             }
-            ui.alert().setTitle("允许发送本设备的故障统计？")
-                    .setMessage("接收服务器 " + preference.server() +
-                            "\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类。Android 11 及以上还会在重启应用后检查上次崩溃或无响应的分类。不会发送画面、输入、剪贴板、连接地址、堆栈或原始日志。可随时关闭。")
+            String details = connections
+                    ? "开启后自动发送新连接的时间、结果、平台、线路、质量指标和切换事件。管理员可按账号和设备查看和导出。不上传画面、输入、剪贴板、密码、连接地址或原始日志。关闭后停止上报并清空待发送记录。"
+                    : "请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类。Android 11 及以上还会在重启应用后检查上次崩溃或无响应的分类。不会发送画面、输入、剪贴板、连接地址、堆栈或原始日志。可随时关闭。";
+            ui.alert().setTitle("允许发送本设备的" + name + "？")
+                    .setMessage("接收服务器 " + preference.server() + "\n" + details)
                     .setNegativeButton("取消", null)
                     .setPositiveButton("允许发送", (d, w) -> changeTelemetry(preference)).show();
         });
@@ -293,15 +303,15 @@ public final class AccountActivity extends Activity {
 
     private void changeTelemetry(TelemetryPreference reviewed) {
         if (changingTelemetry || isFinishing() || isDestroyed()) return;
-        if (!reviewed.canChange(TelemetryPreference.from(account.state()), HostCaptureService.isRemoteControlAllowed())) {
+        if (!reviewed.canChange(TelemetryPreference.from(account.state(), reviewed.kind()), HostCaptureService.isRemoteControlAllowed())) {
             message("账号或远程控制状态已变化，请重新确认。");
             return;
         }
         changingTelemetry = true;
-        account.call("account.telemetry.set", reviewed.change(), (result, error) -> {
+        account.call(reviewed.kind().operation, reviewed.change(), (result, error) -> {
             changingTelemetry = false;
             if (!error.isEmpty() || result == null || !reviewed.acknowledged(result.optString("revision"))) {
-                message("未能确认故障统计设置，请刷新后重试。");
+                message("未能确认" + reviewed.kind().title + "设置，请刷新后重试。");
             }
         });
     }

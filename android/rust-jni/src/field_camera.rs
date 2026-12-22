@@ -10,6 +10,9 @@ use crate::{INTERLEAVED_SAMPLES, NEXT_HANDLE, RUNTIME};
 use quietdesk_core::audio::{AudioEncoder, AudioPacket};
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability::*};
 use quietdesk_core::collaboration::{Access, Effect, Packet, Receiver, TalkAction, TalkControl};
+use quietdesk_core::connection_report::{
+    ConnectionReport, Control as ReportControl, Entry, Reason, Role,
+};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::peer::{self, PeerEvent, PeerHandle};
 use quietdesk_core::session_permissions::SessionPermission as Grant;
@@ -39,6 +42,7 @@ enum Command {
 }
 
 struct Session {
+    report: ConnectionReport,
     stop: watch::Sender<bool>,
     command: mpsc::Sender<Command>,
     events: Mutex<VecDeque<Value>>,
@@ -151,7 +155,9 @@ fn start(code: Option<String>) -> u64 {
     }
     let (stop, mut stopped) = watch::channel(false);
     let (command, mut commands) = mpsc::channel(8);
+    let report = kernel.begin_report(Role::Host, Entry::Assist);
     let session = Arc::new(Session {
+        report: report.select(ReportControl::Relay),
         stop,
         command,
         events: Default::default(),
@@ -185,6 +191,7 @@ fn start(code: Option<String>) -> u64 {
             });
             result
         }.await;
+        report.finish(result.as_ref().err().map_or(Reason::Local, Reason::error)).await;
         session.voice.lock().unwrap().configure_revision(None);
         let mut events = session.events.lock().unwrap();
         events.clear();
@@ -389,6 +396,7 @@ where
     let mut last_jpeg: Option<Vec<u8>> = None;
     let started = Instant::now();
     let mut announce_reset = true;
+    session.report.assistance_connected(None);
     admitted.send_replace(true);
     session.publish(json!({"event":"admitted","voice":voice_supported}));
     loop {
@@ -577,6 +585,7 @@ where
                     }
                     Next::Local(Some(Command::Frame(jpeg))) if !frozen && ready => {
                         send_frame(peer, id, &jpeg)?;
+                        session.report.first_frame();
                         last_jpeg = Some(jpeg);
                         ready = false;
                     }

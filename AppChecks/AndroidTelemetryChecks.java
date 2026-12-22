@@ -7,12 +7,19 @@ public final class AndroidTelemetryChecks {
 
     private static TelemetryPreference choice(String server, String owner, String device, long epoch,
                                               String revision, boolean supported) {
-        return TelemetryPreference.checked("loggedIn", server, owner, device, epoch, revision, supported);
+        return TelemetryPreference.checked(TelemetryPreference.Kind.INCIDENTS, "loggedIn", server, owner, device, epoch, revision, supported);
     }
 
     public static void main(String[] args) throws Exception {
         var off = choice("server", "owner", "device", 5, "", true);
         var on = choice("server", "owner", "device", 5, REVISION, true);
+        var reports = TelemetryPreference.checked(TelemetryPreference.Kind.CONNECTIONS, "loggedIn", "server", "owner", "device", 5, "", true);
+        if (reports == null || reports.enabled() || !reports.canChange(reports, false)
+                || reports.canChange(off, false) || reports.canChange(reports, true)
+                || !reports.kind().operation.equals("account.connectionReports.set")
+                || TelemetryPreference.checked(TelemetryPreference.Kind.CONNECTIONS, "loggedIn", "server", "owner", "device", 5, "", false) != null) {
+            throw new AssertionError("independent connection report consent and old servers");
+        }
         if (off.enabled() || !on.enabled() || !off.canChange(off, false) || off.canChange(off, true)
                 || !on.canChange(on, true) || off.canChange(null, false) || off.canChange(on, false)) {
             throw new AssertionError("only grant from a local review, always allow revocation");
@@ -26,7 +33,7 @@ public final class AndroidTelemetryChecks {
         if (choice("server", "owner", "device", 5, "", false) != null
                 || choice("server", "owner", "device", 5, "invalid", true) != null
                 || !on.equals(choice("server", "owner", "device", 5, REVISION, false))
-                || TelemetryPreference.checked("loggedOut", "server", "owner", "device", 5, REVISION, true) != null
+                || TelemetryPreference.checked(TelemetryPreference.Kind.INCIDENTS, "loggedOut", "server", "owner", "device", 5, REVISION, true) != null
                 || !on.acknowledged("") || on.acknowledged(REVISION) || !off.acknowledged(REVISION)
                 || off.acknowledged("") || off.acknowledged("unexpected")) {
             throw new AssertionError("consent scope or receipt");

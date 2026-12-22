@@ -2,6 +2,7 @@ use crate::account_bridge::{self, Kernel, account_error};
 use crate::{BridgeViewerPlatform, NEXT_HANDLE, RUNTIME, VIEWERS, ViewerBridgeSession};
 use quietdesk_core::account::{AccountBridge, AccountBridgeError};
 use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability};
+use quietdesk_core::connection_report::{ConnectionReport, Control, Entry, Reason, Role};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::media::DecodeReceipt;
 use quietdesk_core::messages::Hello;
@@ -152,6 +153,7 @@ pub(super) fn start(invitation: Invitation) -> u64 {
         return 0;
     }
 
+    let report = kernel.begin_report(Role::Viewer, Entry::Assist);
     let (stop_tx, mut stop) = watch::channel(false);
     let (command_tx, mut commands) = mpsc::unbounded_channel();
     let session = Arc::new(ViewerBridgeSession {
@@ -184,7 +186,7 @@ pub(super) fn start(invitation: Invitation) -> u64 {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => Ok(()),
                 _ = states.wait_for(|state| state.owner() != Some(owner)) => Err(DeskError::invalid("账号已更改")),
-                outcome = run(&session, &kernel, owner, initial, request_body["code"].as_str(), &mut commands) => outcome,
+                outcome = run(&session, &kernel, owner, initial, request_body["code"].as_str(), &mut commands, report.select(Control::Relay)) => outcome,
             };
             let cleanup = kernel.clone();
             tokio::spawn(async move {
@@ -192,6 +194,7 @@ pub(super) fn start(invitation: Invitation) -> u64 {
             });
             result
         }.await;
+        report.finish(result.as_ref().err().map_or(Reason::Local, Reason::error)).await;
         let mut shared = session.shared.lock().unwrap();
         shared.video.reset();
         shared.ack_sender = None;
@@ -209,6 +212,7 @@ async fn run(
     mut latest: Status,
     code: Option<&str>,
     commands: &mut mpsc::UnboundedReceiver<ViewerControl>,
+    report: ConnectionReport,
 ) -> Result<()> {
     while !latest.live() {
         match latest.state.as_str() {
@@ -259,7 +263,7 @@ async fn run(
         biased;
         end = expiry(lease.clone()) => end,
         result = renewal => result,
-        result = desktop(session, route, lease, commands) => result,
+        result = desktop(session, route, lease, commands, report) => result,
     }
 }
 
@@ -286,6 +290,7 @@ async fn desktop(
     route: Route,
     lease: watch::Receiver<Instant>,
     commands: &mut mpsc::UnboundedReceiver<ViewerControl>,
+    report: ConnectionReport,
 ) -> Result<()> {
     if route.session != route.relay.device_id {
         return Err(DeskError::invalid("临时协助目标不匹配"));
@@ -372,6 +377,7 @@ async fn desktop(
                             input_since = allowed.then(Instant::now);
                         }
                         if first {
+                            report.assistance_connected(Some(&hello));
                             publish(session, json!({"event":"accountRoute","label":"临时协助中继","controlRoute":"relay"}));
                             publish(session, json!({"event":"connected","width":hello.width,"height":hello.height}));
                         }
@@ -388,6 +394,7 @@ async fn desktop(
                 _ => {}
             },
             Some(DecodeReceipt::Legacy(sequence)) = decoded.recv() => {
+                report.first_frame();
                 peer.send(&Message::new(MessageKind::Acknowledgement, sequence.to_be_bytes().to_vec()))?;
             },
             command = commands.recv() => {

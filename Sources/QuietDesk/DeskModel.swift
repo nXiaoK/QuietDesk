@@ -6636,17 +6636,13 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func videoRoute(for viewer: ViewerSession) -> MediaSession.VideoRoute {
-        let directPeer: Bool
-        if case .direct = peerPathState { directPeer = true } else { directPeer = false }
-        return viewer.videoPath.videoRoute(relayControl: viewer.usesRelayControl, directPeer: directPeer)
+        viewer.videoPath.videoRoute(relayControl: viewer.usesRelayControl, directPeer: peerPathState.isDirect)
     }
 
     private func activeRelayVideoBudget(for viewer: ViewerSession, ladder: [Int]) -> (rung: Int, fractional: Int?)? {
         guard activeRouteBenchmarkOverride == nil, viewer.videoRoute == .relay else { return nil }
-        guard let kbps = (viewer.mediaRelayBridge ?? viewer.relayBridge)?.ticketRateLimitKbps else { return nil }
-        let rung = RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
-        let usable = RelayTicketRateLimit.videoBudgetKbps(forTicketKbps: kbps)
-        return (max(1, rung), usable < 1000 ? max(1, usable) : nil)
+        let kbps = (viewer.mediaRelayBridge ?? viewer.relayBridge)?.ticketRateLimitKbps
+        return RelayTicketRateLimit.videoBudget(forTicketKbps: kbps, ladder: ladder)
     }
 
     private func syncRelayTicketBitrateLimit(for viewer: ViewerSession) {
@@ -6687,10 +6683,8 @@ final class DeskModel: ObservableObject, Identifiable {
     // the direct path was nominated and confirmed, and returns as soon as video is back on the node.
     private func setPeerPath(_ state: RelayPeerPathState, role: DiagnosticLog.Role) {
         guard state != peerPathState else { return }
-        let wasDirect: Bool
-        if case .direct = peerPathState { wasDirect = true } else { wasDirect = false }
-        let isDirect: Bool
-        if case .direct = state { isDirect = true } else { isDirect = false }
+        let wasDirect = peerPathState.isDirect
+        let isDirect = state.isDirect
         peerPathState = state
         connectionDiagnostics?.setPeerPath(state)
         if role == .viewer {
@@ -9506,10 +9500,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if viewerSession.pendingVideoPreferenceCanSave { viewerSession.manualVideoChoice = nil }
             // A ticket may have arrived while this request was in flight. Avoid
             // retrying the same rejected ceiling without a new user or route change.
-            let rejectedLimit = result.error != nil && request.settings != result.state.settings && tuning.desired == result.state.settings
-                && tuning.desiredCodec == tuning.appliedCodec && tuning.desiredChroma == tuning.appliedChroma
-                && tuning.desiredViewport == tuning.appliedViewport && !tuning.colorPreferenceChanged
-                && viewerSession.mediaQuality?.settingsForRoute(tuning.desired) == request.settings
+            let rejectedLimit = viewerSession.mediaQuality?.rejectedRouteLimit(result, request: request, tuning: tuning) == true
             if !rejectedLimit { sendNextVideoSettings() }
             if !viewerSession.cursorConfigured { sendCursorRequest() }
         case .displayControl:

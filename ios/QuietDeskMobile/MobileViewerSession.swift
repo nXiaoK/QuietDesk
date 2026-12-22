@@ -404,7 +404,9 @@ public final class MobileViewerSession: ObservableObject {
     private var mediaSession: MediaSession?
     private var decoder = VideoDecoder()
     private var tuning: VideoTuningSession?
-    public var desiredSettings: StreamSettings { tuning?.desired ?? appliedSettings }
+    private var relayQuality: MobileRelayQuality?
+    private var committedVideoPath: MediaSession.Path?
+    public var desiredSettings: StreamSettings { relayQuality?.policy.preferred ?? tuning?.desired ?? appliedSettings }
     public var desiredCodec: VideoCodec { tuning?.desiredCodec ?? appliedCodec }
     public var desiredChroma: VideoChromaSubsampling { tuning?.desiredChroma ?? appliedChroma }
     private var cursorState = CursorPresentationState()
@@ -1007,7 +1009,8 @@ public final class MobileViewerSession: ObservableObject {
         presetID: String? = nil
     ) throws {
         guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning, videoTuning.viewAllowed else { return }
-        try videoTuning.choose(settings)
+        _ = try relayQuality?.policy.chooseManually(settings, now: SessionClock.now)
+        try videoTuning.choose(relayQuality?.policy.settingsForRoute(settings) ?? settings)
         if let codec {
             if codec == .hevc && supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
                 videoTuning.chooseCodec(.hevc)
@@ -1023,10 +1026,17 @@ public final class MobileViewerSession: ObservableObject {
             }
         }
         queuedQualityPresetID = presetID
-        if let req = videoTuning.nextRequest() {
-            try sendQualityRequest(req, via: peer)
-        }
+        try sendNextQualityRequest(&videoTuning, via: peer)
         tuning = videoTuning
+    }
+
+    private func sendNextQualityRequest(_ videoTuning: inout VideoTuningSession, via peer: Peer) throws {
+        try relayQuality?.policy.constrainNextRequest(&videoTuning)
+        if let request = videoTuning.nextRequest() {
+            try sendQualityRequest(request, via: peer)
+        } else if videoTuning.pending == nil {
+            queuedQualityPresetID = nil
+        }
     }
 
     private func sendQualityRequest(_ request: StreamSettingsRequest, via peer: Peer) throws {
@@ -1396,19 +1406,7 @@ public final class MobileViewerSession: ObservableObject {
                     peerAssist: target.relayPeerAssist
                 )
                 self.relayBridge = bridge
-                bridge.onPeerPath = { [weak self, weak bridge] pathState in
-                    Task { @MainActor [weak self, weak bridge] in
-                        guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
-                        self.relayPeerPathState = pathState
-                        self.refreshRelayPathLabel()
-                    }
-                }
-                bridge.onDatagramFailure = { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.attemptGeneration == generation else { return }
-                        self.mediaSession?.networkPathChanged()
-                    }
-                }
+                self.bindRelayPath(bridge, generation: generation)
                 bridge.onReady = { [weak self, weak bridge] localPort in
                     Task { @MainActor [weak self, weak bridge] in
                         guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
@@ -1590,19 +1588,7 @@ public final class MobileViewerSession: ObservableObject {
                     route.relayBridge?.setPeerAssistMode(desktop.relayAssist(target.relayPeerAssist,
                         viewerUDP: target.udpEnabled, routeUDP: route.udpEnabled))
                 }
-                route.relayBridge?.onPeerPath = { [weak self] state in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.attemptGeneration == generation else { return }
-                        self.relayPeerPathState = state
-                        self.refreshRelayPathLabel()
-                    }
-                }
-                route.relayBridge?.onDatagramFailure = { [weak self] _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.attemptGeneration == generation else { return }
-                        self.mediaSession?.networkPathChanged()
-                    }
-                }
+                if let bridge = route.relayBridge { self.bindRelayPath(bridge, generation: generation) }
                 let timeout = route.reusedCredential ? min(3.5, target.handshakeTimeout) : target.handshakeTimeout
                 self.beginPeerConnection(host: route.endpoint.host, port: route.endpoint.port,
                                          direct: route.isDirect,
@@ -2134,15 +2120,13 @@ public final class MobileViewerSession: ObservableObject {
                     clip.greetPeer()
                 }
 
-                let initialDesired: StreamSettings = {
-                    if let saved = target.preferredSettings {
-                        return saved
-                    }
-                    if hello.automaticDefaultQualityV1 == true && peer.isLocalNetwork {
-                        return .automaticLocalDefault
-                    }
-                    return hello.preferredHighRefreshSettings ?? hello.preferredSettings ?? hello.settings
-                }()
+                let preferred = MobileRelayQuality.preference(
+                    hello: hello, saved: target.preferredSettings, localPeer: peer.isLocalNetwork,
+                    relay: usingRelayTransport, proxy: directProxy != nil)
+                relayQuality = try MobileRelayQuality(hello: hello, preferred: preferred, relay: usingRelayTransport,
+                                                      ticketKbps: relayBridge?.ticketRateLimitKbps, now: SessionClock.now)
+                let initialDesired = relayQuality?.policy.startingSettings(maximumMegabits:
+                    target.preferredSettings?.megabits ?? MediaQualityPolicy.relayStartingMegabits) ?? preferred
 
                 let appliedState = VideoStreamState(settings: hello.settings, width: hello.width, height: hello.height)
                 var videoTuning = try VideoTuningSession(
@@ -2201,6 +2185,7 @@ public final class MobileViewerSession: ObservableObject {
                     let frameToken = frameMailbox.activeConnectionToken
                     let activeRelayBridge = self.relayBridge
                     if viaRelay {
+                        bindRelayQuality(media, generation: generation)
                         media.onDatagramPathRetired = { [weak activeRelayBridge] in
                             activeRelayBridge?.retireDatagramPath()
                         }
@@ -2263,7 +2248,7 @@ public final class MobileViewerSession: ObservableObject {
                                                      frameID: frame.header.frameID, receivedAt: receivedAt)
                         }
                     }
-                    media.onVideo = { [weak self] frame, ack in
+                    media.onVideo = { [weak self, weak media] frame, ack in
                         let receivedAt = SessionClock.uptime
                         frameMailbox.received(frame.packet, connection: frameToken)
                         if frame.packet.codec == .av1,
@@ -2275,6 +2260,7 @@ public final class MobileViewerSession: ObservableObject {
                         activeDecoder.decode(frame.packet) { result in
                             switch result {
                             case .success(let pixelBuffer):
+                                if viaRelay { media?.recordComputeTiming(decodeMilliseconds: (SessionClock.uptime - receivedAt) * 1_000) }
                                 let w = CVPixelBufferGetWidth(pixelBuffer)
                                 let h = CVPixelBufferGetHeight(pixelBuffer)
                                 let offered = frameMailbox.offerDecoded(pixelBuffer, stream: frame.header.stream,
@@ -2306,16 +2292,25 @@ public final class MobileViewerSession: ObservableObject {
 
             case .streamSettingsResult:
                 let res = try Wire.readJSON(StreamSettingsResult.self, message.payload)
-                let maxFPS = StreamSettings.frameRates.last!
-                if var videoTuning = tuning, try videoTuning.receive(res, maximumFrameRate: maxFPS) {
+                if var videoTuning = tuning, let request = try videoTuning.completeRequest(res) {
+                    if relayQuality != nil {
+                        let inPlace = res.restartsStream.map { !$0 } ?? (
+                            appliedSettings.longestEdge == res.state.settings.longestEdge &&
+                            appliedSettings.framesPerSecond == res.state.settings.framesPerSecond &&
+                            appliedCodec == videoTuning.appliedCodec && appliedChroma == videoTuning.appliedChroma)
+                        mediaSession?.updateSettings(res.state.settings, restartsStream: !inPlace)
+                        relayQuality?.policy.receiveSettingsResult(res, for: request.settings,
+                                                                 viewport: videoTuning.appliedViewport, now: SessionClock.now)
+                        relayQuality?.policy.synchronizeTrueColor(videoTuning.appliedChroma == .yuv444)
+                    }
                     appliedSettings = videoTuning.applied.settings
                     appliedCodec = videoTuning.appliedCodec
                     appliedChroma = videoTuning.appliedChroma
                     videoWidth = videoTuning.applied.width
                     videoHeight = videoTuning.applied.height
                     refreshCollaboration()
-                    if let followUp = videoTuning.nextRequest() {
-                        try sendQualityRequest(followUp, via: peer)
+                    if relayQuality?.policy.rejectedRouteLimit(res, request: request, tuning: videoTuning) != true {
+                        try sendNextQualityRequest(&videoTuning, via: peer)
                     } else {
                         queuedQualityPresetID = nil
                     }
@@ -2340,13 +2335,7 @@ public final class MobileViewerSession: ObservableObject {
                     if let list = ctrl.displays { displays = list }
                     if let sel = ctrl.selectedDisplayID { selectedDisplayID = sel }
                     if let vs = ctrl.videoState {
-                        updateCollaborationGeometry(vs)
-                        videoWidth = vs.width
-                        videoHeight = vs.height
-                        appliedSettings = vs.settings
-                        var vt = tuning
-                        try? vt?.synchronizeHostState(vs)
-                        tuning = vt
+                        try? synchronizeDisplayState(vs)
                     }
                 case .result:
                     guard ctrl.id == pendingDisplayRequestID else { return }
@@ -2357,13 +2346,7 @@ public final class MobileViewerSession: ObservableObject {
                         selectedDisplayID = sel
                     }
                     if ctrl.error == nil, let vs = ctrl.videoState {
-                        updateCollaborationGeometry(vs)
-                        videoWidth = vs.width
-                        videoHeight = vs.height
-                        appliedSettings = vs.settings
-                        var vt = tuning
-                        try? vt?.synchronizeHostState(vs)
-                        tuning = vt
+                        try? synchronizeDisplayState(vs)
                     }
                 default:
                     break
@@ -2534,28 +2517,37 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func synchronizeDisplayState(_ state: VideoStreamState) throws {
+        try tuning?.synchronizeHostState(state)
+        try relayQuality?.policy.synchronizeApplied(state.settings, size: (state.width, state.height), now: SessionClock.now)
+        if relayQuality != nil, appliedSettings != state.settings { mediaSession?.updateSettings(state.settings) }
+        updateCollaborationGeometry(state)
+        videoWidth = state.width
+        videoHeight = state.height
+        appliedSettings = state.settings
+    }
+
     private func fallbackFromHDR(generation: UInt64) {
         guard attemptGeneration == generation, let peer = controlPeer,
               var videoTuning = tuning, videoTuning.acceptsMain10PQ else { return }
         videoTuning.acceptMain10PQ(false)
-        let request = videoTuning.nextRequest()
+        try? sendNextQualityRequest(&videoTuning, via: peer)
         tuning = videoTuning
-        if let request { try? sendQualityRequest(request, via: peer) }
     }
 
     private func fallbackFromAV1(generation: UInt64) {
         guard attemptGeneration == generation, let peer = controlPeer,
               var videoTuning = tuning, videoTuning.desiredCodec == .av1 else { return }
         videoTuning.chooseCodec(.h264)
-        let request = videoTuning.nextRequest()
+        try? sendNextQualityRequest(&videoTuning, via: peer)
         tuning = videoTuning
-        if let request { try? sendQualityRequest(request, via: peer) }
     }
 
     private func videoViewPermissionChanged() {
         let allowed = sessionTools.allows(.view)
         guard tuning?.setViewAllowed(allowed) == true else { return }
         if !allowed {
+            relayQuality?.policy.rejectPending(now: SessionClock.now)
             queuedQualityPresetID = nil
             if pendingCursorRequestID != nil {
                 pendingCursorRequestID = nil
@@ -2563,12 +2555,12 @@ public final class MobileViewerSession: ObservableObject {
             }
             return
         }
-        if hostSupportsLiveSettings, let peer = controlPeer, let request = tuning?.nextRequest() {
-            do { try sendQualityRequest(request, via: peer) }
+        if hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning {
+            do { try sendNextQualityRequest(&videoTuning, via: peer) }
             catch { peer.close(error.localizedDescription) }
-        } else {
-            requestIndependentCursorIfNeeded()
+            tuning = videoTuning
         }
+        if tuning?.pending == nil { requestIndependentCursorIfNeeded() }
     }
 
     private func requestIndependentCursorIfNeeded() {
@@ -2773,6 +2765,86 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func bindRelayPath(_ bridge: RelayViewerBridge, generation: UInt64) {
+        bridge.onPeerPath = { [weak self, weak bridge] state in
+            DispatchQueue.main.async {
+                guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
+                self.relayPeerPathState = state
+                self.mediaSession?.outerPeerPathChanged(direct: state.isDirect, localLAN: bridge.isDirectPrivateLAN)
+                self.syncRelayBudget()
+                self.refreshRelayPathLabel()
+            }
+        }
+        bridge.onTicketRateLimit = { [weak self, weak bridge] _ in
+            DispatchQueue.main.async {
+                guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
+                self.syncRelayBudget()
+            }
+        }
+        bridge.onDatagramFailure = { [weak self, weak bridge] _ in
+            DispatchQueue.main.async {
+                guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
+                self.mediaSession?.networkPathChanged()
+            }
+        }
+    }
+
+    private func bindRelayQuality(_ media: MediaSession, generation: UInt64) {
+        media.onDiagnosticVideoPath = { [weak self] path in
+            guard case .committed(let selected, _) = path else { return }
+            DispatchQueue.main.async {
+                guard let self, self.attemptGeneration == generation else { return }
+                self.committedVideoPath = selected
+                self.syncRelayBudget()
+            }
+        }
+        media.onPathSwitch = { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.attemptGeneration == generation else { return }
+                self.relayQuality?.policy.resetObservation(now: SessionClock.now)
+            }
+        }
+        media.onLocalNetwork = { [weak self] local in
+            DispatchQueue.main.async {
+                guard let self, self.attemptGeneration == generation else { return }
+                self.relayQuality?.policy.setLocalNetwork(local, now: SessionClock.now)
+            }
+        }
+        media.onReduceLoad = { [weak self] cause in
+            DispatchQueue.main.async {
+                guard let self, self.attemptGeneration == generation,
+                      let next = self.relayQuality?.policy.reduceLoad(for: cause, severe: cause == .network,
+                                                                    now: SessionClock.now) else { return }
+                self.applyRelayQuality(next)
+            }
+        }
+        media.onSample = { [weak self] sample in
+            DispatchQueue.main.async {
+                guard let self, self.attemptGeneration == generation else { return }
+                let peer = self.committedVideoPath == .udp && self.relayPeerPathState.isDirect
+                self.relayBridge?.observeMediaLoss(peer ? sample.measuredLoss : nil)
+                if let next = self.relayQuality?.policy.observe(sample, now: SessionClock.now) {
+                    self.applyRelayQuality(next)
+                }
+            }
+        }
+    }
+
+    private func syncRelayBudget() {
+        if let next = relayQuality?.updateRoute(committedUDP: committedVideoPath == .udp,
+            direct: relayPeerPathState.isDirect, ticketKbps: relayBridge?.ticketRateLimitKbps, now: SessionClock.now) {
+            applyRelayQuality(next)
+        }
+    }
+
+    private func applyRelayQuality(_ settings: StreamSettings) {
+        guard let peer = controlPeer, var videoTuning = tuning,
+              relayQuality?.apply(settings, to: &videoTuning, now: SessionClock.now) == true else { return }
+        do { try sendNextQualityRequest(&videoTuning, via: peer) }
+        catch { peer.close(error.localizedDescription) }
+        tuning = videoTuning
+    }
+
     private func refreshRelayPathLabel(baseMediaState: String? = nil) {
         switch relayPeerPathState {
         case .direct(.host):
@@ -2887,6 +2959,8 @@ public final class MobileViewerSession: ObservableObject {
         relayBridge = nil
         activeTailnetBridge = nil
         tuning = nil
+        relayQuality = nil
+        committedVideoPath = nil
         queuedQualityPresetID = nil
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil

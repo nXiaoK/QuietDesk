@@ -33,6 +33,7 @@ swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         "${core_objects[@]}" \
         ios/QuietDeskMobile/MobileAccountManager.swift \
         ios/QuietDeskMobile/MobileAccountRoute.swift \
+        ios/QuietDeskMobile/MobileRelayQuality.swift \
         ios/QuietDeskMobile/MobileEnrollmentLink.swift \
         ios/QuietDeskMobile/MobileAudioPlayer.swift \
         ios/QuietDeskMobile/MobileClipboardCoordinator.swift \

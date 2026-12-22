@@ -17,6 +17,7 @@ struct MobileAccountChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkRelaySwitch()
         try checkDesktopRelayAssist()
+        try checkRelayQuality()
         try await checkAccountFileRequest()
         try checkHistory()
         try await checkDownloads(in: root)
@@ -38,6 +39,59 @@ struct MobileAccountChecks {
             }
         }
         print("PASS same-account desktop relay assist respects TCP-only, proxy, node and legacy plans")
+    }
+
+    private static func checkRelayQuality() throws {
+        var hello = Hello(name: "test", width: 1920, height: 1080, settings: .automaticDefault, canControl: true,
+                          mediaTransportV1: true, adaptiveVideoV1: true, automaticDefaultQualityV1: true)
+        for relay in [false, true] {
+            for proxy in [false, true] {
+                let initial = MobileRelayQuality.preference(hello: hello, saved: nil, localPeer: true, relay: relay, proxy: proxy)
+                try require(initial == (relay || proxy ? .automaticDefault : .automaticLocalDefault),
+                            "Loopback bridge was treated as a LAN desktop")
+            }
+        }
+        let preferred = StreamSettings.automaticLocalDefault
+        let legacy = Hello(name: "test", width: 1920, height: 1080, settings: .automaticDefault, canControl: true)
+        for (offer, relay) in [(hello, false), (legacy, true)] {
+            try require(try MobileRelayQuality(hello: offer, preferred: preferred, relay: relay, ticketKbps: 400, now: 0) == nil,
+                        "Legacy or direct session opted into relay adaptation")
+        }
+        for negotiated in [false, true] {
+            hello.subMegabitVideoV1 = negotiated
+            let quality = try MobileRelayQuality(hello: hello, preferred: preferred, relay: true, ticketKbps: 1_000, now: 0)
+            let start = quality?.policy.startingSettings(maximumMegabits: 30)
+            try require(start?.videoKbps == (negotiated ? 780 : 1_000), "Unnegotiated or incorrect fractional rate")
+        }
+        guard var quality = try MobileRelayQuality(hello: hello, preferred: preferred, relay: true,
+                                                   ticketKbps: 8_000, now: 0) else { throw DeskError.invalid("no policy") }
+        try require(quality.policy.upperBound.megabits == 6 && quality.policy.preferred == preferred, "Initial ticket ignored")
+        _ = quality.updateRoute(committedUDP: false, direct: true, ticketKbps: 8_000, now: 1)
+        try require(!quality.bypassesRelay && quality.policy.routeBitrateLimit == 6, "Probe exempted TCP from the ticket")
+        _ = quality.updateRoute(committedUDP: true, direct: true, ticketKbps: 8_000, now: 2)
+        try require(quality.bypassesRelay && quality.policy.routeBitrateLimit == nil, "Committed direct video stayed capped")
+        let state = VideoStreamState(settings: hello.settings, width: 1920, height: 1080)
+        var tuning = try VideoTuningSession(applied: state, supportsInPlaceBitrate: true)
+        guard let reduced = quality.policy.reduceLoad(for: .network, severe: true, now: 4),
+              quality.apply(reduced, to: &tuning, now: 4), let first = tuning.nextRequest() else {
+            throw DeskError.invalid("Missing mobile reduction")
+        }
+        try require(first.settings.videoKbps < state.settings.videoKbps && first.inPlaceBitrateV1 == true, "No reduction")
+        _ = try quality.policy.chooseManually(preferred, now: 5)
+        try tuning.choose(preferred)
+        _ = quality.updateRoute(committedUDP: true, direct: false, ticketKbps: 4_000, now: 6)
+        try require(try !quality.policy.constrainNextRequest(&tuning) && tuning.pending?.id == first.id,
+                    "A ticket renewal replaced the running request")
+        let reply = StreamSettingsResult(id: first.id, state: VideoStreamState(settings: reduced, width: 1920, height: 1080))
+        try require(try tuning.receive(reply), "Lost in-flight response")
+        quality.policy.receiveSettingsResult(reply, for: first.settings, now: 7)
+        try quality.policy.constrainNextRequest(&tuning)
+        guard let second = tuning.nextRequest() else { throw DeskError.invalid("Missing manual follow-up") }
+        try require(second.settings.megabits == 3 && quality.policy.preferred == preferred, "Renewed ticket or manual choice lost")
+        _ = tuning.setViewAllowed(false)
+        quality.policy.rejectPending(now: 8)
+        try require(!quality.apply(preferred, to: &tuning, now: 9) && tuning.nextRequest() == nil, "Tuned while view was denied")
+        print("PASS relay quality distinguishes LAN, ticket, P2P and TCP, serializes user choices and respects permissions")
     }
 
     private static func checkHistory() throws {

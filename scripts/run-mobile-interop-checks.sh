@@ -58,6 +58,7 @@ if [[ "${1:-}" != "--run-only" ]]; then
         "${core_objects[@]}" \
         ios/QuietDeskMobile/MobileAccountManager.swift \
         ios/QuietDeskMobile/MobileAccountRoute.swift \
+        ios/QuietDeskMobile/MobileRelayQuality.swift \
         ios/QuietDeskMobile/MobileEnrollmentLink.swift \
         ios/QuietDeskMobile/MobileAudioPlayer.swift \
         ios/QuietDeskMobile/MobileClipboardCoordinator.swift \

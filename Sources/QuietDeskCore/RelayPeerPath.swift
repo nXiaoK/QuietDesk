@@ -19,6 +19,11 @@ public enum RelayPeerPathState: Equatable, Sendable {
     /// No candidate answered or the direct path stopped; video stays on the relay until a later retry.
     case unreachable
 
+    public var isDirect: Bool {
+        if case .direct = self { return true }
+        return false
+    }
+
     public var diagnosticCode: Int {
         switch self {
         case .relay: return 0

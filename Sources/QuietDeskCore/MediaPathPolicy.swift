@@ -1143,6 +1143,15 @@ public struct MediaQualityPolicy: Sendable {
         return readableSettings(from: bounded)
     }
 
+    /// Reapplying an unchanged ticket to a rejected request would otherwise create a reply loop.
+    public func rejectedRouteLimit(_ result: StreamSettingsResult, request: StreamSettingsRequest,
+                                   tuning: VideoTuningSession) -> Bool {
+        result.error != nil && request.settings != result.state.settings && tuning.desired == result.state.settings
+            && tuning.desiredCodec == tuning.appliedCodec && tuning.desiredChroma == tuning.appliedChroma
+            && tuning.desiredViewport == tuning.appliedViewport && !tuning.colorPreferenceChanged
+            && settingsForRoute(tuning.desired) == request.settings
+    }
+
     /// Re-evaluate the queued choice immediately before sending. A previous
     /// in-flight request must keep its original ID and settings until its reply.
     @discardableResult

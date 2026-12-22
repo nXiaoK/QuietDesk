@@ -1,0 +1,61 @@
+import Foundation
+import QuietDeskCore
+
+/// A loopback bridge is local even when its far end crosses the Internet.
+/// Keep the user's intended ceiling separate from the running encoder settings.
+struct MobileRelayQuality {
+    var policy: MediaQualityPolicy
+    private let fractional: Bool
+    private(set) var bypassesRelay = false
+
+    static func preference(hello: Hello, saved: StreamSettings?, localPeer: Bool,
+                           relay: Bool, proxy: Bool) -> StreamSettings {
+        if let saved { return saved }
+        if hello.automaticDefaultQualityV1 == true && localPeer && !relay && !proxy {
+            return .automaticLocalDefault
+        }
+        return hello.preferredHighRefreshSettings ?? hello.preferredSettings ?? hello.settings
+    }
+
+    init?(hello: Hello, preferred: StreamSettings, relay: Bool, ticketKbps: Int?, now: TimeInterval) throws {
+        guard relay, hello.mediaTransportV1 == true, hello.liveSettings == true,
+              hello.adaptiveVideoV1 == true else { return nil }
+        fractional = hello.subMegabitVideoV1 == true
+        let ladder = StreamSettings.adaptiveBitRates
+        let budget = RelayTicketRateLimit.videoBudget(forTicketKbps: ticketKbps, ladder: ladder)
+        policy = try MediaQualityPolicy(hostDefault: hello.settings, preferred: preferred, applied: hello.settings,
+                                        bitRates: ladder, appliedSize: (hello.width, hello.height),
+                                        initialRouteBitrateLimit: budget?.rung,
+                                        initialSubMegabitKbps: fractional ? budget?.fractional : nil, now: now)
+    }
+
+    /// A probe or a direct outer path alongside committed TCP is insufficient to lift a ticket ceiling.
+    mutating func updateRoute(committedUDP: Bool, direct: Bool, ticketKbps: Int?, now: TimeInterval) -> StreamSettings? {
+        let peer = committedUDP && direct
+        let fallback = bypassesRelay && !peer
+        if peer != bypassesRelay {
+            bypassesRelay = peer
+            policy.videoRouteChanged(now: now)
+        }
+        let budget = RelayTicketRateLimit.videoBudget(forTicketKbps: peer ? nil : ticketKbps,
+                                                       ladder: StreamSettings.adaptiveBitRates)
+        return policy.setRouteBitrateLimit(budget?.rung, subMegabitKbps: fractional ? budget?.fractional : nil,
+                                           fallbackMaximum: fallback ? MediaQualityPolicy.relayStartingMegabits : nil,
+                                           now: now)
+    }
+
+    mutating func apply(_ proposal: StreamSettings, to tuning: inout VideoTuningSession, now: TimeInterval) -> Bool {
+        guard tuning.viewAllowed, tuning.pending == nil, tuning.desired == tuning.applied.settings,
+              tuning.desiredChroma == tuning.appliedChroma, tuning.desiredCodec == tuning.appliedCodec,
+              !tuning.colorPreferenceChanged else {
+            policy.rejectPending(now: now)
+            return false
+        }
+        do { try tuning.choose(proposal) }
+        catch { policy.rejectPending(now: now); return false }
+        if let trueColor = policy.pendingTrueColor {
+            tuning.chooseChromaSubsampling(trueColor ? .yuv444 : .yuv420)
+        }
+        return true
+    }
+}

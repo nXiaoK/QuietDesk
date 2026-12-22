@@ -286,6 +286,15 @@ public enum RelayTicketRateLimit {
         return sorted.last(where: { $0 <= usable }) ?? 0
     }
 
+    /// Apply the same headroom and ladder to the first request and renewed tickets.
+    /// The caller forwards the fractional limit only after negotiating subMegabitVideoV1.
+    public static func videoBudget(forTicketKbps kbps: Int?, ladder: [Int]) -> (rung: Int, fractional: Int?)? {
+        guard let kbps, kbps > 0 else { return nil }
+        let rung = safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
+        let usable = videoBudgetKbps(forTicketKbps: kbps)
+        return (max(1, rung), usable < 1000 ? max(1, usable) : nil)
+    }
+
     private static func decodeBase64URL(_ slice: Substring) -> Data? {
         let remainder = slice.utf8.count % 4
         guard !slice.isEmpty, remainder != 1 else { return nil }

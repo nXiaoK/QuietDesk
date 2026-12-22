@@ -297,7 +297,7 @@ struct MobileOperationsPanel: View {
                                                  index: $sliderIndex, editing: $draggingBitrate) {
                                 quality(mbps: $0)
                             }
-                            Text("\(draggingBitrate ? bitrates[Int(sliderIndex)] : session.appliedSettings.megabits) Mbps")
+                            Text(draggingBitrate ? "\(bitrates[Int(sliderIndex)]) Mbps" : session.appliedSettings.bitrateLabel)
                                 .font(.system(size: captionSize))
                         }
                         .padding(.horizontal, 14).frame(minHeight: 44)
@@ -311,9 +311,9 @@ struct MobileOperationsPanel: View {
                             .padding(.horizontal, 5).padding(.bottom, 5)
                     }
                 }
-                let usage = Int((Double(session.appliedSettings.megabits) * 60 / 8 / 1.048576).rounded())
+                let usage = Int((Double(session.appliedSettings.videoKbps) * 60 * 1_000 / 8).rounded())
                 Text(QuietDeskText.format("使用流量时，预估消耗：约 %@/分钟",
-                                          Int64(usage * 1_000_000).formatted(.byteCount(style: .decimal))))
+                                          Int64(usage).formatted(.byteCount(style: .decimal))))
                     .font(.system(size: captionSize)).foregroundStyle(MobilePalette.Session.secondary)
                 if session.supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
                     SessionCard {

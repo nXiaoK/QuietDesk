@@ -292,9 +292,6 @@ private enum PortMappingRuleChecks {
         }
         try check(attempts == ["开始直连", "清理直连", "开始备用"]
             && manager.activeRouteLabels[rule.id] == second.label, "网络失败先清理旧线路，再走通并显示备用线路")
-        guard case .listening(let localPort, _) = manager.states[rule.id] else {
-            throw DeskError.invalid("备用线路没有监听端口")
-        }
         manager.stop(rule.id)
         try check(attempts.last == "清理备用" && manager.activeRouteLabels[rule.id] == nil, "停用映射清除当前线路")
 
@@ -365,8 +362,11 @@ private enum PortMappingRuleChecks {
         try check(collisionAttempts == ["打开官方", "关闭官方", "打开自建", "认证自建"]
             && !forbiddenFallback && manager.activeRouteLabels[rule.id] == "自建 Tailscale",
             "双网撞车时认证失败先清理官方桥，再认证并显示自建线路")
-        manager.stop(rule.id)
-
+        // The first route's ephemeral port was released before the rejection checks.
+        // Pin the port we still own, immediately before saveRule stops this listener.
+        guard case .listening(let localPort, _) = manager.states[rule.id] else {
+            throw DeskError.invalid("自建线路没有监听端口")
+        }
         var fixed = rule
         fixed.localPort = localPort
         try manager.saveRule(fixed)
@@ -374,28 +374,31 @@ private enum PortMappingRuleChecks {
             ready("127.0.0.1", port, key)
             return {}
         })
-        try manager.start(fixed, candidates: [firstRoute])
-        for index in 0..<6 {
-            try await waitUntil("热切换前本地固定端口尚未监听") {
-                if case .listening(let port, _) = manager.states[fixed.id] { return port == localPort }
-                return false
+        func waitForFixedPort(_ step: Int) async throws {
+            try await waitUntil("第 \(step) 次切换后固定端口尚未监听") {
+                switch manager.states[fixed.id] {
+                case .listening(let port, _): return port == localPort
+                case .failed(let reason): throw DeskError.invalid("固定端口监听失败（\(step)）：\(reason)")
+                default: return false
+                }
             }
+        }
+        try manager.start(fixed, candidates: [firstRoute])
+        try await waitForFixedPort(0)
+        for index in 0..<6 {
             let nextRoute = index.isMultiple(of: 2) ? second : firstRoute
             let changed = try manager.updateRuleRoute(id: fixed.id, recordID: UUID(), hostDeviceID: nil, routeMode: .pinned)
             try check(changed.wasRunning, "第 \(index + 1) 次切换识别原规则正在运行")
             try manager.start(changed.updated, candidates: [nextRoute])
-        }
-        try await waitUntil("热切换后本地固定端口未重新监听") {
-            if case .listening(let port, _) = manager.states[fixed.id] { return port == localPort }
-            return false
+            try await waitForFixedPort(index + 1)
         }
         try check(manager.activeRouteLabels[fixed.id] == firstRoute.label, "连续热切换保留固定本地端口并更新实际线路")
     }
 
     @MainActor
-    private static func waitUntil(_ message: String, timeout: TimeInterval = 12, condition: () -> Bool) async throws {
+    private static func waitUntil(_ message: String, timeout: TimeInterval = 12, condition: () throws -> Bool) async throws {
         let deadline = SessionClock.now + timeout
-        while !condition() {
+        while try !condition() {
             guard SessionClock.now < deadline else { throw DeskError.invalid(message) }
             try await Task.sleep(for: .milliseconds(20))
         }

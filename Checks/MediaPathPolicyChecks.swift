@@ -648,6 +648,63 @@ func runMediaPathPolicyChecks() {
                   "Legacy probes changed recovery policy")
     }
 
+    func firstDirectOutage(full: Bool) throws -> MediaPathPolicy {
+        var path = try udp(relayRecovery: true)
+        path.hasDirectMediaBridge = true
+        _ = path.mediaInterrupted(epoch: path.epoch, now: 4)
+        for t in [4.9, 5.3, 5.7] { path.recoveryEcho(sent: t, received: t + 0.1, full: full) }
+        _ = path.mediaRecoveryTimedOut(now: 5.9, interrupted: true)
+        _ = path.mediaRecoveryTimedOut(now: 6, interrupted: true)
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 6.25), "TCP never took over")
+        return path
+    }
+
+    run("The first direct outage may advance a check only after small-only replies become media-sized") {
+        var path = try firstDirectOutage(full: false)
+        try check(path.checkingDirectReturn && path.nextRecoveryAt == 36, "The regular retry was lost")
+        for t in [10.3, 10.7, 11.1] { path.recoveryEcho(sent: t, received: t + 0.1, full: true) }
+        try check(path.tick(now: 11.21).isEmpty, "Checked before TCP had settled")
+        _ = path.tick(now: 11.26)
+        guard let probe = path.probeID else { throw CheckFailure("No early check after full replies resumed") }
+        try check(path.probeSucceeded(id: probe, now: 11.3).isEmpty && path.activePath == .tcp,
+                  "Return observations themselves displaced TCP")
+        var lost = path
+        _ = lost.tick(now: 16.27)
+        try check(lost.nextRecoveryAt == 36 && lost.recoveryAttempt == 1 && !lost.checkingDirectReturn,
+                  "Early failure consumed the regular retry")
+        for t in [11.4, 11.8, 12.2] { path.recoveryEcho(sent: t, received: t + 0.1, full: true) }
+        _ = path.probeSucceeded(id: probe, now: 12.4)
+        try check(path.mediaBecameUsable(epoch: path.epoch, path: .udp, now: 12.7), "Fresh evidence did not restore video")
+        _ = path.mediaInterrupted(epoch: path.epoch, now: 16)
+        _ = path.mediaRecoveryTimedOut(now: 18, interrupted: true)
+        _ = path.mediaRecoveryTimedOut(now: 18.1, interrupted: true)
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 18.5)
+        try check(!path.checkingDirectReturn && path.recoveryAttempt == 2 && path.nextRecoveryAt == 78.1,
+                  "Repeated interruptions bypassed the cooldown")
+    }
+
+    run("Large pings that never stopped, stale echoes, or an expired observation do not advance recovery") {
+        var always = try firstDirectOutage(full: true)
+        var held = try firstDirectOutage(full: false)
+        var stale = held
+        var paused = held
+        _ = paused.setPaused(true, now: 7)
+        _ = paused.setPaused(false, now: 8)
+        for t in [10.3, 10.7, 11.1] {
+            always.recoveryEcho(sent: t, received: t + 0.1, full: true)
+            held.recoveryEcho(sent: t, received: t + 0.1, full: false)
+            stale.recoveryEcho(sent: t - 1, received: t - 0.9, full: true)
+            paused.recoveryEcho(sent: t, received: t + 0.1, full: true)
+        }
+        for var path in [always, held, stale, paused] {
+            try check(path.tick(now: 11.26).isEmpty, "Unproven return initiated a probe")
+            _ = path.tick(now: 16.5)
+            try check(!path.checkingDirectReturn && path.probeID == nil, "Sampling continued without a return")
+        }
+        held.resetRecoveryEvidence(now: 11.26)
+        try check(!held.checkingDirectReturn, "A new destination kept old evidence")
+    }
+
     run("P2P video restored after TCP can try the relay again without an outer path change") {
         var (path, id) = try recoveringDirect(relayRecovery: false)
         let attempt: [MediaPathAction] = [.tryRelay(.mediaTimeout, interrupted: true)]

@@ -328,6 +328,8 @@ package struct RelayRecoveryEvidence: Sendable {
     private static let sampleLifetime: TimeInterval = 1.5
     private let started: TimeInterval
     private var lastFullAt: TimeInterval = -.infinity
+    private(set) var observedSmallOnly = false
+    var checkReturnAt: TimeInterval?
     private var replies: [(sent: TimeInterval, received: TimeInterval, full: Bool)] = []
 
     package init(now: TimeInterval) { started = now }
@@ -344,6 +346,7 @@ package struct RelayRecoveryEvidence: Sendable {
         replies.removeAll { received - $0.received > Self.sampleLifetime }
         if replies.count == 32 { replies.removeFirst() }
         replies.append((sent, received, full))
+        if !full, !observedSmallOnly, smallOnly(at: received) { observedSmallOnly = true }
     }
 
     private func sustained(at now: TimeInterval) -> Bool {
@@ -423,11 +426,17 @@ public struct MediaPathPolicy: Sendable {
     private var relayTrialUsed = false
     package var directMediaCanUseRelay: Bool { hasDirectMediaBridge && !relayTrialUsed }
 
-    // Only a committed P2P path with a failed keyframe can use the remaining
-    // retry delay to check delivery. No extra probes or new wire sizes.
+    // Sample existing pings after an interruption of committed P2P video.
+    // First use them to check the retry, then watch for a change after TCP
+    // takes over. Ordinary playback sends no extra probes.
     package var checkingDirectRetry: Bool {
         !paused && activePath == .udp && targetPath == .udp && directMediaCanUseRelay
-            && udpMediaFailures > 0 && recoveryEvidence != nil
+            && recoveryEvidence != nil
+    }
+
+    package var checkingDirectReturn: Bool {
+        !paused && targetPath == .tcp && phase != .probingRecovery
+            && hasDirectMediaBridge && recoveryEvidence != nil
     }
 
     package mutating func stalledDirectRetry(now: TimeInterval) -> [MediaPathAction] {
@@ -453,7 +462,7 @@ public struct MediaPathPolicy: Sendable {
     }
 
     package mutating func recoveryEcho(sent: TimeInterval, received: TimeInterval, full: Bool) {
-        guard !paused, phase == .probingRecovery || checkingDirectRetry else { return }
+        guard !paused, phase == .probingRecovery || checkingDirectRetry || checkingDirectReturn else { return }
         recoveryEvidence?.record(sent: sent, received: received, full: full)
     }
 
@@ -469,8 +478,18 @@ public struct MediaPathPolicy: Sendable {
         if allowTrialTimeout, phase == .trialUDP, !trialHasFrame, let selectionStartedAt, now - selectionStartedAt >= Self.udpTrialFrameTimeout {
             return udpMediaFailed(now: now, abandonAttempt: true)
         }
-        if phase == .tcp || phase == .tcpTrial, let nextRecoveryAt, now >= nextRecoveryAt {
-            return beginProbe(initial: false, now: now)
+        if phase == .tcp || phase == .tcpTrial, let nextRecoveryAt {
+            if now >= nextRecoveryAt { return beginProbe(initial: false, now: now) }
+            if checkingDirectReturn, let evidence = recoveryEvidence, let due = evidence.checkReturnAt, now >= due {
+                if now - due > 5 {
+                    recoveryEvidence = nil
+                } else if evidence.observedSmallOnly, evidence.ready(at: now) {
+                    // An actual change of reachability earns one early check.
+                    // Its echoes never replace fresh proof or a decoded keyframe.
+                    regularRecoveryAt = nextRecoveryAt
+                    return beginProbe(initial: false, now: now)
+                }
+            }
         }
         return []
     }
@@ -522,7 +541,7 @@ public struct MediaPathPolicy: Sendable {
     mutating func mediaConfigurationChanged(now: TimeInterval) {
         guard accept(now), phase != .stopped else { return }
         udpInterruptions.removeAll()
-        if targetPath == .udp { recoveryEvidence = nil }
+        if targetPath == .udp || checkingDirectReturn { recoveryEvidence = nil }
     }
 
     // The coordinator calls this only after an actual media attempt fails. A capture
@@ -540,7 +559,7 @@ public struct MediaPathPolicy: Sendable {
            receivedFullFragment == false {
             return fallBack(now: now, reason: .mediaTimeout)
         }
-        if relayRecovery, activePath == .udp, directMediaCanUseRelay, udpMediaFailures == 0 {
+        if relayRecovery, activePath == .udp, directMediaCanUseRelay, udpMediaFailures == 0, recoveryEvidence == nil {
             recoveryEvidence = RelayRecoveryEvidence(now: now)
         }
         return udpMediaFailed(now: now, abandonAttempt: false)
@@ -573,6 +592,9 @@ public struct MediaPathPolicy: Sendable {
         udpInterruptions.removeAll { now - $0 > 10 }
         if let last = udpInterruptions.last, now - last < 0.25 { return [] }
         udpInterruptions.append(now)
+        if relayRecovery, directMediaCanUseRelay, recoveryAttempt == 0, recoveryEvidence == nil {
+            recoveryEvidence = RelayRecoveryEvidence(now: now)
+        }
         guard udpInterruptions.count >= 3 else { return [] }
         udpInterruptions.removeAll()
         return fallBack(now: now, reason: .networkDegraded)
@@ -611,6 +633,7 @@ public struct MediaPathPolicy: Sendable {
             return true
         }
         if phase == .switchingTCP {
+            recoveryEvidence?.checkReturnAt = now + 5
             activePath = .tcp; phase = .tcpTrial
             if relayRecovery, let deadline = nextRecoveryAt { nextRecoveryAt = max(deadline, now + 2) }
             selectionStartedAt = nil; lastObservationAt = now; trialDuration = 0
@@ -721,7 +744,6 @@ public struct MediaPathPolicy: Sendable {
 
     private mutating func fallBack(now: TimeInterval, reason: MediaPathReason, interrupted: Bool = false) -> [MediaPathAction] {
         guard targetPath == .udp else { return [] }
-        recoveryEvidence = nil
         if directMediaCanUseRelay, activePath == .udp, reason == .mediaTimeout || reason == .networkDegraded {
             relayTrialUsed = true
             udpInterruptions.removeAll()
@@ -737,6 +759,11 @@ public struct MediaPathPolicy: Sendable {
         targetPath = .tcp; phase = .switchingTCP
         selectionStartedAt = now; lastPongAt = nil; lastObservationAt = now
         lastReason = reason; scheduleRecovery(now: now); resetEvidence()
+        // Only a missed relay rescue with the original P2P socket still
+        // selected may keep sampling its normal pings during TCP playback.
+        if reason != .mediaTimeout || activePath != .udp || !hasDirectMediaBridge || !relayTrialUsed || recoveryAttempt != 1 {
+            recoveryEvidence = nil
+        }
         // Only a previously committed, sustained relay route earns an earlier
         // background check. Keep the original cooldown after failed keyframes.
         if let committed = relayCommittedAt, now - committed >= 5 {

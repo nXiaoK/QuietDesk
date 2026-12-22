@@ -1454,7 +1454,8 @@ public final class MediaSession: @unchecked Sendable {
         lastPingAt = now
         let overdue = mediaTime - max(challenges.lastPongAt, livenessResumedAt) >= 0.36
         let testMedia = mediaProbeNegotiated
-            && (!udpVerified || policy.phase == .probingRecovery || policy.checkingDirectRetry || overdue)
+            && (!udpVerified || policy.phase == .probingRecovery || policy.checkingDirectRetry
+                || policy.checkingDirectReturn || overdue)
         guard let payload = challenges.request(nonce: nonce, testMedia: testMedia) else { return }
         if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime, bytes: payload.count) }
     }

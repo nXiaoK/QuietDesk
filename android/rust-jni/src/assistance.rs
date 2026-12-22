@@ -331,6 +331,7 @@ async fn desktop(
     let (ack, mut decoded) = mpsc::unbounded_channel();
     session.shared.lock().unwrap().ack_sender = Some(ack);
     let mut platform = BridgeViewerPlatform {
+        legacy_video: false,
         account_round_trip: None,
         collaboration: false,
         capabilities: Vec::new(),
@@ -368,6 +369,7 @@ async fn desktop(
                             input_since = allowed.then(Instant::now);
                         }
                         if first {
+                            publish(session, json!({"event":"accountRoute","label":"临时协助中继","controlRoute":"relay"}));
                             publish(session, json!({"event":"connected","width":hello.width,"height":hello.height}));
                         }
                         publish(session, json!({"event":"control","allowed":allowed}));

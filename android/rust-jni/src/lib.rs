@@ -455,7 +455,30 @@ enum BridgeCommand {
     NetworkChanged,
 }
 
+// Account and manual dialing may open bridges that never carry a desktop.
+// Attach to the selected one, and ignore callbacks queued before a reconnect.
+fn observe_selected_relay(session: &Arc<ViewerBridgeSession>, bridge: &Arc<RelayViewerBridge>) {
+    let session = Arc::downgrade(session);
+    let selected = Arc::downgrade(bridge);
+    bridge.observe_peer(Some(Arc::new(move |entry| {
+        let (Some(session), Some(selected)) = (session.upgrade(), selected.upgrade()) else {
+            return;
+        };
+        let mut guard = session.shared.lock().unwrap();
+        if guard
+            .relay_bridge
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &selected))
+        {
+            guard.events.push_back(json!({
+                "event": "relayPath", "state": entry.state, "viaRelay": true, "observation": entry
+            }));
+        }
+    })));
+}
+
 struct BridgeViewerPlatform {
+    legacy_video: bool,
     account_round_trip: Option<quietdesk_core::route_history::RoundTripObserver>,
     collaboration: bool,
     capabilities: Vec<SessionCapability>,
@@ -835,7 +858,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
             annex_b,
             receipt: DecodeReceipt::Legacy(sequence),
             first_in_stream: false,
-        })
+        })?;
+        if !self.legacy_video {
+            guard.events.push_back(json!({"event":"legacyVideo"}));
+            self.legacy_video = true;
+        }
+        Ok(())
     }
 
     fn media_receiving(&mut self, stream: Option<MediaStreamId>) {
@@ -874,6 +902,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
 
     fn relay_bridge(&self) -> Option<&quietdesk_core::relay::RelayViewerBridge> {
         self.relay_bridge.as_deref()
+    }
+
+    fn media_path_observation(&mut self, entry: &quietdesk_core::media::MediaPathObservation) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "mediaPath", "observation": entry
+        }));
     }
 
     fn event(&mut self, event: ViewerEvent) {
@@ -1928,6 +1962,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         ).await?;
                         ev_ref.shared.lock().unwrap().events.push_back(json!({
                             "event": "accountRoute", "label": &route.label, "scope": route.credential.scope,
+                            "controlRoute": route.diagnostic_route(), "selection": route.selection(),
                         }));
                         return Ok((stream, Some(hello), route.relay.clone(), None, Some(route)));
                     }
@@ -1985,11 +2020,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 tls::dial_device(&target_host, target_port, &dial_key, approved_id).await?
                             };
                             let hello = read_viewer_hello(&mut stream, application_only).await?;
-                            if outbound_proxy::required(ProxyScope::Direct) {
-                                ev_sink.shared.lock().unwrap().events.push_back(json!({
-                                    "event": "relayPath", "state": "directProxy", "viaRelay": false,
-                                }));
-                            }
+                            ev_sink.shared.lock().unwrap().events.push_back(json!({
+                                "event": "relayPath", "state": if outbound_proxy::required(ProxyScope::Direct) { "directProxy" } else { "direct" },
+                                "viaRelay": false,
+                            }));
                             Ok((stream, Some(hello), None))
                         }
                     };
@@ -2010,11 +2044,6 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             dial_direct_or_tailnet(host.clone(), port, key.clone(), ev_ref.clone())
                         ).await {
                             Ok(Ok((stream, hello, tn_opt))) => {
-                                if tn_opt.is_none() && !mandatory_direct {
-                                    ev_ref.shared.lock().unwrap().events.push_back(json!({
-                                        "event": "relayPath", "state": "direct", "viaRelay": false,
-                                    }));
-                                }
                                 return Ok((stream, hello, None, tn_opt, None));
                             }
                             Ok(Err(error)) if mandatory_direct && !outbound_proxy::required(ProxyScope::Relay) => return Err(error),
@@ -2026,9 +2055,6 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }
 
                     let dial = relay_opt.expect("relay config present");
-                    let ep_label = dial.endpoint.address();
-                    let cb_ref = ev_ref.clone();
-                    let cb_ep = ep_label.clone();
                     let rb = Arc::new(
                         RelayViewerBridge::start(RelayViewerConfig {
                             endpoint: dial.endpoint,
@@ -2037,14 +2063,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             trust: dial.trust,
                             udp_enabled: allow_udp,
                             peer_assist: dial.peer_assist,
-                            on_peer_path: Some(Arc::new(move |st| {
-                                cb_ref.shared.lock().unwrap().events.push_back(json!({
-                                    "event": "relayPath",
-                                    "state": st.label(),
-                                    "viaRelay": true,
-                                    "endpoint": cb_ep,
-                                }));
-                            })),
+                            on_peer_path: None,
                         })
                         .await?,
                     );
@@ -2068,7 +2087,6 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 "event": "relayPath",
                                 "state": if mandatory_relay { "relayProxy" } else { "relay" },
                                 "viaRelay": true,
-                                "endpoint": ep_label,
                             }));
                             Ok((stream, Some(hello), Some(rb), None, None))
                         }
@@ -2128,7 +2146,11 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         guard.ack_sender = Some(ack_tx);
                         guard.relay_bridge = relay_bridge.clone();
                     }
+                    if let Some(bridge) = &relay_bridge {
+                        observe_selected_relay(&platform_ref, bridge);
+                    }
                     let mut platform = BridgeViewerPlatform {
+                        legacy_video: false,
                         account_round_trip: account_route.as_ref().and_then(|route| route.round_trip_observer()),
                         collaboration,
                         capabilities: INTERACTIVE_CAPABILITIES.iter().copied().chain([
@@ -2164,7 +2186,14 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     } else {
                         run.await
                     };
-                    platform_ref.shared.lock().unwrap().screenshot.reset();
+                    if let Some(bridge) = &relay_bridge {
+                        bridge.observe_peer(None);
+                    }
+                    {
+                        let mut guard = platform_ref.shared.lock().unwrap();
+                        guard.relay_bridge = None;
+                        guard.screenshot.reset();
+                    }
                     if let Some(mut route) = account_route {
                         route.ended(&result);
                         route.report(started_at, if result.retryable { "failed" } else { "ok" });
@@ -2175,7 +2204,6 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     if let Some(tb) = tailnet_bridge {
                         tailnet_bridge::close_bridge(&tb);
                     }
-                    platform_ref.shared.lock().unwrap().relay_bridge = None;
                     peer.finished().await;
                     result
                 }

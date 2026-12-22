@@ -322,7 +322,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean savedUnlockPending;
     private Runnable exitLockTimeout;
     private String remoteClipboardKind = "";
-    private String relayPathStatus = "";
+    private final SessionMediaRoute mediaRoute = new SessionMediaRoute();
     private ConnectivityManager.NetworkCallback networkCallback;
     private String activeNetworkKey = "";
     private final List<DisplayItem> remoteDisplays = new ArrayList<>();
@@ -2667,18 +2667,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         requestAccountPIN(ev.getString("request"), ev.getBoolean("invalid"));
                         break;
                     case "accountRoute": {
-                        relayPathStatus = ev.optString("label");
-                        DiagnosticReport.Route controlRoute = switch (ev.optString("controlRoute")) {
-                            case "direct" -> DiagnosticReport.Route.direct;
-                            case "relay" -> DiagnosticReport.Route.relay;
-                            case "tailnet" -> DiagnosticReport.Route.tailnet;
-                            default -> null;
-                        };
-                        String selection = ev.isNull("selection") ? null : ev.optString("selection");
-                        diagnosticReport.accountRoute(controlRoute, selection);
+                        mediaRoute.account(ev.optString("controlRoute"), ev.optString("label"));
+                        diagnosticReport.selection(ev.optString("selection", ""));
                         updateSessionChrome();
-                        updatePanelStatus();
-                        refreshOperationsPage(true);
+                        routeChanged();
+                        break;
+                    }
+                    case "legacyVideo":
+                        mediaRoute.legacyFrame();
+                        routeChanged();
+                        break;
+                    case "mediaPath": {
+                        JSONObject entry = ev.optJSONObject("observation");
+                        if (entry == null) break;
+                        if (mediaRoute.observe(entry.optInt("phase"), entry.optInt("path"))) routeChanged();
+                        diagnosticReport.mediaPath(entry);
                         break;
                     }
                     case "accountWaiting":
@@ -2694,8 +2697,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                         break;
                     case "relayPath": {
-                        updateRelayPath(ev.optString("state", ""), ev.optBoolean("viaTailnet", false));
-                        updatePanelStatus();
+                        String state = ev.optString("state", "");
+                        JSONObject entry = ev.optJSONObject("observation");
+                        if (entry == null) {
+                            mediaRoute.manual(state, ev.optBoolean("viaTailnet", false));
+                        } else {
+                            mediaRoute.peer(state);
+                            diagnosticReport.peer(entry);
+                        }
+                        routeChanged();
                         break;
                     }
                     case "rtt": {
@@ -3854,46 +3864,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
         return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
-    private void updateRelayPath(String state, boolean viaTailnet) {
-        if (viaTailnet) {
-            diagnosticReport.route(DiagnosticReport.Route.tailnet);
-            String name = state.startsWith("headscale") ? "Headscale" : "Tailscale";
-            String mode = state.substring(Math.min(name.length(), state.length()));
-            if (mode.equals("Direct")) {
-                relayPathStatus = name + " · P2P 直连";
-            } else if (mode.startsWith("Derp")) {
-                relayPathStatus = name + " · DERP 中继";
-            } else {
-                relayPathStatus = name;
-            }
-            return;
-        }
-        relayPathStatus = switch (state) {
-            case "directHost" -> relayDiagnosticPath("打洞直连 · 局域网");
-            case "directSrflx", "directPrflx" -> relayDiagnosticPath("打洞直连 · P2P");
-            case "checking" -> relayDiagnosticPath("中继 · 正在探测直连");
-            case "relayFaster", "relay", "unreachable" -> relayDiagnosticPath("自建中继");
-            case "relayProxy" -> relayDiagnosticPath("自建中继 · 出站代理 · 代理端 DNS");
-            case "directProxy" -> {
-                diagnosticReport.route(DiagnosticReport.Route.direct);
-                yield "设备直连 · 出站代理 · 代理端 DNS";
-            }
-            case "direct" -> {
-                diagnosticReport.route(DiagnosticReport.Route.direct);
-                yield "";
-            }
-            default -> relayPathStatus;
-        };
-    }
-
-    private String relayDiagnosticPath(String label) {
-        diagnosticReport.route(DiagnosticReport.Route.relay);
-        return label;
+    private void routeChanged() {
+        diagnosticReport.route(mediaRoute);
+        updatePanelStatus();
+        if (operationsPage == OperationsPage.CONNECTION) refreshOperationsPage(true);
     }
 
     private String liveRouteLabel() {
-        String route = relayPathStatus.isEmpty() ? "直连" : relayPathStatus;
-        return record.tcpOnly ? route + " · TCP" : route;
+        return mediaRoute.label(applicationOnly);
     }
 
     private String rttLabel() {
@@ -3942,7 +3920,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         mediaCommitted = false;
         remoteAudioEnabled = false;
         latestRttMs = -1;
-        relayPathStatus = "";
+        mediaRoute.reset();
         clearAllStickyModifiers();
         hideSoftKeyboard();
         touchController.releasePointerCaptureIfHeld();

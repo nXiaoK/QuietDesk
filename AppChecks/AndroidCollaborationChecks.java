@@ -1,6 +1,7 @@
 package local.quietdesk.mobile.session;
 
 import android.app.Activity;
+import local.quietdesk.mobile.DiagnosticReport;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.DeviceRoute;
 import local.quietdesk.mobile.files.TransferHistory;
@@ -54,6 +55,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::virtualMouse);
             onMain(this::pointerButtons);
             onMain(this::deviceRoutes);
+            onMain(this::mediaRoutes);
             onMain(this::fileTasks);
             onMain(this::connectionCover);
             onMain(this::sessionNotices);
@@ -210,6 +212,60 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         }
         require(records.items().size() == 100 && records.items().get(0).name().equals("zero")
                 && records.items().get(0).group() == TransferHistory.Group.RECEIVED, "file history boundary");
+    }
+
+    private void mediaRoutes() {
+        SessionMediaRoute route = new SessionMediaRoute();
+        route.account("relay", "平台中继");
+        route.peer("directHost");
+        require(route.media() == SessionMediaRoute.Media.negotiating && !route.label(false).contains("P2P"), "peer alone is not video");
+        require(route.observe(2, 2) && route.label(false).equals("平台中继 · TCP"), "committed TCP on account relay");
+        for (int phase : new int[] {1, 3, 4, 5, 6, 7}) {
+            require(!route.observe(phase, 1) && route.label(false).equals("平台中继 · TCP"), "probe changed video");
+        }
+        require(route.observe(2, 1) && route.media() == SessionMediaRoute.Media.punchedUDP, "direct UDP commit");
+        require(!route.label(false).contains("局域网"), "an IPv6 host candidate may be public");
+        route.peer("checking");
+        require(route.label(false).startsWith("平台中继 · UDP") && route.media() == SessionMediaRoute.Media.relayUDP, "account label lost");
+        route.peer("directSrflx");
+        require(route.media() == SessionMediaRoute.Media.punchedUDP && route.label(true).equals("平台中继"), "app-only route");
+        route.reset();
+        route.manual("relayProxy", false);
+        route.legacyFrame();
+        require(route.media() == SessionMediaRoute.Media.relayCompatibleTCP && route.label(false).contains("出站代理"), "legacy video");
+        route.reset();
+        route.manual("headscaleDerp", true);
+        route.peer("directPrflx");
+        route.observe(2, 1);
+        require(route.media() == SessionMediaRoute.Media.tailnetUDP && route.label(false).contains("DERP"), "tailnet transport");
+        route.reset();
+        route.manual("direct", false);
+        route.observe(2, 3);
+        require(route.media() == SessionMediaRoute.Media.directCompatibleTCP, "direct shared TCP");
+        try {
+            DiagnosticReport report = DiagnosticReport.begin();
+            report.route(route);
+            report.selection("synthetic-secret");
+            for (int i = 1; i <= 15; ++i) {
+                JSONObject event = new JSONObject().put("connectionID", i).put("phase", 2).put("path", 3)
+                        .put("peerTrace", i).put("reason", 7).put("statusOnly", false)
+                        .put("endpoint", "synthetic-secret").put("targets", -1).put("cause", "17")
+                        .put("sessionID", "synthetic-secret").put("retryMs", Long.MAX_VALUE);
+                report.mediaPath(event);
+                report.peer(event);
+            }
+            var json = DiagnosticReport.class.getDeclaredMethod("json");
+            json.setAccessible(true);
+            JSONObject output = new JSONObject((String) json.invoke(report));
+            require(output.getString("mediaRoute").equals("directCompatibleTCP"), "export is out of sync");
+            require(output.getJSONArray("mediaTransitions").length() == 12
+                    && output.getJSONArray("mediaTransitions").getJSONObject(0).getInt("connectionID") == 4, "media bound");
+            require(output.getJSONArray("peerObservations").length() == 6
+                    && output.getJSONArray("peerObservations").getJSONObject(0).getInt("peerTrace") == 10, "peer bound");
+            for (String field : new String[]{"synthetic-secret", "targets", "retryMs", "cause", "sessionID", "endpoint"}) {
+                require(!output.toString().contains(field), "untrusted diagnostic field " + field);
+            }
+        } catch (Exception error) { throw new AssertionError(error); }
     }
 
     private void deviceRoutes() {

@@ -9,15 +9,18 @@ import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+
+import local.quietdesk.mobile.session.SessionMediaRoute;
 
 public final class DiagnosticReport {
-    public enum Route { direct, relay, tailnet }
     public enum Failure { connectionFailed, interrupted }
     private enum State { connecting, connected, reconnecting, ended }
 
@@ -27,7 +30,10 @@ public final class DiagnosticReport {
     private final long startedAt = SystemClock.elapsedRealtime();
     private State state;
     private Failure failure;
-    private Route controlRoute;
+    private SessionMediaRoute.Control controlRoute;
+    private SessionMediaRoute.Media mediaRoute;
+    private final ArrayDeque<JSONObject> mediaTransitions = new ArrayDeque<>();
+    private final ArrayDeque<JSONObject> peerObservations = new ArrayDeque<>();
     private String routeSelectionReason;
     private Long connectedMs;
     private Long firstFrameMs;
@@ -60,10 +66,52 @@ public final class DiagnosticReport {
         this.codec = switch (codec) { case 0 -> "h264"; case 1 -> "hevc"; case 2 -> "av1"; default -> null; };
     }
 
-    public void route(Route route) { controlRoute = route; }
-    public void accountRoute(Route route, String reason) {
-        controlRoute = route;
-        routeSelectionReason = reason;
+    public void route(SessionMediaRoute route) {
+        controlRoute = route.control();
+        mediaRoute = route.media();
+    }
+
+    public void selection(String reason) {
+        routeSelectionReason = switch (reason) {
+            case "配置顺序", "已测会话往返延迟", "已测建连耗时", "其他线路容量已满", "目标在其他中继离线",
+                    "其他线路连接失败", "其他线路会话断开", "其他线路未返回账号握手" -> reason;
+            default -> null;
+        };
+    }
+
+    // Only copy fields from the local numeric schema. Never retain raw events, peer labels or IDs.
+    private static void numbers(JSONObject out, JSONObject in, long upper, String... keys) throws JSONException {
+        for (String key : keys) {
+            Object value = in.opt(key);
+            if (!(value instanceof Integer || value instanceof Long)) continue;
+            long count = ((Number) value).longValue();
+            if (count >= 0 && count <= upper) out.put(key, count);
+        }
+    }
+
+    public void mediaPath(JSONObject entry) throws JSONException {
+        JSONObject out = new JSONObject().put("atMs", elapsed());
+        numbers(out, entry, Integer.MAX_VALUE, "connectionID");
+        numbers(out, entry, 0xffff_ffffL, "epoch");
+        numbers(out, entry, 255, "phase", "path", "cause", "failure");
+        numbers(out, entry, 86_400_000, "retryMs", "pongAgeMs", "videoAgeMs", "decodeAgeMs",
+                "feedbackAgeMs", "repairAgeMs", "expiredAgeMs");
+        if (!out.has("connectionID") || !out.has("phase") || !out.has("path")) return;
+        if (mediaTransitions.size() == 12) mediaTransitions.removeFirst();
+        mediaTransitions.addLast(out);
+    }
+
+    public void peer(JSONObject entry) throws JSONException {
+        JSONObject out = new JSONObject().put("atMs", elapsed());
+        numbers(out, entry, Integer.MAX_VALUE, "peerTrace");
+        numbers(out, entry, 255, "reason");
+        numbers(out, entry, 65535, "targets", "targetsIPv6", "checksSent", "checksIssued",
+                "checksReceived", "directReplies", "relayReplies");
+        if (!out.has("peerTrace") || !out.has("reason") || !(entry.opt("statusOnly") instanceof Boolean)) return;
+        out.put("statusOnly", entry.getBoolean("statusOnly"));
+        if (entry.opt("nomination") instanceof Boolean) out.put("nomination", entry.getBoolean("nomination"));
+        if (peerObservations.size() == 6) peerObservations.removeFirst();
+        peerObservations.addLast(out);
     }
     public void roundTrip(double milliseconds) {
         if (Double.isFinite(milliseconds) && milliseconds >= 0) rttMs = milliseconds;
@@ -71,6 +119,9 @@ public final class DiagnosticReport {
     public void reconnecting() {
         failure = connectedMs == null ? Failure.connectionFailed : Failure.interrupted;
         state = State.reconnecting;
+        controlRoute = null;
+        routeSelectionReason = null;
+        mediaRoute = null;
     }
     public void end(boolean failed) {
         if (failed && failure == null) {
@@ -87,6 +138,9 @@ public final class DiagnosticReport {
                 .put("state", state == null ? null : state.name())
                 .put("failure", failure == null ? null : failure.name())
                 .put("controlRoute", controlRoute == null ? null : controlRoute.name())
+                .put("mediaRoute", mediaRoute == null ? null : mediaRoute.name())
+                .put("mediaTransitions", mediaTransitions.isEmpty() ? null : new JSONArray(mediaTransitions))
+                .put("peerObservations", peerObservations.isEmpty() ? null : new JSONArray(peerObservations))
                 .put("routeSelectionReason", routeSelectionReason)
                 .put("connectedMilliseconds", connectedMs).put("firstFrameMilliseconds", firstFrameMs)
                 .put("roundTripMilliseconds", rttMs).put("gpuUtilization", "unknown")

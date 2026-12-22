@@ -74,7 +74,7 @@ private struct IDAcknowledgement: Decodable {}
 private struct IDPresence: Encodable {
     let sharing = true
     let port: UInt16
-    let udp = false
+    var udp = false
     let lan: [String] = []
 }
 private struct IDStart: Encodable {
@@ -138,11 +138,12 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         let synthetic = try SyntheticMacHost(key: PairingKey.generate(), packets: packets,
                                             hostDeviceID: swiftState.device.uuid, accountBridge: host, idAdmission: admission)
         defer { synthetic.stop() }
-        let _: IDAcknowledgement = try await host.call("account.host.set", params: IDPresence(port: synthetic.port))
+        let _: IDAcknowledgement = try await host.call("account.host.set", params: IDPresence(port: synthetic.port, udp: true))
         _ = try await AccountIDConnection.set(.init(permission: .confirm), through: host)
         let code = try await hostSettings(host).code
         let ticket = try await AccountIDConnection.hostTicket(through: host)
-        let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: synthetic.port, through: host)
+        let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: synthetic.port, through: host,
+                                                                    peerAssist: .automatic)
         synthetic.attachRelayRegistration(registration)
         let registered = SharedBox(false)
         registration.onStatus = { status in
@@ -161,6 +162,7 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         try require(viewer != 0, "Android ID viewer could not start")
         defer { android.stopViewer(viewer) }
         var route = false
+        var reliableVideo = false
         var frames = 0
         var saved: [String: Any]?
         let _: Bool = try await pollAndroidAccountHost("Android receives Swift H.264 over the real ticket relay", timeout: .seconds(16)) {
@@ -168,6 +170,11 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
                 switch event["event"] as? String {
                 case "accountRoute":
                     route = event["label"] as? String == "平台中继" && event["scope"] as? String == "desktop"
+                        && event["controlRoute"] as? String == "relay"
+                case "mediaPath":
+                    if let entry = event["observation"] as? [String: Any], entry["phase"] as? Int == 2 {
+                        reliableVideo = [2, 3].contains(entry["path"] as? Int ?? 0) && (entry["connectionID"] as? Int ?? 0) > 0
+                    }
                 case "accountApprovalSaved":
                     saved = event
                 case "ended": throw MobileCheckFailure("Android ID viewer ended: \(event["reason"] ?? "")")
@@ -178,7 +185,7 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
                 frames += 1
                 _ = android.markDecoded(viewer, sequence: meta.sequence)
             }
-            return route && frames >= 4 ? true : nil
+            return route && reliableVideo && frames >= 4 ? true : nil
         }
         let mapping = try android.portMappingCommand([
             "op": "start", "id": "android-id-scope", "host": "qd:\(nid)", "port": 5908,
@@ -197,11 +204,14 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         guard let saved, (saved["peer"] as? String).flatMap(UUID.init(uuidString:)) == swiftState.device.uuid else {
             throw MobileCheckFailure("Android did not deliver the explicitly persistent desktop grant")
         }
-        let trusted = try android.startViewer(config: ["host": "qd:\(nid)", "accountApproved": saved, "allowUdp": false, "autoReconnect": false])
+        let trusted = try android.startViewer(config: ["host": "qd:\(nid)", "accountApproved": saved, "allowUdp": true, "autoReconnect": false])
         try require(trusted != 0, "Android saved desktop viewer could not start")
         defer { android.stopViewer(trusted) }
         var trustedRoute = false
-        let _: Bool = try await pollAndroidAccountHost("Android opens a fresh offer with the saved desktop credential") {
+        var direct = false
+        var udp = false
+        var pictures = 0
+        let _: Bool = try await pollAndroidAccountHost("Android opens a fresh offer and receives UDP video with account peer observations", timeout: .seconds(16)) {
             let events = try android.pollEvents(trusted)
             if events.contains(where: { $0["event"] as? String == "ended" }) {
                 throw MobileCheckFailure("Saved Android desktop credential could not reopen the route")
@@ -209,13 +219,25 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
             try require(!events.contains(where: { $0["event"] as? String == "accountWaiting" }),
                         "Saved Android desktop credential attempted another code exchange")
             trustedRoute = trustedRoute || events.contains { $0["event"] as? String == "accountRoute" }
-            return trustedRoute && admission.sessions.get().count == 2 && synthetic.state.get().peer != nil ? true : nil
+            for event in events {
+                guard let entry = event["observation"] as? [String: Any] else { continue }
+                if event["event"] as? String == "mediaPath", entry["phase"] as? Int == 2 {
+                    udp = entry["path"] as? Int == 1
+                } else if event["event"] as? String == "relayPath" {
+                    direct = entry["reason"] as? Int == 11 && (entry["peerTrace"] as? Int ?? 0) > 0
+                }
+            }
+            while let (meta, _) = android.popFrame(trusted) {
+                if udp && direct { pictures += 1 }
+                _ = android.markDecoded(trusted, sequence: meta.sequence)
+            }
+            return trustedRoute && admission.sessions.get().count == 2 && direct && udp && pictures >= 4 ? true : nil
         }
         let sessions = admission.sessions.get()
         try require(sessions[0] != sessions[1] && admission.exchangeOffers.get().count == 1,
                     "Android did not consume a fresh trusted offer on the Swift host")
         _ = try android.sendCommand(trusted, ["op": "disconnect"])
-        print("PASS Android delivered Swift H.264 over relay, denied port mapping, and reopened a fresh offer with the stored grant")
+        print("PASS Android delivered Swift H.264 over reliable relay, denied port mapping, and committed UDP and peer assist on a fresh offer")
     }
 
     func swiftViewsAndroid() async throws {

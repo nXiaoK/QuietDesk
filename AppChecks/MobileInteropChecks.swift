@@ -2912,6 +2912,7 @@ private struct MobileInteropChecks {
 
             var sawConnected = false
             var sawMediaCommitted = false
+            var sawCommittedUDP = false
             var sawDirectPeerPath = false
             var decodedFrames = 0
             try waitUntil("Android JNI viewer falls back to Relay, commits DTLS, decodes frames, and upgrades QDP1 directSrflx", seconds: 16) {
@@ -2921,8 +2922,14 @@ private struct MobileInteropChecks {
                         sawConnected = true
                     case "mediaCommitted":
                         sawMediaCommitted = true
+                    case "mediaPath":
+                        if let entry = ev["observation"] as? [String: Any], entry["phase"] as? Int == 2 {
+                            sawCommittedUDP = entry["path"] as? Int == 1 && (entry["connectionID"] as? Int ?? 0) > 0
+                        }
                     case "relayPath":
-                        if let st = ev["state"] as? String, st.hasPrefix("direct") {
+                        if let st = ev["state"] as? String, st.hasPrefix("direct"),
+                           let entry = ev["observation"] as? [String: Any], entry["reason"] as? Int == 11,
+                           (entry["peerTrace"] as? Int ?? 0) > 0, ev["endpoint"] == nil {
                             sawDirectPeerPath = true
                         }
                     default:
@@ -2934,7 +2941,7 @@ private struct MobileInteropChecks {
                     _ = android.markDecoded(handle, sequence: meta.sequence)
                     decodedFrames += 1
                 }
-                return sawConnected && sawMediaCommitted && sawDirectPeerPath && decodedFrames >= 8
+                return sawConnected && sawMediaCommitted && sawCommittedUDP && sawDirectPeerPath && decodedFrames >= 8
             }
 
             // Also verify networkChanged command executes cleanly while QDP1 is active

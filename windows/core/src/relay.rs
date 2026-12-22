@@ -1028,12 +1028,12 @@ pub async fn inspect_relay_node(
 
 // MARK: - Replay Window, HMAC-SHA256, HKDF-SHA256 & QDR1 Datagrams
 
-pub const REPLAY_WINDOW_SIZE: u64 = 512;
+pub const REPLAY_WINDOW_SIZE: u64 = 2048;
 
 #[derive(Clone, Debug, Default)]
 pub struct RelayReplayWindow {
     highest: u64,
-    words: [u64; 8],
+    words: [u64; REPLAY_WINDOW_SIZE as usize / 64],
 }
 
 impl RelayReplayWindow {
@@ -1044,11 +1044,12 @@ impl RelayReplayWindow {
         if sequence > self.highest {
             let distance = sequence - self.highest;
             if distance >= REPLAY_WINDOW_SIZE {
-                self.words = [1, 0, 0, 0, 0, 0, 0, 0];
+                self.words.fill(0);
+                self.words[0] = 1;
             } else {
                 let word_shift = (distance / 64) as usize;
                 let bit_shift = (distance % 64) as u32;
-                for i in (0..8).rev() {
+                for i in (0..self.words.len()).rev() {
                     if i < word_shift {
                         self.words[i] = 0;
                         continue;
@@ -3103,17 +3104,23 @@ mod tests {
     }
 
     #[test]
-    fn replay_window_and_qdr1_authentication() {
-        let mut win = RelayReplayWindow::default();
-        assert!(!win.accept(0));
-        assert!(win.accept(1));
-        assert!(!win.accept(1));
-        assert!(win.accept(512));
-        assert!(win.accept(2));
-        assert!(!win.accept(2));
-        assert!(win.accept(600));
-        assert!(!win.accept(50)); // outside 512 window
+    fn replay_window_matches_swift_and_go() {
+        #[derive(serde::Deserialize)]
+        struct Group {
+            accept: bool,
+            sequences: Vec<u64>,
+        }
+        let groups: Vec<Group> = serde_json::from_str(include_str!("../../../relay/testdata/replay.json")).unwrap();
+        let mut window = RelayReplayWindow::default();
+        for group in groups {
+            for sequence in group.sequences {
+                assert_eq!(window.accept(sequence), group.accept, "sequence {sequence}");
+            }
+        }
+    }
 
+    #[test]
+    fn qdr1_authentication() {
         let key = [0x42u8; 32];
         let id = [0x11u8; 16];
         let pkt = RelayDatagram { side: 0, downstream: false, sequence: 7, id, payload: b"hello-dtls".to_vec() };

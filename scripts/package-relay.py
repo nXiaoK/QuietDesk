@@ -22,7 +22,7 @@ def package_docker(root, output, version, revision, dirty, include_source=True):
     sources = {}
     for item in filter(None, tracked):
         relative = Path(item).relative_to("relay").as_posix()
-        if relative in public or (include_source and (relative.endswith(".go") or relative == "testdata/ticket-vectors.json")):
+        if relative in public or (include_source and (relative.endswith(".go") or relative in {"testdata/ticket-vectors.json", "testdata/replay.json"})):
             source = root / item
             if source.is_symlink() or not source.is_file():
                 raise ValueError("Docker source must be a regular file: " + item)

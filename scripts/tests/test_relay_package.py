@@ -24,7 +24,7 @@ class RelayPackageTests(unittest.TestCase):
             (root / "work").mkdir()
             (root / "output").mkdir()
             names = ["Dockerfile", ".dockerignore", "compose.yaml", "compose.image.yaml", "deploy.sh", "quietdesk-relay.sh", "docker/entrypoint.sh", "docker/provision.sh", "README.md", "go.mod",
-                     "cmd/quietdesk-relay/main.go", "server.go", "privatefile.go", "protocol.go", "server_test.go"]
+                     "cmd/quietdesk-relay/main.go", "server.go", "privatefile.go", "protocol.go", "server_test.go", "testdata/replay.json"]
             for name in names:
                 path = root / "relay" / name
                 path.parent.mkdir(parents=True, exist_ok=True)

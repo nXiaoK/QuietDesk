@@ -297,15 +297,19 @@ func runRelayProtocolChecks() {
         try check(!RelayPeerLocalCandidates.isUsableIPv6Interface(name: "en0", ipv6: Data([0x20])), "Truncated IPv6 was accepted")
     }
     run("Relay replay windows allow bounded reordering across 2048 packets but never duplicate, zero or wrapped counters") {
+        struct Group: Decodable {
+            let accept: Bool
+            let sequences: [UInt64]
+        }
+        let file = URL(fileURLWithPath: "relay/testdata/replay.json")
+        let groups = try JSONDecoder().decode([Group].self, from: Data(contentsOf: file))
+        try check(!groups.isEmpty, "Missing shared replay cases")
         var window = RelayReplayWindow()
-        for value: UInt64 in [1, 3, 2, 64, 65, 320, 200, 512, 70, 513, 1_600, 900, 2_048, 2_052] {
-            try check(window.accept(value), "Fresh reordered datagram rejected")
+        for group in groups {
+            for value in group.sequences {
+                try check(window.accept(value) == group.accept, "Replay window disagrees for sequence \(value)")
+            }
         }
-        for value: UInt64 in [0, 1, 2, 3, 4, 64, 65, 70, 200, 320, 512, 513, 900, 1_600, 2_048, 2_052] {
-            try check(!window.accept(value), "Replay revived an old relay packet")
-        }
-        try check(window.accept(5), "Packet at distance 2047 inside 2048-packet window rejected")
-        try check(window.accept(.max) && !window.accept(1) && !window.accept(.max), "Counter exhaustion silently wrapped")
     }
     run("Relay connection metadata remains optional and contains no service or desktop credentials") {
         let direct = ConnectionRecord(address: "desktop.local", port: 5908, name: "Synthetic desktop")

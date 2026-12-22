@@ -295,19 +295,24 @@ func TestFramingAndReplayBounds(t *testing.T) {
 			t.Fatal("unbounded frame accepted")
 		}
 	}
+	data, err := os.ReadFile("testdata/replay.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var groups []struct {
+		Accept    bool
+		Sequences []uint64
+	}
+	if err := json.Unmarshal(data, &groups); err != nil || len(groups) == 0 {
+		t.Fatal("invalid shared replay cases", err)
+	}
 	window := ReplayWindow{}
-	for _, value := range []uint64{1, 3, 2, 64, 65, 320, 200, 512, 70, 513, 1600, 900, 2048, 2052} {
-		if !window.Accept(value) {
-			t.Fatalf("valid reordered sequence %d rejected", value)
+	for _, group := range groups {
+		for _, value := range group.Sequences {
+			if window.Accept(value) != group.Accept {
+				t.Fatalf("wrong decision for sequence %d, expected accept=%t", value, group.Accept)
+			}
 		}
-	}
-	for _, value := range []uint64{0, 1, 2, 3, 4, 64, 65, 70, 200, 320, 512, 513, 900, 1600, 2048, 2052} {
-		if window.Accept(value) {
-			t.Fatalf("replay %d accepted", value)
-		}
-	}
-	if !window.Accept(5) {
-		t.Fatal("packet at distance 2047 rejected")
 	}
 }
 

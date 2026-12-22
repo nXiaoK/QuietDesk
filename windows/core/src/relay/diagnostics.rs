@@ -18,6 +18,9 @@ pub(crate) struct Round {
     pub direct_replies: u32,
     pub relay_replies: u32,
     pub nomination: bool,
+    // Sent as the reason code, not an additional reporting field.
+    #[serde(skip)]
+    pub video_probe_failed: bool,
 }
 
 // Keep aligned with Swift RelayPeerProbeReason.
@@ -37,6 +40,7 @@ enum Reason {
     Direct = 11,
     RelayFaster = 12,
     DirectLost = 14,
+    VideoProbeFailed = 15,
 }
 
 impl Round {
@@ -44,6 +48,7 @@ impl Round {
         match path {
             RelayPeerPathState::Direct(_) => Reason::Direct,
             RelayPeerPathState::RelayFaster => Reason::RelayFaster,
+            _ if self.video_probe_failed => Reason::VideoProbeFailed,
             _ if self.targets == 0 => Reason::NoCandidates,
             _ if self.checks_issued > 0 && self.checks_sent == 0 && self.direct_replies == 0 => Reason::SendFailed,
             _ if self.nomination => Reason::NominationUnconfirmed,
@@ -217,5 +222,9 @@ mod tests {
         round.nomination = true;
         assert_eq!(round.reason(failed), Reason::NominationUnconfirmed);
         assert_eq!(round.reason(RelayPeerPathState::RelayFaster), Reason::RelayFaster);
+        round.nomination = false;
+        round.video_probe_failed = true;
+        assert_eq!(round.reason(RelayPeerPathState::Relay), Reason::VideoProbeFailed);
+        assert!(serde_json::to_value(round).unwrap().get("videoProbeFailed").is_none());
     }
 }

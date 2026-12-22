@@ -21,6 +21,7 @@ enum QdpKind {
     NominateAck = 4,
     Release = 5,
     Attempt = 6,
+    VideoProbe = 7,
 }
 
 impl QdpKind {
@@ -33,6 +34,7 @@ impl QdpKind {
             4 => Some(Self::NominateAck),
             5 => Some(Self::Release),
             6 => Some(Self::Attempt),
+            7 => Some(Self::VideoProbe),
             _ => None,
         }
     }
@@ -67,6 +69,7 @@ enum PeerPhase {
     Idle { next_s: Option<f64> },
     ExpiredHostPath { addr: SocketAddr, notify_after_s: f64 },
     Checking { started_s: f64, first_ok_s: Option<f64> },
+    VerifyingVideo { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64 },
     Nominating { target: SocketAddr, kind: RelayCandidateKind, tx_id: u64, started_s: f64, next_send_s: f64 },
     Direct { since_s: f64 },
 }
@@ -87,6 +90,9 @@ pub struct RelayPeerAgent {
     pending: HashMap<u64, PendingProbe>,
     quality: path_quality::PathQuality,
     failures: usize,
+    video_failures: u8,
+    video_probe_offer: Option<u64>,
+    video_probe_supported: bool,
     host_checks_until_s: f64,
     last_direct_recv_s: f64,
     last_direct_check_recv_s: f64,
@@ -142,6 +148,9 @@ impl RelayPeerAgent {
             pending: HashMap::new(),
             quality: Default::default(),
             failures: 0,
+            video_failures: 0,
+            video_probe_offer: None,
+            video_probe_supported: false,
             host_checks_until_s: 0.0,
             last_direct_recv_s: 0.0,
             last_direct_check_recv_s: -1e9,
@@ -211,7 +220,9 @@ impl RelayPeerAgent {
                 self.phase = PeerPhase::Checking { started_s, first_ok_s: first_ok_s.filter(|_| retained) };
                 return Vec::new();
             }
-            PeerPhase::Nominating { target, .. } if self.remotes.iter().any(|r| r.addr == target) => return Vec::new(),
+            PeerPhase::Nominating { target, .. } | PeerPhase::VerifyingVideo { target, .. } if self.remotes.iter().any(|r| r.addr == target) => {
+                return Vec::new();
+            }
             _ => {}
         }
         self.failures = 0;
@@ -220,6 +231,7 @@ impl RelayPeerAgent {
 
     pub fn network_changed(&mut self, now_s: f64) -> Vec<PeerAction> {
         self.failures = 0;
+        self.video_failures = 0;
         if self.side == 0 && self.mode != RelayPeerAssistMode::Off && matches!(self.phase, PeerPhase::Idle { .. }) {
             self.phase = PeerPhase::Idle { next_s: Some(now_s + 0.5) };
         }
@@ -245,10 +257,69 @@ impl RelayPeerAgent {
         }
         let selected = self.selected.take();
         let mut actions = self.release_notice(selected);
+        // Negotiate only after a video outage. Older peers ignore QDP1
+        // kind 7 and still participate in ordinary checks and nominations.
+        if !self.video_probe_supported {
+            let tx_id = self.next_tx_id();
+            self.video_probe_offer = Some(tx_id);
+            if let Some(packet) = self.seal(QdpKind::VideoProbe, &tx_id.to_be_bytes(), true) {
+                actions.push(PeerAction::SendViaRelay(packet));
+            }
+        }
+        if matches!(self.phase,PeerPhase::Direct{since_s} if now_s - since_s >= 300.0) {
+            self.video_failures = 0;
+        }
         self.pending.clear();
-        self.phase = PeerPhase::Idle { next_s: Some(now_s + 60.0) };
-        actions.extend(self.set_state(RelayPeerPathState::Relay));
+        actions.extend(self.hold_after_video_failure(now_s));
         actions
+    }
+
+    fn hold_after_video_failure(&mut self, now_s: f64) -> Vec<PeerAction> {
+        self.video_failures = (self.video_failures + 1).min(3);
+        let backoff = [60.0, 120.0, 300.0][usize::from(self.video_failures - 1)];
+        self.phase = PeerPhase::Idle { next_s: Some(now_s + backoff) };
+        self.set_state(RelayPeerPathState::Relay)
+    }
+
+    fn receive_video_probe(&mut self, payload: &[u8], source: Option<SocketAddr>, now_s: f64) -> Vec<PeerAction> {
+        if self.mode == RelayPeerAssistMode::Off {
+            return Vec::new();
+        }
+        // The short capability echo stays on the authenticated relay. A
+        // full-size echo requires a verified direct address on the host.
+        let Some(source) = source else {
+            let Ok(bytes) = <[u8; 8]>::try_from(payload) else { return Vec::new() };
+            if self.side == 1 {
+                self.video_probe_supported = true;
+                return self.seal(QdpKind::VideoProbe, payload, true).map(PeerAction::SendViaRelay).into_iter().collect();
+            }
+            if Some(u64::from_be_bytes(bytes)) == self.video_probe_offer {
+                self.video_probe_supported = true;
+                self.video_probe_offer = None;
+            }
+            return Vec::new();
+        };
+        if !self.video_probe_supported || payload.len() != MAX_DATAGRAM_PAYLOAD {
+            return Vec::new();
+        }
+        if self.side == 1 && self.verified(source) {
+            return self.seal(QdpKind::VideoProbe, payload, false).map(|p| PeerAction::SendDirect(p, source)).into_iter().collect();
+        }
+        if self.side == 0
+            && let PeerPhase::VerifyingVideo { target, kind, tx_id, started_s, .. } = self.phase
+            && source == target
+            && now_s < started_s + 1.0
+            && payload[..8] == tx_id.to_be_bytes()
+        {
+            return self.nominate(target, kind, now_s);
+        }
+        Vec::new()
+    }
+
+    fn nominate(&mut self, target: SocketAddr, kind: RelayCandidateKind, now_s: f64) -> Vec<PeerAction> {
+        self.round.nomination = true;
+        self.phase = PeerPhase::Nominating { target, kind, tx_id: self.next_tx_id(), started_s: now_s, next_send_s: now_s };
+        self.viewer_tick(now_s)
     }
 
     pub fn direct_send_failed(&mut self, now_s: f64) -> Vec<PeerAction> {
@@ -294,6 +365,7 @@ impl RelayPeerAgent {
         }
 
         match kind {
+            QdpKind::VideoProbe => (None, self.receive_video_probe(&payload, normalized_src, now_s)),
             QdpKind::Data => {
                 if normalized_src.is_none() {
                     (None, Vec::new())
@@ -485,12 +557,15 @@ impl RelayPeerAgent {
                         path_quality::Choice::Wait => return actions,
                         path_quality::Choice::PreferRelay => actions.extend(self.prefer_relay(now_s)),
                         path_quality::Choice::Nominate => {
-                            self.round.nomination = true;
-                            let tx_id = self.next_tx_id();
                             let target = best.addr;
                             let kind = best.kind;
-                            self.phase = PeerPhase::Nominating { target, kind, tx_id, started_s: now_s, next_send_s: now_s };
-                            actions.extend(self.viewer_tick(now_s));
+                            // A network notification can shorten the hold, but does not prove delivery.
+                            if self.video_probe_supported {
+                                self.phase = PeerPhase::VerifyingVideo { target, kind, tx_id: self.next_tx_id(), started_s: now_s, next_send_s: now_s };
+                                actions.extend(self.viewer_tick(now_s));
+                            } else {
+                                actions.extend(self.nominate(target, kind, now_s));
+                            }
                         }
                     }
                     return actions;
@@ -499,6 +574,19 @@ impl RelayPeerAgent {
                     actions.extend(self.fail(now_s));
                 }
                 actions
+            }
+            PeerPhase::VerifyingVideo { target, kind, tx_id, started_s, next_send_s } => {
+                if now_s >= started_s + 1.0 {
+                    self.round.video_probe_failed = true;
+                    return self.hold_after_video_failure(now_s);
+                }
+                if now_s < next_send_s {
+                    return Vec::new();
+                }
+                self.phase = PeerPhase::VerifyingVideo { target, kind, tx_id, started_s, next_send_s: now_s + 0.25 };
+                let mut bytes = [0; MAX_DATAGRAM_PAYLOAD];
+                bytes[..8].copy_from_slice(&tx_id.to_be_bytes());
+                self.seal(QdpKind::VideoProbe, &bytes, false).map(|p| PeerAction::SendDirect(p, target)).into_iter().collect()
             }
             PeerPhase::Nominating { target, kind, tx_id, started_s, next_send_s } => {
                 if now_s - started_s >= 1.0 {

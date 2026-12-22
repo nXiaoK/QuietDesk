@@ -213,7 +213,7 @@ mod tests {
             assert!(viewer.direct_media_failed(4.1).is_empty());
             viewer.quality.record(false, Some(0.05), 4.2);
             let actions = viewer.direct_media_failed(4.3);
-            assert_eq!(actions.len(), 3);
+            assert_eq!(actions.len(), 4);
             let PeerAction::SendViaRelay(release) = &actions[0] else { panic!("missing release") };
             assert_eq!(host.open(release, true).unwrap().0, QdpKind::Release);
             assert!(viewer.selected.is_none());
@@ -221,6 +221,88 @@ mod tests {
             assert!(viewer.tick(60.0).is_empty());
             assert!(!viewer.tick(65.0).is_empty());
         }
+    }
+
+    fn recover_video(negotiate: bool, refresh: bool) -> (RelayPeerAgent, RelayPeerAgent, Vec<PeerAction>) {
+        let mode = RelayPeerAssistMode::Automatic;
+        let mut viewer = candidate(mode, RelayCandidateKind::Srflx, 0.03);
+        let mut host = RelayPeerAgent::new(1, [1; 16], [2; 32], mode, false).unwrap();
+        host.remotes = viewer.remotes.clone();
+        viewer.selected = Some(viewer.remotes[0].addr);
+        viewer.phase = PeerPhase::Direct { since_s: 0.5 };
+        viewer.state = RelayPeerPathState::Direct(RelayCandidateKind::Srflx);
+        viewer.quality.record(false, Some(0.05), 4.2);
+        let actions = viewer.direct_media_failed(4.3);
+        let PeerAction::SendViaRelay(offer) = &actions[2] else { panic!("missing offer") };
+        if negotiate {
+            let echo = host.receive(offer, None, 4.31).1;
+            let PeerAction::SendViaRelay(data) = &echo[0] else { panic!("missing echo") };
+            assert!(viewer.receive(data, None, 4.32).1.is_empty());
+            assert!(host.video_probe_supported && viewer.video_probe_supported);
+        }
+        if refresh {
+            viewer.network_changed(63.7);
+        }
+        viewer.tick(64.3);
+        assert_eq!(viewer.state(), RelayPeerPathState::Checking);
+        viewer.phase = PeerPhase::Checking { started_s: 64.3, first_ok_s: Some(64.4) };
+        viewer.remotes[0].rtt_s = Some(0.03);
+        viewer.quality.record(false, Some(0.05), 64.45);
+        let checks = viewer.tick(64.5);
+        (viewer, host, checks)
+    }
+
+    fn direct_packet(actions: &[PeerAction], kind: QdpKind) -> &[u8] {
+        actions
+            .iter()
+            .find_map(|a| match a {
+                PeerAction::SendDirect(bytes, _) if bytes[5] == kind as u8 => Some(bytes.as_slice()),
+                _ => None,
+            })
+            .expect("missing direct packet")
+    }
+
+    #[test]
+    fn authenticated_video_echo_precedes_nomination_even_on_network_refresh() {
+        let (mut viewer, mut host, actions) = recover_video(true, true);
+        let addr = viewer.remotes[0].addr;
+        let other = "192.168.1.3:51444".parse().unwrap();
+        let request = direct_packet(&actions, QdpKind::VideoProbe);
+        assert_eq!(request.len(), super::super::DATAGRAM_OVERHEAD + super::super::MAX_DATAGRAM_PAYLOAD);
+        assert!(host.receive(request, Some(other), 64.55).1.is_empty());
+        let retry = viewer.tick(64.75);
+        let request = direct_packet(&retry, QdpKind::VideoProbe);
+        let echo = host.receive(request, Some(addr), 64.76).1;
+        assert!(host.receive(request, Some(addr), 64.77).1.is_empty());
+        assert!(viewer.receive(direct_packet(&echo, QdpKind::VideoProbe), Some(other), 64.8).1.is_empty());
+        assert!(!viewer.round.nomination && viewer.selected().is_none());
+        let retry = viewer.tick(65.0);
+        let echo = host.receive(direct_packet(&retry, QdpKind::VideoProbe), Some(addr), 65.01).1;
+        let nomination = viewer.receive(direct_packet(&echo, QdpKind::VideoProbe), Some(addr), 65.02).1;
+        assert!(viewer.round.nomination && host.selected().is_none());
+        let reply = host.receive(direct_packet(&nomination, QdpKind::Nominate), Some(addr), 65.03).1;
+        viewer.receive(direct_packet(&reply, QdpKind::NominateAck), Some(addr), 65.04);
+        assert_eq!(viewer.selected(), Some(addr));
+        assert_eq!(host.selected(), Some(addr));
+    }
+
+    #[test]
+    fn small_replies_cannot_displace_relay_after_video_loss_but_legacy_peers_can_recover() {
+        let (mut viewer, mut host, actions) = recover_video(true, false);
+        let addr = viewer.remotes[0].addr;
+        let late = host.receive(direct_packet(&actions, QdpKind::VideoProbe), Some(addr), 64.51).1;
+        for t in [64.75, 65.0, 65.25] {
+            let retry = viewer.tick(t);
+            direct_packet(&retry, QdpKind::VideoProbe);
+        }
+        assert_eq!(viewer.tick(65.5), vec![PeerAction::StateChanged(RelayPeerPathState::Relay)]);
+        assert!(viewer.receive(direct_packet(&late, QdpKind::VideoProbe), Some(addr), 65.6).1.is_empty());
+        assert!(viewer.round.video_probe_failed && !viewer.round.nomination);
+        assert!(viewer.tick(126.0).is_empty());
+        assert!(!viewer.tick(186.0).is_empty());
+        let (legacy, _, actions) = recover_video(false, false);
+        direct_packet(&actions, QdpKind::Nominate);
+        assert!(legacy.round.nomination);
     }
 
     #[test]

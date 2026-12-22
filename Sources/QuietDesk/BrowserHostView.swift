@@ -86,7 +86,7 @@ struct BrowserHostView: View {
                             }
                             .disabled(captureTask != nil)
                         }
-                        Button("结束网页会话", role: .destructive) { session.stop() }
+                        Button("结束网页会话", role: .destructive) { session.stop(reason: .local) }
                     }
                     collaborationControls
                 } else {
@@ -130,17 +130,17 @@ struct BrowserHostView: View {
             if mode != .personal && session.running { session.stop(ManagedHostMode.reason) }
         }
         .onChange(of: blocked) { _, blocked in
-            if blocked && session.running { session.stop() }
+            if blocked && session.running { session.stop(reason: .local) }
         }
-        .onDisappear { if session.running { session.stop() } }
+        .onDisappear { if session.running { session.stop(reason: .local) } }
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
-            if session.running { session.stop() }
+            if session.running { session.stop(reason: .local) }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             injector?.releaseAll()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.sessionDidResignActiveNotification)) { _ in
-            if session.running { session.stop() }
+            if session.running { session.stop(reason: .local) }
         }
     }
 
@@ -258,7 +258,9 @@ struct BrowserHostView: View {
             .appendingPathComponent(AppDataLocation.folderName(), isDirectory: true)
             .appendingPathComponent("BrowserHost", isDirectory: true)
         do {
-            try session.start(cfg, stateDirectory: dir, rendezvous: rendezvous)
+            try session.start(cfg, stateDirectory: dir, rendezvous: rendezvous) {
+                ConnectionReportRecorder(account.snapshot, through: account.bridge, role: .host, entry: .browser)
+            }
         } catch {
             session.stop(error.localizedDescription)
         }

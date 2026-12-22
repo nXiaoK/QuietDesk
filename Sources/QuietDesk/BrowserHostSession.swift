@@ -263,6 +263,7 @@ final class BrowserHostSession: ObservableObject {
     var onStop: (() -> Void)?
     var onInput: ((RemoteInput) -> Void)?
     var onRelease: (() -> Void)?
+    private var report: ConnectionReportRecorder?
     private var process: Process?
     private var controlGrant: String?
     private var accountTask: Task<Void, Never>?
@@ -275,9 +276,11 @@ final class BrowserHostSession: ObservableObject {
         _ configuration: BrowserHostConfiguration,
         executable: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/QuietDeskTailnet"),
         stateDirectory: URL,
-        rendezvous: BrowserHostRendezvous? = nil
+        rendezvous: BrowserHostRendezvous? = nil,
+        diagnostics: () -> ConnectionReportRecorder? = { nil }
     ) throws {
         guard !running else { return }
+        report = diagnostics()
         let child = Process()
         child.executableURL = executable
         child.arguments = ["--browser-host", stateDirectory.path]
@@ -285,7 +288,12 @@ final class BrowserHostSession: ObservableObject {
         child.standardInput = input
         child.standardOutput = output
         child.standardError = FileHandle.nullDevice
-        try child.run()
+        do { try child.run() }
+        catch {
+            report?.finish(.unavailable)
+            report = nil
+            throw error
+        }
 
         let pipe = BrowserHostPipe(input: input.fileHandleForWriting)
         writer = pipe
@@ -377,7 +385,9 @@ final class BrowserHostSession: ObservableObject {
         controlRequest = nil
     }
 
-    func stop(_ message: String = "网页会话已结束") {
+    func stop(_ message: String = "网页会话已结束", reason: ConnectionReportRecorder.Reason = .unknown) {
+        report?.finish(reason)
+        report = nil
         let child = process
         process = nil
         accountTask?.cancel()
@@ -471,6 +481,7 @@ final class BrowserHostSession: ObservableObject {
         case "answer":
             pendingAnswer = event.answer
         case "connected":
+            report?.connected(peerPlatform: "browser")
             invitation = nil
             connected = true
             status = "浏览器已配对，等待本机批准观看"

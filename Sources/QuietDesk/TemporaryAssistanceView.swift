@@ -15,6 +15,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
     let camera = FieldCameraViewer()
     let canvas = RemoteCanvas(frame: .zero)
     private let account: AccountModel
+    private var report: ConnectionReportRecorder?
     private let clock = ContinuousClock()
     private var runID: UUID?
     private var invite: String?
@@ -37,6 +38,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
         guard !running else { return }
         let id = UUID()
         runID = id
+        report = ConnectionReportRecorder(account.snapshot, through: account.bridge, role: .viewer, entry: .assist)
         running = true
         status = "正在连接账号服务器…"
         // Keep the initial request alive long enough to close a server-side invitation created during cancellation.
@@ -61,7 +63,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
                 if result.state == "waiting" { invitationCode = request.code }
                 await monitor(initial: result, id: id)
             } catch {
-                if runID == id { finish(error.localizedDescription) }
+                if runID == id { finish(error.localizedDescription, reportReason: .classify(error)) }
             }
         }
     }
@@ -113,7 +115,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
                     }
                 }
             } catch {
-                if runID == id { finish(error.localizedDescription) }
+                if runID == id { finish(error.localizedDescription, reportReason: .classify(error)) }
             }
         }
     }
@@ -155,7 +157,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
                             try self.open(route, id: id)
                         } catch is CancellationError {
                         } catch {
-                            self?.finish(error.localizedDescription)
+                            self?.finish(error.localizedDescription, reportReason: .classify(error))
                         }
                     }
                 } else {
@@ -184,6 +186,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
                 acknowledged()
                 DispatchQueue.main.async {
                     guard let self, let data, self.channel === data, !self.viewing else { return }
+                    self.report?.firstFrame()
                     self.viewing = true
                     self.showPermission()
                 }
@@ -202,7 +205,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
                 guard let self, let candidate, self.peer === candidate,
                       let lease = self.lease, self.clock.now < lease else { return }
                 do { try self.receive(message, on: candidate, data: data) }
-                catch { self.finish(error.localizedDescription) }
+                catch { self.finish(error.localizedDescription, reportReason: .classify(error)) }
             }
         }
         candidate.onClose = { [weak self, weak candidate, weak relay] reason in
@@ -219,6 +222,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
         switch message.kind {
         case .hello:
             guard let (hello, offer) = try admission?.acceptHello(message) else { return }
+            report?.connected(hello: hello, control: .relay)
             canvas.remoteSize = CGSize(width: hello.width, height: hello.height)
             peer.send(offer)
         case .capabilityOffer:
@@ -266,7 +270,8 @@ final class TemporaryAssistanceViewer: ObservableObject {
             guard runID == id else { return }
             let result = try? await TemporaryAssistance.request(.init("status", invite: invite), through: account.bridge)
             guard runID == id else { return }
-            finish(result?.reason != nil ? (result?.endingMessage ?? transportReason) : transportReason)
+            finish(result?.reason != nil ? (result?.endingMessage ?? transportReason) : transportReason,
+                   reportReason: result?.reason != nil ? .remote : .network)
         }
     }
 
@@ -286,8 +291,10 @@ final class TemporaryAssistanceViewer: ObservableObject {
         viewing = false
     }
 
-    func finish(_ reason: String) {
+    func finish(_ reason: String, reportReason: ConnectionReportRecorder.Reason = .unknown) {
         guard runID != nil else { return }
+        report?.finish(reportReason, traffic: peer?.trafficMeter.snapshot().totals)
+        report = nil
         runID = nil
         leaseTimer?.cancel()
         polling?.cancel()
@@ -358,7 +365,7 @@ struct TemporaryAssistanceView: View {
             HStack {
                 Spacer()
                 if viewer.running {
-                    Button("结束协助") { viewer.finish("已取消或结束协助") }
+                    Button("结束协助") { viewer.finish("已取消或结束协助", reportReason: .local) }
                 } else {
                     Button("关闭") { dismiss() }
                 }
@@ -367,7 +374,7 @@ struct TemporaryAssistanceView: View {
         .padding(24)
         .frame(minWidth: 430)
         .deskSurface()
-        .onDisappear { viewer.finish("已关闭临时协助") }
+        .onDisappear { viewer.finish("已关闭临时协助", reportReason: .local) }
         .onChange(of: account.snapshot?.account?.id) { _, _ in viewer.finish("账号已更改") }
         .onChange(of: account.snapshot?.server.url) { _, _ in viewer.finish("账号服务器已更改") }
         .onChange(of: account.snapshot?.phase) { _, phase in

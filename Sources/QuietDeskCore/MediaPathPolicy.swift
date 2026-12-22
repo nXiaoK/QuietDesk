@@ -336,6 +336,10 @@ package struct RelayRecoveryEvidence: Sendable {
 
     package mutating func record(sent: TimeInterval, received: TimeInterval, full: Bool) {
         guard sent >= started, received >= sent, received - sent < 1 else { return }
+        // The first full reply may arrive between two small pings. Check
+        // the previous samples as of send time so a delayed echo cannot
+        // extend the small-only period past the observation threshold.
+        let fullAfterSmallOnly = full && !observedSmallOnly && smallOnly(at: sent)
         // A late, authenticated full reply cannot promote a new path by
         // itself, but it still rules out a small-only path.
         if full { lastFullAt = max(lastFullAt, received) }
@@ -346,7 +350,9 @@ package struct RelayRecoveryEvidence: Sendable {
         replies.removeAll { received - $0.received > Self.sampleLifetime }
         if replies.count == 32 { replies.removeFirst() }
         replies.append((sent, received, full))
-        if !full, !observedSmallOnly, smallOnly(at: received) { observedSmallOnly = true }
+        if !observedSmallOnly {
+            observedSmallOnly = full ? fullAfterSmallOnly : smallOnly(at: received)
+        }
     }
 
     private func sustained(at now: TimeInterval) -> Bool {

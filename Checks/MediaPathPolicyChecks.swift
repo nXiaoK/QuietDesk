@@ -683,6 +683,34 @@ func runMediaPathPolicyChecks() {
                   "Repeated interruptions bypassed the cooldown")
     }
 
+    run("A full echo can be the first to cross the small-only observation boundary") {
+        func hasProbe(sent: Double, received: Double, earlierFull: Bool = false) throws -> Bool {
+            var path = try udp(relayRecovery: true)
+            path.hasDirectMediaBridge = true
+            _ = path.mediaInterrupted(epoch: path.epoch, now: 4)
+            path.recoveryEcho(sent: 4.234, received: 4.235, full: false)
+            _ = path.mediaRecoveryTimedOut(now: 4.4, interrupted: true)
+            _ = path.mediaRecoveryTimedOut(now: 4.41, interrupted: true)
+            _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 4.42)
+            for t in [0.645, 1.064, 1.475] {
+                path.recoveryEcho(sent: 4 + t - 0.001, received: 4 + t, full: earlierFull && t == 1.064)
+            }
+            path.recoveryEcho(sent: 4 + sent, received: 4 + received, full: true)
+            for t in [8.5, 8.9, 9.3] { path.recoveryEcho(sent: t, received: t + 0.01, full: true) }
+            _ = path.tick(now: 9.43)
+            return path.probeID != nil
+        }
+
+        let resumed = try hasProbe(sent: 1.684, received: 1.685)
+        try check(resumed, "Full echo crossed the boundary but TCP waited for the standard retry")
+        let late = try hasProbe(sent: 1.55, received: 1.70)
+        let gap = try hasProbe(sent: 2.1, received: 2.11)
+        let reordered = try hasProbe(sent: 1.25, received: 1.70)
+        let continuous = try hasProbe(sent: 1.684, received: 1.685, earlierFull: true)
+        try check(!late && !gap && !reordered && !continuous,
+                  "Late, stale, reordered or continuously available replies advanced a check")
+    }
+
     run("Large pings that never stopped, stale echoes, or an expired observation do not advance recovery") {
         var always = try firstDirectOutage(full: true)
         var held = try firstDirectOutage(full: false)

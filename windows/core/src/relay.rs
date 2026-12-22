@@ -1282,6 +1282,7 @@ pub struct RelayPeerAgent {
     last_direct_check_recv_s: f64,
     last_attempt_sent_s: f64,
     last_keepalive_s: f64,
+    last_renominate_s: f64,
     direct_seq: u64,
     relay_seq: u64,
     direct_replay: RelayReplayWindow,
@@ -1319,6 +1320,7 @@ impl RelayPeerAgent {
             last_direct_check_recv_s: -1e9,
             last_attempt_sent_s: -1e9,
             last_keepalive_s: 0.0,
+            last_renominate_s: 0.0,
             direct_seq: 0,
             relay_seq: 0,
             direct_replay: RelayReplayWindow::default(),
@@ -1531,6 +1533,7 @@ impl RelayPeerAgent {
                     self.phase = PeerPhase::Direct { since_s: now_s };
                     self.last_direct_recv_s = now_s;
                     self.last_keepalive_s = now_s;
+                    self.last_renominate_s = now_s;
                     return (None, self.set_state(RelayPeerPathState::Direct(kind)));
                 }
                 (None, Vec::new())
@@ -1623,11 +1626,21 @@ impl RelayPeerAgent {
                 if now_s - self.last_direct_recv_s > 0.8 {
                     return self.lost(now_s, since_s);
                 }
+                let mut actions = Vec::new();
                 if now_s - self.last_keepalive_s >= 0.25 {
                     self.last_keepalive_s = now_s;
-                    return self.send_check(Some(sel), now_s, true);
+                    actions.extend(self.send_check(Some(sel), now_s, true));
                 }
-                Vec::new()
+                // A one-way outage can expire the host's selection while the viewer
+                // still receives video. Checks alone never authorize the host to resume.
+                if now_s - self.last_renominate_s >= 1.0 {
+                    self.last_renominate_s = now_s;
+                    let tx_id = self.next_tx_id();
+                    if let Some(pkt) = self.seal(QdpKind::Nominate, &tx_id.to_be_bytes(), false) {
+                        actions.push(PeerAction::SendDirect(pkt, sel));
+                    }
+                }
+                actions
             }
         }
     }
@@ -3445,5 +3458,22 @@ mod tests {
         assert_eq!(dst, host_addr);
         let (opened, _) = host.receive(&sealed, Some(viewer_addr), now);
         assert_eq!(opened.as_deref(), Some(&b"inner-dtls-record"[..]));
+
+        // Only the viewer's outbound direction fails. The last video reaches
+        // the viewer just before the host times out its selected address.
+        let (frame, _) = host.seal_data(b"before").unwrap();
+        viewer.receive(&frame, Some(host_addr), now + 0.75);
+        host.tick(now + 0.85);
+        assert!(host.seal_data(b"no longer authorized").is_none());
+        assert_eq!(viewer.selected(), Some(host_addr));
+        for action in viewer.tick(now + 1.05) {
+            if let PeerAction::SendDirect(packet, target) = action {
+                assert_eq!(target, host_addr);
+                host.receive(&packet, Some(viewer_addr), now + 1.1);
+            }
+        }
+        let (frame, target) = host.seal_data(b"resumed").expect("host needs a fresh nomination after one-way loss");
+        assert_eq!(target, viewer_addr);
+        assert_eq!(viewer.receive(&frame, Some(host_addr), now + 1.15).0.as_deref(), Some(&b"resumed"[..]));
     }
 }

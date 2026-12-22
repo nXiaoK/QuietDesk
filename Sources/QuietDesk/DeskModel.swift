@@ -1995,8 +1995,13 @@ final class DeskModel: ObservableObject, Identifiable {
         case nil: break
         }
         if succeeded {
-            hostSession.connectionReport?.video(state.settings, width: state.width, height: state.height, codec: activeVideoCodec)
-            connectionDiagnostics?.anonymousExport?.update(settings: state.settings) { $0.codec = activeVideoCodec }
+            hostSession.connectionReport?.video(state.settings, width: state.width, height: state.height, codec: activeVideoCodec,
+                                                chroma: activeVideoChroma)
+            connectionDiagnostics?.anonymousExport?.update(settings: state.settings, chroma: activeVideoChroma) {
+                $0.codec = activeVideoCodec
+                $0.width = state.width
+                $0.height = state.height
+            }
         }
         DiagnosticLog.shared.record(.streamConfigured, role: diagnosticRole, state: succeeded ? .ready : .failed, values: values)
     }
@@ -9173,10 +9178,12 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.setPointerFrameRate(result.state.settings.framesPerSecond)
             activeVideoCodec = tuning.appliedCodec
             let hasSource = !viewerApplications.needsSelection
-            connectionDiagnostics?.anonymousExport?.update {
-                $0.width = hasSource ? result.state.width : nil
-                $0.height = hasSource ? result.state.height : nil
-                $0.codec = tuning.appliedCodec
+            if !hasSource || result.error != nil {
+                connectionDiagnostics?.anonymousExport?.update {
+                    $0.width = hasSource ? result.state.width : nil
+                    $0.height = hasSource ? result.state.height : nil
+                    $0.codec = tuning.appliedCodec
+                }
             }
             activeVideoChroma = tuning.appliedChroma
             // An adaptive host that updated the running encoder in place keeps the current media stream.
@@ -9334,10 +9341,6 @@ final class DeskModel: ObservableObject, Identifiable {
                                                            size: (videoState.width, videoState.height),
                                                            now: SessionClock.now)
         recordVideoConfiguration(videoState)
-        connectionDiagnostics?.anonymousExport?.update {
-            $0.width = videoState.width
-            $0.height = videoState.height
-        }
         canvas.remoteSize = CGSize(width: videoState.width, height: videoState.height)
         resolution = "\(videoState.width) × \(videoState.height)"
         videoSettingsStatus = "已生效：\(videoState.settings.summary)" + activeVideoFormatSuffix

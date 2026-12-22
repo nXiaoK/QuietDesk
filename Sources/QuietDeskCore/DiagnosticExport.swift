@@ -32,6 +32,8 @@ public struct DiagnosticExport: Encodable, Sendable {
         let cause, failure, retryMs, pongAgeMs, videoAgeMs, decodeAgeMs, feedbackAgeMs: Int?
         let repairAgeMs, expiredAgeMs, lossPermille: Int?
         let relayedUDP, directPeer, incompleteRepair: Bool
+        // Filled only in the separate authorized connection report.
+        var picture: ConnectionReportRecorder.Picture?
     }
     public struct PeerObservation: Encodable, Sendable {
         let atMs, reason: Int
@@ -109,12 +111,12 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
         }
     }
 
-    public func update(settings: StreamSettings? = nil, _ apply: (inout DiagnosticExport) -> Void) {
+    public func update(settings: StreamSettings? = nil, chroma: VideoChromaSubsampling? = nil,
+                       _ apply: (inout DiagnosticExport) -> Void) {
         lock.withLock {
             let previousRoute = report.mediaRoute
             apply(&report)
-            upload?.observeViewer(report, previousRoute: previousRoute)
-            if let settings { upload?.video(settings, width: report.width, height: report.height, codec: report.codec) }
+            upload?.observeViewer(report, previousRoute: previousRoute, settings: settings, chroma: chroma)
         }
     }
 

@@ -129,9 +129,39 @@ private struct AccountTelemetryChecks {
             precondition(data.count < 48 * 1024 && !text.contains("private") && !text.contains("test"))
             precondition(!text.contains(owner.uuidString.lowercased()) && !text.contains(device.uuidString.lowercased()))
         }
+        let pictureSink = ReportSink()
+        let pictureViewer = ConnectionReportRecorder(enabled, through: pictureSink, role: .viewer, entry: .id)!
+        let pictureExport = DiagnosticExportRecorder.begin(platform: .macOS, upload: pictureViewer)
+        pictureExport.connected(hello: hello)
+        let original = StreamSettings(longestEdge: 8192, framesPerSecond: 30, megabits: 15)
+        pictureExport.update(settings: original, chroma: .yuv444) {
+            $0.codec = .hevc
+            $0.width = 3200
+            $0.height = 1800
+        }
+        pictureExport.update { $0.roundTripMilliseconds = 15 }
+        for phase in [MediaPathDiagnostic.Phase.requested, .committed] {
+            pictureExport.recordMediaPath(.init(connectionID: 70, phase: phase, epoch: 2, path: .udp,
+                relayedUDP: true, directPeer: false, samePath: true, cause: .policy(.mediaTimeout), failure: nil,
+                retryMilliseconds: nil, retryAttempt: nil, pongAge: 12, videoAge: 890, decodeAge: nil, feedbackAge: nil,
+                repairAge: nil, expiredAge: nil, incompleteRepair: false, settledFragments: 0, lostFragments: 0, lossPermille: nil))
+        }
+        pictureExport.update(settings: .init(longestEdge: 2560, framesPerSecond: 30, megabits: 3), chroma: .yuv420) {
+            $0.width = 2560
+            $0.height = 1440
+        }
+        await pictureViewer.finish(.local)?.value
+        let lastVideo = try JSONSerialization.jsonObject(with: await pictureSink.payloads.last!) as! [String: Any]
+        let changes = lastVideo["mediaTransitions"] as! [[String: Any]]
+        let before = changes[0]["picture"] as! [String: Any]
+        precondition(before["chroma"] as? String == "yuv444" && before["videoKbps"] as? Int == 15000 && before["width"] as? Int == 3200)
+        precondition(changes[1]["picture"] == nil && lastVideo["chroma"] as? String == "yuv420" && lastVideo["videoKbps"] as? Int == 3000)
+        let local = try DiagnosticExportRecorder.snapshot(platform: .macOS).json()
+        precondition(!String(decoding: local, as: UTF8.self).contains("picture"))
         for (route, expected) in [(DiagnosticRoute.Control.direct, "directCompatibleTCP"),
                                   (.relay, "relayCompatibleTCP"), (.tailnet, "tailnetCompatibleTCP")] {
             let legacyHost = ConnectionReportRecorder(enabled, through: sink, role: .host, entry: .incoming)!
+            legacyHost.video(original, width: 3200, height: 1800, codec: .hevc, chroma: .yuv444)
             legacyHost.connected(hello: hello, control: route)
             legacyHost.legacyFrameSent()
             legacyHost.firstFrame()
@@ -139,6 +169,7 @@ private struct AccountTelemetryChecks {
             let data = await sink.payloads.last!
             let end = try JSONSerialization.jsonObject(with: data) as! [String: Any]
             precondition(end["mediaRoute"] as? String == expected && end["firstFrameMs"] != nil)
+            precondition(end["chroma"] as? String == "yuv444" && end["width"] as? Int == 3200)
             precondition((end["mediaTransitions"] as? [Any])?.isEmpty == true)
         }
         let assist = ConnectionReportRecorder(enabled, through: sink, role: .host, entry: .assist)!

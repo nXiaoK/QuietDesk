@@ -24,6 +24,12 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
         }
     }
 
+    struct Picture: Encodable, Sendable {
+        let codec: VideoCodec?
+        let chroma: VideoChromaSubsampling?
+        let width, height, fps, videoKbps: Int?
+    }
+
     private struct Report: Encodable, Sendable {
         let reportID = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
         let startedAt = Int64(Date().timeIntervalSince1970)
@@ -37,6 +43,7 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
         var mediaRoute: DiagnosticRoute.Media?
         var peerPlatform: String?
         var codec: VideoCodec?
+        var chroma: VideoChromaSubsampling?
         var width, height, fps, videoKbps: Int?
         var sentBytes, receivedBytes: UInt64?
         var droppedMedia: UInt32 = 0
@@ -105,7 +112,8 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
             if let platform, ["macos", "windows", "ios", "android", "linux", "browser"].contains(platform) {
                 report.peerPlatform = platform
             }
-            if let hello {
+            // A host may have configured its encoder before sending Hello.
+            if let hello, report.role != .host || report.codec == nil {
                 updateVideo(hello.settings, width: hello.applicationOnlyV1 == true ? nil : hello.width,
                             height: hello.applicationOnlyV1 == true ? nil : hello.height, codec: nil)
             }
@@ -118,18 +126,24 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
         }
     }
 
-    public func video(_ settings: StreamSettings, width: Int?, height: Int?, codec: VideoCodec?) {
+    public func video(_ settings: StreamSettings, width: Int?, height: Int?, codec: VideoCodec?,
+                      chroma: VideoChromaSubsampling? = nil) {
         lock.withLock {
             guard report.reason == nil else { return }
-            updateVideo(settings, width: width, height: height, codec: codec)
+            updateVideo(settings, width: width, height: height, codec: codec, chroma: chroma)
         }
     }
 
-    private func updateVideo(_ settings: StreamSettings, width: Int?, height: Int?, codec: VideoCodec?) {
+    private func updateVideo(_ settings: StreamSettings?, width: Int?, height: Int?, codec: VideoCodec?,
+                             chroma: VideoChromaSubsampling? = nil) {
         report.width = Self.bounded(width, 65_536)
         report.height = Self.bounded(height, 65_536)
-        report.fps = Self.bounded(settings.framesPerSecond, 1000)
-        report.videoKbps = Self.bounded(settings.videoKbps, 10_000_000)
+        if let settings {
+            report.fps = Self.bounded(settings.framesPerSecond, 1000)
+            report.videoKbps = Self.bounded(settings.videoKbps, 10_000_000)
+        }
+        if codec != .hevc { report.chroma = nil }
+        else if settings != nil { report.chroma = chroma }
         report.codec = codec
     }
 
@@ -138,7 +152,8 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
         return value
     }
 
-    func observeViewer(_ export: DiagnosticExport, previousRoute: DiagnosticRoute.Media?) {
+    func observeViewer(_ export: DiagnosticExport, previousRoute: DiagnosticRoute.Media?,
+                       settings: StreamSettings?, chroma: VideoChromaSubsampling?) {
         lock.withLock {
             guard report.reason == nil else { return }
             report.controlRoute = export.controlRoute
@@ -149,9 +164,7 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
             if let ms = export.roundTripMilliseconds, (0...86_400_000).contains(ms) {
                 report.roundTripMs = Int(ms.rounded())
             }
-            report.codec = export.codec
-            report.width = Self.bounded(export.width, 65_536)
-            report.height = Self.bounded(export.height, 65_536)
+            updateVideo(settings, width: export.width, height: export.height, codec: export.codec, chroma: chroma)
         }
     }
 
@@ -180,7 +193,15 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
                 report.mediaTransitions.removeFirst()
                 report.droppedMedia &+= 1
             }
-            report.mediaTransitions.append(.init(event, atMs: elapsed))
+            var entry = DiagnosticExport.MediaTransition(event, atMs: elapsed)
+            if event.phase == .requested || event.phase == .retryScheduled,
+               case .policy(let reason) = event.cause,
+               reason == .noPong || reason == .mediaTimeout || reason == .networkDegraded,
+               report.fps != nil || report.width != nil || report.codec != nil {
+                entry.picture = Picture(codec: report.codec, chroma: report.chroma, width: report.width,
+                                        height: report.height, fps: report.fps, videoKbps: report.videoKbps)
+            }
+            report.mediaTransitions.append(entry)
             if event.phase == .committed, let path = event.committedPath {
                 committedVideo = true
                 report.mediaRoute = path.diagnosticMedia(relayControl: report.controlRoute == .relay,

@@ -306,7 +306,10 @@ async fn desktop(
         let socket = loop {
             match relay.connect_tcp().await {
                 Ok(socket) => break socket,
-                Err(DeskError::Network(_)) => tokio::time::sleep(Duration::from_millis(750)).await,
+                // Approval can land before the guest has registered its relay host.
+                Err(DeskError::Network(_) | DeskError::RelayOffline(_)) => {
+                    tokio::time::sleep(Duration::from_millis(750)).await
+                }
                 Err(error) => return Err(error),
             }
         };

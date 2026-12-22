@@ -129,6 +129,11 @@ func TestTemporaryAssistMobileViewer(t *testing.T) {
 			if err != nil || route.Handoff == nil {
 				t.Fatal("native host route missing")
 			}
+			if mode == "background" {
+				// Let the Android viewer see an offline relay target before the
+				// guest registers. It must survive startup and still close on Home.
+				time.Sleep(4 * time.Second)
+			}
 			host, hostIn, hostOut := startMobileAssistProcess(t, ctx, hostPath, "assistance-fixture")
 			if err := hostIn.Encode(route.Handoff); err != nil {
 				t.Fatal(err)

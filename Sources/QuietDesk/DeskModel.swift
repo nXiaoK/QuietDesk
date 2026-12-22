@@ -440,7 +440,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.relayBridge?.setPeerAssistMode(relayPeerAssist)
                 viewerSession.mediaRelayBridge?.setPeerAssistMode(relayPeerAssist)
             }
-            relayHostRegistrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
+            configuredRelays.registrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
             platformRelays.peerAssist = relayPeerAssist
             refreshRelayPeerStatus()
         }
@@ -972,12 +972,11 @@ final class DeskModel: ObservableObject, Identifiable {
         let reply: CheckedContinuation<ApprovedConnectionCredential?, Never>
     }
     @Published private var pendingConnectionApproval: PendingConnectionApproval?
-    private var relayHostRegistrations: [RelayHostRegistration] = []
+    private let configuredRelays = ConfiguredRelayRegistrations()
     private lazy var platformRelays = PlatformRelayRegistrations(
         bridge: services.account.bridge, snapshot: { [weak account = services.account] in account?.snapshot },
         peerAssist: relayPeerAssist, onPeerPath: { [weak self] path in self?.setPeerPath(path, role: .host) },
         onProbe: { DiagnosticLog.shared.recordPeerProbe($0, role: .host) })
-    private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
     private var relayFallbackAttempted = false
     private var relayFallbackCooldown = RelayFallbackCooldown()
@@ -2686,11 +2685,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if !relayNodeChoice.isEmpty, !relayNodes.contains(relayNodeChoice) { relayNodeChoice = "" }
         resetRelayMeasurements()
         if mode == .host, hostListenerReady, let port = listener?.port?.rawValue {
-            for registration in relayHostRegistrations where changed.contains(registration.endpoint) {
-                registration.stop()
-                relayRegistrationStates.removeValue(forKey: registration.endpoint)
-            }
-            relayHostRegistrations.removeAll { changed.contains($0.endpoint) }
+            configuredRelays.stop(changed)
             startRelayRegistration(localPort: port)
         }
     }
@@ -2973,13 +2968,12 @@ final class DeskModel: ObservableObject, Identifiable {
     /// Registers on every configured node, so another Mac can reach this one through whichever node suits it.
     private func startRelayRegistration(localPort: UInt16) {
         guard relayEnabled else { relayHostStatus = "中继已关闭"; return }
-        let existing = Set(relayHostRegistrations.map(\.endpoint))
         var added: [RelayHostRegistration] = []
         var failures: [String] = []
         for address in relayNodes {
             do {
                 let endpoint = try RelayEndpoint(address: address)
-                guard !existing.contains(endpoint) else { continue }
+                guard !configuredRelays.contains(endpoint) else { continue }
                 guard let deviceID = UUID(uuidString: relayDeviceID), let credentials = try relayCredentials(for: endpoint) else {
                     throw DeskError.invalid("请先保存中继地址、接入码和本机设备标识")
                 }
@@ -2991,45 +2985,16 @@ final class DeskModel: ObservableObject, Identifiable {
                                                             deviceID: deviceID, ownerKey: owner.data, localPort: localPort,
                                                             trustedCertificate: credentials.certificate, leafPin: credentials.leafPin,
                                                             peerAssist: relayPeerAssist)
-                relayHostRegistrations.append(registration)
                 added.append(registration)
-                registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
-                registration.onPeerPath = { [weak self, weak registration] state in
-                    DispatchQueue.main.async {
-                        guard let self, let registration, self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
-                        self.setPeerPath(state, role: .host)
-                    }
-                }
-                registration.onPeerPathDiagnostic = { [weak self, weak registration] diagnostic in
-                    DispatchQueue.main.async {
-                        guard let self, let registration, self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
-                        self.setPeerPathDiagnostic(diagnostic)
-                    }
-                }
-                registration.onServerInfo = { [weak self, weak registration] version, capabilities in
-                    DispatchQueue.main.async {
-                        guard let self, let registration,
-                              self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
-                        self.publishRelayNodeInfo(endpoint, version: version, capabilities: Set(capabilities))
-                    }
-                }
-                registration.onStatus = { [weak self, weak registration] state in
-                    DispatchQueue.main.async {
-                        guard let self, let registration, self.hostingRequested || self.mappingHosting || self.fileTransferHosting,
-                              self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
-                        switch state {
-                        case .connecting: DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .requested)
-                        case .online: DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .ready)
-                        case .failed(let error): DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .failed, error: error)
-                        }
-                        self.relayRegistrationStates[endpoint] = state
-                        self.publishRelayHostStatus()
-                    }
-                }
-                relayRegistrationStates[endpoint] = .connecting
+                configuredRelays.add(registration, serving: { [weak self] in
+                    guard let self else { return false }
+                    return self.hostingRequested || self.mappingHosting || self.fileTransferHosting
+                }, onUpdate: { [weak self] endpoint, event in
+                    self?.handleRelayRegistration(endpoint, event)
+                })
             } catch { failures.append("\(relayNodeDisplayName(address))：\(error.localizedDescription)") }
         }
-        guard !relayHostRegistrations.isEmpty else {
+        guard !configuredRelays.registrations.isEmpty else {
             relayHostStatus = "中继未启动：" + (failures.first ?? "没有可用的中继节点")
             return
         }
@@ -3037,35 +3002,27 @@ final class DeskModel: ObservableObject, Identifiable {
         added.forEach { $0.start() }
     }
 
-    var registeredRelayNodeAddresses: [String] {
-        relayHostRegistrations.compactMap { registration in
-            guard case .online = relayRegistrationStates[registration.endpoint] else { return nil }
-            return registration.endpoint.address
+    private func handleRelayRegistration(_ endpoint: RelayEndpoint, _ update: ConfiguredRelayRegistrations.Update) {
+        switch update {
+        case .probe(let probe): DiagnosticLog.shared.recordPeerProbe(probe, role: .host)
+        case .path(let path): setPeerPath(path, role: .host)
+        case .diagnostic(let diagnostic): setPeerPathDiagnostic(diagnostic)
+        case .server(let version, let capabilities):
+            publishRelayNodeInfo(endpoint, version: version, capabilities: Set(capabilities))
+        case .status(let state):
+            switch state {
+            case .connecting: DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .requested)
+            case .online: DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .ready)
+            case .failed(let error): DiagnosticLog.shared.record(.relayRegistration, role: .host, state: .failed, error: error)
+            }
+            publishRelayHostStatus()
         }
     }
 
+    var registeredRelayNodeAddresses: [String] { configuredRelays.onlineAddresses }
+
     private func publishRelayHostStatus() {
-        let states = relayHostRegistrations.map { ($0.endpoint, relayRegistrationStates[$0.endpoint] ?? .connecting) }
-        if states.count == 1, let (endpoint, state) = states.first {
-            switch state {
-            case .connecting: relayHostStatus = "正在连接中继服务…"
-            case .online: relayHostStatus = "已在中继登记 · \(relayNodeDisplayName(endpoint.address))"
-            case .failed(let error): relayHostStatus = "中继不可用：\(error.localizedDescription)"
-            }
-            return
-        }
-        var online: [String] = [], failed: [String] = [], connecting = 0
-        for (endpoint, state) in states {
-            switch state {
-            case .connecting: connecting += 1
-            case .online: online.append(relayNodeDisplayName(endpoint.address))
-            case .failed(let error): failed.append("\(relayNodeDisplayName(endpoint.address)) 不可用：\(error.localizedDescription)")
-            }
-        }
-        var parts = ["已在 \(online.count)/\(states.count) 个中继登记" + (online.isEmpty ? "" : " · " + online.joined(separator: "、"))]
-        if connecting > 0 { parts.append("\(connecting) 个正在连接") }
-        parts += failed
-        relayHostStatus = parts.joined(separator: "；")
+        relayHostStatus = configuredRelays.statusText(displayName: relayNodeDisplayName)
     }
 
     private static func loadShareableContent(onScreenWindowsOnly: Bool = true) async throws -> SCShareableContent {
@@ -3454,9 +3411,7 @@ final class DeskModel: ObservableObject, Identifiable {
         portMappings.shutdownHost()
         for candidate in pending.values { candidate.close() }
         pending.removeAll()
-        relayHostRegistrations.forEach { $0.stop() }
-        relayHostRegistrations.removeAll()
-        relayRegistrationStates.removeAll()
+        configuredRelays.stop()
         relayHostStatus = relayEnabled ? "中继共享已停止" : "中继已关闭"
     }
 
@@ -3756,7 +3711,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let owner = AccountInstallationBinding(snapshot: services.account.snapshot)
                 let relay = platformRelays.registrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
-                    !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) } &&
+                    !configuredRelays.registrations.contains { $0.ownsLocalEndpoint(connection.endpoint) } &&
                     !services.reverseDirectHost.ownsLocalEndpoint(connection.endpoint)
                 let result = try await AccountHostExchange(credentials: accountHost.credentials, approvals: approvedConnectionStore,
                                                            owner: owner, unattendedPassword: managedMac.recoveryEnabled ? nil : .shared)
@@ -3930,7 +3885,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let mapping = mappingServer
         let files = fileTransferIngress
         let platformRegistrations = platformRelays.registrations
-        let relayRegistrations = relayHostRegistrations + platformRegistrations
+        let relayRegistrations = configuredRelays.registrations + platformRegistrations
         let credentialStore = approvedConnectionStore
         let access = services.account.managedHostAccess
         let credentials = accountHost.credentials

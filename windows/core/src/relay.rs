@@ -2259,13 +2259,13 @@ async fn run_viewer_udp_lease(
         return Err(DeskError::invalid("中继未返回 datagramReady"));
     }
     cfg.credential.require_capability(&ready)?;
+    let support = udp::PeerSupport::negotiated(&ready, &cfg.endpoint, cfg.peer_assist);
     let Some(id_vec) = ready.datagram_id.filter(|v| v.len() == 16) else {
         return Err(DeskError::invalid("中继 datagramID 无效"));
     };
     let Some(key_vec) = ready.datagram_key.filter(|v| v.len() == 32) else {
         return Err(DeskError::invalid("中继 datagramKey 无效"));
     };
-    let server_assist = ready.assist == Some(true);
     let mut lease_id = [0u8; 16];
     lease_id.copy_from_slice(&id_vec);
     let mut lease_key = [0u8; 32];
@@ -2274,7 +2274,7 @@ async fn run_viewer_udp_lease(
 
     let mut lease = udp::DatagramLease::new(net_udp, 0, lease_id, lease_key, cfg.on_peer_path.clone());
     let mut resume = state.assist_secret.map(LeaseSignal::EnableAssist);
-    lease.register(&local_buf[..first_len]).await?;
+    lease.register(&local_buf[..first_len], support).await?;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.tick().await;
@@ -2290,7 +2290,7 @@ async fn run_viewer_udp_lease(
                 match maybe_sig {
                     Some(LeaseSignal::EnableAssist(secret)) => {
                         state.assist_secret = Some(secret);
-                        if server_assist && lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
+                        if lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
                             let mut assist_msg = RelayMessage::new(RelayOp::Assist);
                             assist_msg.datagram_id = Some(lease_id.to_vec());
                             assist_msg.candidates = Some(lease.socket.local_candidates());
@@ -2302,8 +2302,8 @@ async fn run_viewer_udp_lease(
                         if outbound_proxy::required(Scope::Relay) {
                             return Ok(());
                         }
+                        lease.network_changed().await;
                         if lease.checking_peers() {
-                            lease.network_changed().await;
                             let mut assist_msg = RelayMessage::new(RelayOp::Assist);
                             assist_msg.datagram_id = Some(lease_id.to_vec());
                             assist_msg.candidates = Some(lease.socket.local_candidates());
@@ -2719,6 +2719,7 @@ async fn run_host_registration_once(
                         }
                     }
                     RelayOp::IncomingDatagram if !outbound_proxy::required(Scope::Relay) => {
+                        let support = udp::PeerSupport::negotiated(&msg, &cfg.endpoint, cfg.peer_assist);
                         if let (Some(id_vec), Some(key_vec), Some(_udp_port)) = (
                             msg.datagram_id.filter(|v| v.len() == 16),
                             msg.datagram_key.filter(|v| v.len() == 32),
@@ -2731,7 +2732,6 @@ async fn run_host_registration_once(
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
                                 let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
-                                let server_assist = msg.assist == Some(true);
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
                                 if let Some(sec) = *latest_secret {
                                     let _ = lease_tx.send(HostLeaseSignal::EnableAssist(sec));
@@ -2741,7 +2741,7 @@ async fn run_host_registration_once(
                                 let back_tx = ctrl_sender.clone();
                                 let stop_sub = stop_rx.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_host_udp_lease(c, lease_id, lease_key, server_assist, lease_rx, back_tx.clone(), stop_sub).await;
+                                    let _ = run_host_udp_lease(c, lease_id, lease_key, support, lease_rx, back_tx.clone(), stop_sub).await;
                                     let _ = back_tx.send(HostControlSignal::LeaseEnded(lease_id));
                                 });
                             }
@@ -2826,7 +2826,7 @@ async fn run_host_udp_lease(
     cfg: RelayHostConfig,
     lease_id: [u8; 16],
     lease_key: LeaseKey,
-    server_assist: bool,
+    support: udp::PeerSupport,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     mut stop_rx: watch::Receiver<bool>,
@@ -2838,7 +2838,7 @@ async fn run_host_udp_lease(
     local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
 
     let mut lease = udp::DatagramLease::new(net_udp, 1, lease_id, lease_key, cfg.on_peer_path.clone());
-    lease.register(&[]).await?;
+    lease.register(&[], support).await?;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut local_buf = [0u8; 2048];
     let mut net_buf = vec![0u8; 65536];
@@ -2851,7 +2851,7 @@ async fn run_host_udp_lease(
             maybe_sig = lease_rx.recv() => {
                 match maybe_sig {
                     Some(HostLeaseSignal::EnableAssist(secret)) => {
-                        if server_assist && lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
+                        if lease.enable(secret, cfg.peer_assist, cfg.endpoint.is_loopback()) {
                             let _ = ctrl_tx.send(HostControlSignal::SendAssist {
                                 lease_id,
                                 candidates: lease.socket.local_candidates(),
@@ -2913,7 +2913,7 @@ mod tests {
             let (stop, rx) = watch::channel(false);
             let key = LeaseKey { key: [3; 32], short };
             let id = [4; 16];
-            let task = tokio::spawn(run_host_udp_lease(cfg, id, key, false, lease_rx, tx, rx));
+            let task = tokio::spawn(run_host_udp_lease(cfg, id, key, Default::default(), lease_rx, tx, rx));
             let mut buf = [0; 2048];
             let mut binding = None;
             let deadline = Instant::now() + Duration::from_secs(3);

@@ -78,6 +78,10 @@ impl RelaySockets {
         self.targets[self.active]
     }
 
+    pub fn other_family(&self) -> Option<SocketAddr> {
+        self.targets.iter().copied().find(|addr| addr.is_ipv6() != self.current().is_ipv6())
+    }
+
     pub fn count(&self) -> usize {
         self.targets.len()
     }
@@ -224,7 +228,7 @@ mod tests {
                 if side == 1 {
                     hello.clear();
                 }
-                lease.register(&hello).await.unwrap();
+                lease.register(&hello, Default::default()).await.unwrap();
                 let (initial, source) = receive(first, &key).await;
                 assert_eq!((initial.sequence, initial.payload), (1, hello.clone()));
                 lease.announce().await;
@@ -261,7 +265,7 @@ mod tests {
         let key = LeaseKey { key: [2; 32], short: false };
         let socket = RelaySockets::from_targets([first.local_addr().unwrap(), second.local_addr().unwrap()].into_iter(), true, false).unwrap();
         let mut lease = DatagramLease::new(socket, 0, [3; 16], key, None);
-        lease.register(b"frame").await.unwrap();
+        lease.register(b"frame", Default::default()).await.unwrap();
         let (payload, source) = receive(&first, &key).await;
         assert_eq!(payload.payload, b"frame");
         lease.announce().await;
@@ -274,5 +278,57 @@ mod tests {
         assert_eq!(lease.socket.current(), second.local_addr().unwrap());
         assert!(transient(&io::ErrorKind::ConnectionReset.into()));
         assert!(!transient(&io::ErrorKind::PermissionDenied.into()));
+    }
+
+    #[tokio::test]
+    async fn auxiliary_gets_only_authenticated_empty_bindings_on_the_media_socket() {
+        use crate::relay::{RelayMessage, RelayOp, RelayPeerAssistMode, udp::PeerSupport};
+        let main = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let aux = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let other = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let primary = main.local_addr().unwrap();
+        let endpoint = RelayEndpoint { host: "localhost".into(), port: primary.port() };
+        let mut message = RelayMessage::new(RelayOp::DatagramReady);
+        message.udp_port = Some(primary.port());
+        message.probe_udp_port = Some(aux.local_addr().unwrap().port());
+        message.assist = Some(true);
+        for (side, mode) in [(0, RelayPeerAssistMode::Off), (0, RelayPeerAssistMode::Automatic), (1, RelayPeerAssistMode::On)] {
+            let support = PeerSupport::negotiated(&message, &endpoint, mode);
+            let key = LeaseKey { key: [3; 32], short: side == 0 };
+            let id = [7; 16];
+            let socket = RelaySockets::from_targets([primary, other.local_addr().unwrap()].into_iter(), true, true).unwrap();
+            let mut lease = DatagramLease::new(socket, side, id, key, None);
+            lease.register(b"first", support).await.unwrap();
+            let (initial, src) = receive(&main, &key).await;
+            assert_eq!(initial.payload, b"first");
+            assert!(other.try_recv(&mut [0; 2048]).is_err());
+            if mode == RelayPeerAssistMode::Off {
+                assert!(!lease.enable([1; 32], mode, true));
+                assert!(timeout(Duration::from_millis(40), aux.recv(&mut [0; 2048])).await.is_err());
+                continue;
+            }
+            let (probe, aux_src) = receive(&aux, &key).await;
+            assert_eq!(aux_src, src);
+            assert!(probe.payload.is_empty());
+            assert!(probe.sequence > initial.sequence);
+            let reply = RelayDatagram { side, downstream: true, sequence: 25, id, payload: vec![1] }.encode_for(&key).unwrap();
+            assert_eq!(lease.receive(&reply, primary).await, Some(vec![1]));
+            let (second, src2) = receive(&aux, &key).await;
+            assert_eq!(src, src2);
+            assert!(second.payload.is_empty());
+            let (alternate, v6) = receive(&other, &key).await;
+            assert!(alternate.payload.is_empty() && alternate.sequence > second.sequence);
+            assert_eq!(v6.port(), lease.socket.sockets[1].as_ref().unwrap().local_addr().unwrap().port());
+            assert_eq!(lease.socket.current(), primary);
+            lease.network_changed().await;
+            let (reg, live) = receive(&main, &key).await;
+            assert!(reg.payload.is_empty() && reg.sequence > alternate.sequence);
+            assert_eq!(live, src);
+            assert_eq!(receive(&aux, &key).await.1, src);
+            assert_eq!(receive(&other, &key).await.1, v6);
+            lease.send_media(b"frame").await;
+            assert_eq!(receive(&main, &key).await.0.payload, b"frame");
+            assert!(timeout(Duration::from_millis(40), aux.recv(&mut [0; 2048])).await.is_err());
+        }
     }
 }

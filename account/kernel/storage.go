@@ -72,7 +72,11 @@ func (id identity) register(metadata DeviceMetadata) wire.DeviceRegistration {
 
 type diskState struct {
 	// Kept out of Settings, which is retained across logout and account changes.
-	TelemetryRevision      string                    `json:"telemetryRevision,omitempty"`
+	TelemetryRevision string `json:"telemetryRevision,omitempty"`
+
+	ConnectionReportRevision string                    `json:"connectionReportRevision,omitempty"`
+	PendingReports           []pendingConnectionReport `json:"pendingConnectionReports,omitempty"`
+
 	Identity               identity                  `json:"identity"`
 	ServerURL              string                    `json:"serverURL"`
 	Fingerprint            string                    `json:"fingerprint,omitempty"`

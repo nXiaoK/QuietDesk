@@ -37,6 +37,7 @@ func (k *Kernel) sessionCurrentLocked(s session) bool {
 }
 
 func (k *Kernel) restartMaintenanceLocked() {
+	k.startReportWorkerLocked()
 	k.idWatch = false
 	if k.stopMaint != nil {
 		k.stopMaint()

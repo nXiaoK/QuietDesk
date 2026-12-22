@@ -214,6 +214,8 @@ type Snapshot struct {
 	PlatformRelays    []PlatformRelaySnapshot `json:"platformRelays,omitempty"`
 	TelemetryRevision string                  `json:"telemetryRevision,omitempty"`
 
+	ConnectionReportRevision string `json:"connectionReportRevision,omitempty"`
+
 	DirectoryEpoch uint64                      `json:"directoryEpoch"`
 	Rev            uint64                      `json:"rev"`
 	Phase          Phase                       `json:"phase"`

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/netip"
 	"strings"
 	"sync"
@@ -770,10 +771,27 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		k.CancelExchange(params.Session)
 		return ok{true}, nil
 
-	case "account.telemetry.set":
+	case "account.connectionReports.submit":
+		var params struct {
+			Revision string                `json:"revision"`
+			Report   wire.ConnectionReport `json:"report"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(request.Params))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&params) != nil || decoder.Decode(new(any)) != io.EOF {
+			return nil, kernel.ErrInvalid
+		}
+		if err := k.QueueConnectionReport(params.Revision, params.Report); err != nil {
+			return nil, err
+		}
+		return ok{true}, nil
+	case "account.telemetry.set", "account.connectionReports.set":
 		var params kernel.TelemetryPreference
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
+		}
+		if request.Op == "account.connectionReports.set" {
+			return k.SetConnectionReports(params)
 		}
 		return k.SetTelemetry(params)
 	case "account.telemetry.send":

@@ -22,6 +22,7 @@ const visibleRevocations = 24 * time.Hour
 
 type Kernel struct {
 	telemetry    telemetryState
+	reports      telemetryState
 	mu           sync.Mutex
 	usageSamples sync.Mutex
 	workers      sync.WaitGroup
@@ -236,6 +237,7 @@ func (k *Kernel) startLocked(run func()) {
 func (k *Kernel) resetWorkLocked() {
 	k.platformRelays = nil
 	k.telemetry.stop()
+	k.reports.stop()
 	k.cancelWork()
 	if k.stopMaint != nil {
 		k.stopMaint()
@@ -354,6 +356,7 @@ func (k *Kernel) refreshLocked() {
 		next.Settings.AccountDirect = k.directAllowedLocked()
 		if k.phase == LoggedIn && !k.loggingOut && !k.closed {
 			next.TelemetryRevision = s.TelemetryRevision
+			next.ConnectionReportRevision = s.ConnectionReportRevision
 		}
 		next.IDConnect = k.idConnectSnapshotLocked(now.Unix())
 		next.Incoming, next.EndedSessions = k.idSnapshotsLocked(now.Unix())

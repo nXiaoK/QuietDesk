@@ -40,36 +40,53 @@ type TelemetryResult struct {
 }
 
 func (k *Kernel) SetTelemetry(p TelemetryPreference) (TelemetryResult, error) {
+	return k.setDiagnosticPreference(p, false)
+}
+
+func (k *Kernel) SetConnectionReports(p TelemetryPreference) (TelemetryResult, error) {
+	return k.setDiagnosticPreference(p, true)
+}
+
+func (k *Kernel) setDiagnosticPreference(p TelemetryPreference, connections bool) (TelemetryResult, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	active, err := k.activeSessionLocked()
 	if err != nil {
 		return TelemetryResult{}, err
 	}
-	if p.Enabled == nil || p.AccountID != active.accountID || p.Server != k.state.ServerURL ||
-		p.DeviceUUID != active.identity.UUID || p.Revision != k.state.TelemetryRevision {
+	next := k.state
+	revision, worker := &next.TelemetryRevision, &k.telemetry
+	available, missing := next.Info.Features.ClientIncidents, "当前账号服务器未提供故障统计"
+	if connections {
+		revision, worker = &next.ConnectionReportRevision, &k.reports
+		available, missing = next.Info.Features.ConnectionReports, "当前账号服务器未提供连接诊断"
+	}
+	if p.Enabled == nil || p.AccountID != active.accountID || p.Server != next.ServerURL ||
+		p.DeviceUUID != active.identity.UUID || p.Revision != *revision {
 		return TelemetryResult{}, ErrInvalid
 	}
-	if *p.Enabled && !k.state.Info.Features.ClientIncidents {
-		return TelemetryResult{}, Error{string(wire.CodeNotAllowed), "当前账号服务器未提供故障统计"}
+	if *p.Enabled && !available {
+		return TelemetryResult{}, Error{string(wire.CodeNotAllowed), missing}
 	}
-	next := k.state
-	if *p.Enabled && next.TelemetryRevision == "" {
+	if *p.Enabled && *revision == "" {
 		var id [16]byte
 		if _, err := io.ReadFull(k.random, id[:]); err != nil {
 			return TelemetryResult{}, err
 		}
-		next.TelemetryRevision = hex.EncodeToString(id[:])
+		*revision = hex.EncodeToString(id[:])
 	} else if !*p.Enabled {
-		next.TelemetryRevision = ""
+		*revision = ""
 	}
-	if next.TelemetryRevision != k.state.TelemetryRevision {
+	if *revision != p.Revision {
+		if connections {
+			next.PendingReports = nil
+		}
 		if err := k.storeLocked(next); err != nil {
 			return TelemetryResult{}, err
 		}
-		k.telemetry.stop()
+		worker.stop()
 	}
-	return TelemetryResult{Revision: next.TelemetryRevision}, nil
+	return TelemetryResult{Revision: *revision}, nil
 }
 
 func (k *Kernel) DiagnosticConsent() string {

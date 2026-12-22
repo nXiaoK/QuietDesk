@@ -204,14 +204,19 @@ func checkNativeAssistance(t *testing.T, hostPath, viewerPath string, hostRoute,
 	t.Log("PASS native Rust host and Swift viewer delivered and decoded an H.264 frame through the ticketed, pinned TLS relay; the subsequent permission snapshot enabled a synthetic key effect")
 	return func() {
 		t.Helper()
+		// Ending the host process first simulates a broken mux transport. The
+		// relay would then retain the circuit for its 30-second resume window.
+		if err := commands.Encode("disconnect"); err != nil {
+			t.Fatal(err)
+		}
+		if err := viewer.Wait(); err != nil {
+			t.Fatalf("viewer did not observe host disconnect: %v", err)
+		}
 		if err := commands.Encode("end"); err != nil {
 			t.Fatal(err)
 		}
 		if err := host.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		if err := viewer.Wait(); err != nil {
-			t.Fatal(err)
+			t.Fatalf("host did not exit after viewer disconnect: %v", err)
 		}
 		t.Log("PASS closing assistance terminated both native endpoints")
 	}

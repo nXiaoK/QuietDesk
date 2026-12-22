@@ -91,11 +91,21 @@ pub async fn run() -> Result<()> {
                         emit(json!("extended"));
                     }
                 }
+                Some("disconnect") => return true,
                 Some("end") => break,
                 _ => {}
             }
         }
+        false
     };
-    tokio::select! { _ = host => {}, () = actions => {} }
+    let wait_for_exit = tokio::select! { _ = host => false, wait = actions => wait };
+    if wait_for_exit {
+        // Keep the runtime alive while registration shutdown sends the mux resets.
+        // The parent ends the fixture only after the viewer has observed EOF.
+        drop(transport);
+        if input.recv().await.as_ref().and_then(Value::as_str) != Some("end") {
+            return Err(DeskError::invalid("missing fixture exit acknowledgement"));
+        }
+    }
     Ok(())
 }

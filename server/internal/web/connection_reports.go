@@ -96,6 +96,7 @@ func parseReportQuery(q url.Values, cutoff int64) (reportQuery, error) {
 				"mixed": "r.p2p=1 AND r.tcp=1", "noP2P": "r.p2p=0",
 				"p2pThenTCP": tcpAfterP2P, "p2pThenRelayUDP": nodeAfterP2P,
 				"relayUnconfirmed": "r.relay_attempted=1 AND r.relay_udp=0",
+				"videoProbeFailed": `EXISTS (SELECT 1 FROM json_each(r.payload, '$.peerObservations') o WHERE json_extract(o.value, '$.reason')=15)`,
 			}[value]
 			if clause == "" {
 				return f, badInput("请选择有效的视频路径")
@@ -284,7 +285,7 @@ func (p connectionLogPage) Selects() []connectionFilter {
 		{"transport", "路径记录", []connectionOption{
 			{"p2p", "P2P"}, {"p2pThenRelayUDP", "P2P 后切至中继 UDP"}, {"p2pThenTCP", "P2P 后切至 TCP"},
 			{"relayUDP", "中继 UDP 已确认关键帧"}, {"relayUnconfirmed", "中继 UDP 未确认关键帧"},
-			{"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"},
+			{"videoProbeFailed", "P2P 视频包验证失败"}, {"tcp", "TCP"}, {"mixed", "同时有 P2P 与 TCP"}, {"noP2P", "未记录 P2P"},
 		}},
 	}
 }

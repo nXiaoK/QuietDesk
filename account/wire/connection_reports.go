@@ -112,7 +112,7 @@ func (r ConnectionReport) Valid() bool {
 		}
 	}
 	for _, p := range r.Peers {
-		if p.AtMS > r.DurationMS || p.Reason < 1 || p.Reason > 14 || p.PeerTrace > 0x7fffffff || p.TargetsIPv6 > p.Targets || p.Targets > 1024 {
+		if p.AtMS > r.DurationMS || p.Reason < 1 || p.Reason > 15 || p.PeerTrace > 0x7fffffff || p.TargetsIPv6 > p.Targets || p.Targets > 1024 {
 			return false
 		}
 	}

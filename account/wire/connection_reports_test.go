@@ -30,6 +30,7 @@ func TestConnectionReportBoundaries(t *testing.T) {
 		func(v *ConnectionReport) { v.Media[0].AtMS = 1001 },
 		func(v *ConnectionReport) { value := uint32(1001); v.Media[0].LossPermille = &value },
 		func(v *ConnectionReport) { v.Peers[0].Reason = 0 },
+		func(v *ConnectionReport) { v.Peers[0].Reason = 16 },
 		func(v *ConnectionReport) { v.Peers[0].TargetsIPv6 = 4 },
 		func(v *ConnectionReport) {
 			for len(v.Media) <= MaxMediaTransitions {

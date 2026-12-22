@@ -38,7 +38,7 @@ func TestWebConnectionReports(t *testing.T) {
 	age := uint32(45)
 	event := wire.ConnectionReport{Version: "0.7.129", Role: "viewer", Entry: "id", StartedAt: f.clock().Unix(), Result: "ended", ControlRoute: "relay", MediaRoute: "relayTCP", DurationMS: 4500, FirstFrameMS: &zero,
 		Media: []wire.MediaTransition{{AtMS: 800, Phase: 2, Path: 1, RelayedUDP: true, ConnectionID: 990}, {AtMS: 4200, Phase: 2, Path: 2, Cause: 15, PongAgeMS: &age, ConnectionID: 990}},
-		Peers: []wire.PeerObservation{{AtMS: 2300, Reason: 11, PeerTrace: 770}}}
+		Peers: []wire.PeerObservation{{AtMS: 2300, Reason: 11, PeerTrace: 770}, {AtMS: 4400, Reason: 15, PeerTrace: 770}}}
 	for i := 1; i <= 70; i++ {
 		event.ReportID = fmt.Sprintf("%032x", i)
 		if i == 70 {
@@ -66,7 +66,7 @@ func TestWebConnectionReports(t *testing.T) {
 	for _, suffix := range []string{"?trace=abc", "?format=text", "?transport=secret", "?id=-2", "?from=bad"} {
 		admin.get(path+suffix, http.StatusBadRequest)
 	}
-	if !strings.Contains(root.get(path+"?trace=770&result=interrupted", http.StatusOK).body, "共 1 条记录") {
+	if !strings.Contains(root.get(path+"?trace=770&result=interrupted&transport=videoProbeFailed", http.StatusOK).body, "共 1 条记录") {
 		t.Fatal("peer trace filter")
 	}
 	var id int64
@@ -75,7 +75,7 @@ func TestWebConnectionReports(t *testing.T) {
 	}
 	detail := "?id=" + strconv.FormatInt(id, 10)
 	page := admin.get(path+detail, http.StatusOK)
-	for _, text := range []string{"连接时间线", "直连已建立", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP"} {
+	for _, text := range []string{"连接时间线", "直连已建立", "P2P 视频大小的数据包未通过验证", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP"} {
 		if !strings.Contains(page.body, text) {
 			t.Fatal("missing detail", text)
 		}
@@ -202,6 +202,9 @@ func TestWebOrderedP2PPaths(t *testing.T) {
 	p.ConnectionID--
 	node.Phase, tcp.Phase = 1, 1
 	send(6, p, node, tcp) // attempts, no confirmed fallback
+	if page := admin.get("/admin/connection-reports?transport=videoProbeFailed", http.StatusOK).body; !strings.Contains(page, "没有匹配的记录") {
+		t.Fatal("ordinary fallback counted as a failed full-sized video probe")
+	}
 	for transport, last := range map[string]string{"p2pThenTCP": "2", "p2pThenRelayUDP": "1"} {
 		path := "/admin/connection-reports?transport=" + transport
 		var got []struct{ Report wire.ConnectionReport }

@@ -69,6 +69,11 @@ type Snapshot struct {
 	AcceptedTickets        *uint64 `json:"acceptedTickets,omitempty"`
 	RejectedTickets        *uint64 `json:"rejectedTickets,omitempty"`
 	RateLimitedDatagrams   uint64  `json:"rateLimitedDatagrams,omitempty"`
+	UDPReaders             int     `json:"udpReaders"`
+	UDPProbeReader         bool    `json:"udpProbeReader"`
+	UDPReadErrors          uint64  `json:"udpReadErrors,omitempty"`
+	UDPWriteErrors         uint64  `json:"udpWriteErrors,omitempty"`
+	LastUDPForwardUnix     int64   `json:"lastUdpForwardUnix,omitempty"`
 }
 
 type Server struct {
@@ -89,6 +94,11 @@ type Server struct {
 	udp           net.PacketConn
 	// Further sockets on the main UDP port, each read by its own goroutine.
 	udpShards       []net.PacketConn
+	udpReaders      int
+	probeReader     bool
+	udpReadErrors   atomic.Uint64
+	udpWriteErrors  atomic.Uint64
+	lastUDPForward  atomic.Int64
 	probeUDP        net.PacketConn
 	probeChecks     probeChecks
 	closed          bool
@@ -300,10 +310,12 @@ func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn,
 	s.udp = udp
 	if udp != nil {
 		s.udpShards = sockets[1:]
+		s.udpReaders = len(sockets)
 	}
 	s.probeUDP = probeUDP
 	primaryPort, probePort := datagramPort(udp), datagramPort(probeUDP)
 	serveProbe := primaryPort != 0 && probePort != 0 && primaryPort != probePort
+	s.probeReader = serveProbe
 	if udp != nil {
 		s.wg.Add(len(sockets))
 	}
@@ -455,6 +467,9 @@ func (s *Server) Snapshot() Snapshot {
 		ActiveTunnels: s.activeTunnels, DatagramSessions: len(s.datagrams), ForwardedDatagramBytes: s.forwarded.Load(),
 		RejectedDatagrams: s.rejected.Load(), AssistedLeases: assisted,
 		RateLimitedDatagrams: s.rateDropped.Load(),
+		UDPReaders:           s.udpReaders, UDPProbeReader: s.probeReader,
+		UDPReadErrors: s.udpReadErrors.Load(), UDPWriteErrors: s.udpWriteErrors.Load(),
+		LastUDPForwardUnix: s.lastUDPForward.Load(),
 	}
 	if s.reporter != nil {
 		snapshot.ManagementReady = s.reporter.lastHeartbeat.Load() > time.Now().Add(-3*heartbeatInterval).Unix()
@@ -661,11 +676,11 @@ func (s *Server) capabilities() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	capabilities := []string{"tcp", "info", "mux1"}
-	if s.udp != nil {
+	if s.udpReaders > 0 {
 		capabilities = append(capabilities, "udp", "assist", "udp2")
-	}
-	if primary, secondary := datagramPort(s.udp), datagramPort(s.probeUDP); primary != 0 && secondary != 0 && primary != secondary {
-		capabilities = append(capabilities, "dualProbe")
+		if s.probeReader {
+			capabilities = append(capabilities, "dualProbe")
+		}
 	}
 	if len(s.cfg.TicketKeys) != 0 {
 		capabilities = append(capabilities, "ticket")
@@ -1190,7 +1205,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	}
 	s.mu.Lock()
 	h := hosts[message.DeviceID]
-	if h == nil || s.udp == nil || s.restarting {
+	if h == nil || s.udpReaders == 0 || s.restarting {
 		s.mu.Unlock()
 		WriteMessage(conn, Message{Op: "error", Error: "offline"})
 		return
@@ -1205,8 +1220,8 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 		s.mu.Unlock()
 		return
 	}
-	if probePort := datagramPort(s.probeUDP); lease.assist && probePort != 0 && probePort != port {
-		lease.probePort = probePort
+	if lease.assist && s.probeReader {
+		lease.probePort = datagramPort(s.probeUDP)
 	}
 	s.mu.Unlock()
 	defer func() {
@@ -1350,6 +1365,8 @@ func (s *Server) serveProbeUDP(conn net.PacketConn) {
 }
 
 func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
+	defer s.retireDatagramReader(conn, probeOnly)
+	var retry time.Duration
 	udpConn, isUDPConn := conn.(*net.UDPConn)
 	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead+1)
 	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
@@ -1366,8 +1383,13 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			n, packetAddr, err = conn.ReadFrom(buffer)
 		}
 		if err != nil {
-			return
+			retry = s.retryDatagramRead(err, retry)
+			if retry == 0 {
+				return
+			}
+			continue
 		}
+		retry = 0
 		if probeOnly && s.probeChecks.accept(buffer[:n]) {
 			continue
 		}
@@ -1500,7 +1522,12 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			}
 			if err == nil && written == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))
+				if last, now := s.lastUDPForward.Load(), time.Now().Unix(); now > last {
+					s.lastUDPForward.CompareAndSwap(last, now)
+				}
 				meter.record(true, len(packet.Payload))
+			} else {
+				s.udpWriteErrors.Add(1)
 			}
 		}
 		meter.reference(-1)

@@ -579,7 +579,7 @@ func TestDatagramAuthReorderingRebindingAndClose(t *testing.T) {
 	lease.Close()
 	read(t, registration, "datagramClosed")
 	until(t, func() bool { return f.server.Snapshot().DatagramSessions == 0 })
-	if f.server.Snapshot().ForwardedDatagramBytes != uint64(7*len(payload)) {
+	if snapshot := f.server.Snapshot(); snapshot.ForwardedDatagramBytes != uint64(7*len(payload)) || snapshot.LastUDPForwardUnix <= 0 || snapshot.UDPWriteErrors != 0 {
 		t.Fatal("datagram byte accounting was inaccurate")
 	}
 }

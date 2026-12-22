@@ -176,6 +176,8 @@ docker compose -f compose.image.yaml logs --tail 100 relay
 
 容量排查时，查看 `slotsUsed` 和 `slotCapacity`。每条物理 TLS 连接和每条复用逻辑流各占一个名额，同一桌面可同时占用多个名额。`pendingTunnels` 是待接通的通道数。`slotRejections`、`forwardedDatagramBytes`、`rateLimitedDatagrams` 分别累计本次启动以来因满载拒绝的请求数、成功转发的 UDP 负载字节和因限速丢弃的数据报数。
 
+本机 `/healthz` 中的 `udpReaders` 表示仍在运行的主端口收包协程数，`udpProbeReader` 表示辅助端口收包协程是否在运行。主端口全部停止时不再声明 UDP 能力。观察一段时间内 `udpReadErrors`、`udpWriteErrors` 和 `rateLimitedDatagrams` 各自的增量，可以区分套接字错误与限速丢包。`lastUdpForwardUnix` 为最近一次向对端成功写入媒体数据报的 Unix 秒数，尚未转发时省略。它不能证明终端已经收到或解码。
+
 启用用量心跳后，管理端可显示这些指标。名额使用超过 75% 时，服务端逐步降低新宿主分配权重。已有登记继续使用原节点。旧节点未报告容量，或心跳超过 90 秒未更新时，不使用这项权重。
 
 systemd 部署可用 `systemctl status quietdesk-relay` 和 `journalctl -u quietdesk-relay`，结合健康状态核对是否在运行。若 TCP 正常而 UDP 打洞失败，检查防火墙和 NAT，尤其是会改写客户端来源地址的 rootless 网络或代理。

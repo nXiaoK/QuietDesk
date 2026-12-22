@@ -1,6 +1,7 @@
 package kernel_test
 
 import (
+	"context"
 	"net/netip"
 	"reflect"
 	"sync/atomic"
@@ -20,6 +21,60 @@ type countingRouteNode struct {
 func (n *countingRouteNode) PeerOnline(line string, ip netip.Addr) (bool, bool, error) {
 	n.lookups.Add(1)
 	return n.Controller.PeerOnline(line, ip)
+}
+
+func TestRouteBatchNetworkChangeDuringInterfaceLookup(t *testing.T) {
+	for _, mode := range []string{"refresh", "repeated", "cancel", "ticket"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls int
+			var k *kernel.Kernel
+			var f *lineFixture
+			k, f = lineTestKernel(t, lineFixtureOptions{relayReady: true, localPrefixes: func() []netip.Prefix {
+				calls++
+				if calls == 1 || mode == "repeated" && calls == 2 {
+					if err := k.NetworkChanged(); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "cancel" {
+						cancel()
+					}
+				}
+				if calls == 1 && mode == "ticket" {
+					return nil
+				}
+				if calls == 1 {
+					return []netip.Prefix{netip.MustParsePrefix("192.168.3.4/31")}
+				}
+				return []netip.Prefix{netip.MustParsePrefix("192.168.3.6/32")}
+			}})
+			waitLineCheck(t, "directory and running node", func() bool {
+				return len(k.Snapshot().Devices) == 2 && lineState(k) == "running"
+			})
+			plan, err := k.RouteBatch(ctx, routePeer, true, "preferred")
+			if mode == "refresh" {
+				if err != nil || len(plan.Routes) != 1 || plan.Routes[0].Host != "192.168.3.6" ||
+					plan.NextStage != "lines" || calls != 2 || f.viewerTickets.Load() != 0 {
+					t.Fatalf("expected a fresh on-link route, got %d routes, %d reads, %d tickets, %v",
+						len(plan.Routes), calls, f.viewerTickets.Load(), err)
+				}
+				return
+			}
+			wantCalls, wantTickets := 1, int32(0)
+			if mode == "repeated" {
+				wantCalls = 2
+			}
+			if mode == "ticket" {
+				wantTickets = 1
+			}
+			if err == nil || len(plan.Routes) != 0 || calls != wantCalls || f.viewerTickets.Load() != wantTickets ||
+				mode == "cancel" && err != context.Canceled || mode != "cancel" && kernel.PublicError(err).Code != "no_route" {
+				t.Fatalf("unexpected result: %d routes, %d reads, %d tickets, %v",
+					len(plan.Routes), calls, f.viewerTickets.Load(), err)
+			}
+		})
+	}
 }
 
 func TestRouteBatchesDeferNetworkWorkUntilFallback(t *testing.T) {

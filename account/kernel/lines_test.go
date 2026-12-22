@@ -76,6 +76,7 @@ type lineFixtureOptions struct {
 	failLogin           bool
 	emitAssignmentEvent bool
 	hideInterfaces      bool
+	localPrefixes       func() []netip.Prefix
 	personal            []wire.Line
 	nodeController      func(*nodetest.Controller) kernel.NodeController
 }
@@ -103,7 +104,9 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 		t.Fatal(err)
 	}
 	addresses := func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("192.168.3.1/24")} }
-	if options.hideInterfaces {
+	if options.localPrefixes != nil {
+		addresses = options.localPrefixes
+	} else if options.hideInterfaces {
 		addresses = func() []netip.Prefix { return nil }
 	}
 	var controller kernel.NodeController = f.nodes

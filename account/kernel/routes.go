@@ -60,26 +60,35 @@ type pendingRelay struct {
 	err        error
 }
 
+type routeOptions struct {
+	ticketRelay  bool
+	publicDirect bool
+	prepared     *pendingRelay
+	retryOf      *session
+}
+
+var errRouteChanged = noRoute("线路状态已变化，请重试")
+
 func (k *Kernel) RouteBatchWithPublicDirect(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
-	var prepared *pendingRelay
+	options := routeOptions{ticketRelay: ticketRelay, publicDirect: publicDirect}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	switch stage {
 	case "lines":
-		prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
+		options.prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
 	case "":
 		// A caller that takes every route at once waits only when nothing direct or already connected can carry it.
-		if plan, err := k.routeBatch(ctx, uuid, false, "preferred", publicDirect, nil); err != nil || len(plan.Routes) == 0 {
-			prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
+		if plan, err := k.routeBatch(ctx, uuid, "preferred", routeOptions{publicDirect: publicDirect}); err != nil || len(plan.Routes) == 0 {
+			options.prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return RoutePlan{}, err
 	}
-	return k.routeBatch(ctx, uuid, ticketRelay, stage, publicDirect, prepared)
+	return k.routeBatch(ctx, uuid, stage, options)
 }
 
 // awaitPendingLines gives the lines shared with the target a moment to connect. The target is online
@@ -179,11 +188,15 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string, ticketRelay
 	}
 }
 
-func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool, prepared *pendingRelay) (RoutePlan, error) {
-	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
-		return RoutePlan{}, ErrInvalid
+func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options routeOptions) (RoutePlan, error) {
+	if err := ctx.Err(); err != nil {
+		return RoutePlan{}, err
 	}
 	k.mu.Lock()
+	if previous := options.retryOf; previous != nil && (!k.sessionCurrentLocked(*previous) || previous.relayEpoch != k.relayEpoch || !k.maintenanceAllowed()) {
+		k.mu.Unlock()
+		return RoutePlan{}, errRouteChanged
+	}
 	active, err := k.lineSessionLocked()
 	if err != nil {
 		k.mu.Unlock()
@@ -191,8 +204,8 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	}
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
-	useRelay, blocked := k.relayCandidateLocked(target, ticketRelay)
-	publicDirect = publicDirect && k.state.Info.Features.PublicDirect && (stage == "" || stage == "preferred")
+	useRelay, blocked := k.relayCandidateLocked(target, options.ticketRelay)
+	publicDirect := options.publicDirect && k.state.Info.Features.PublicDirect && (stage == "" || stage == "preferred")
 	hostStatus := k.host
 	pubNet, hasPubNet := k.effectivePublicNetworkLocked()
 	localLatency := make(map[string]int, len(k.lineLatencies))
@@ -284,6 +297,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 	}
 	var relayQuota error
+	requestedTicket := options.prepared != nil
 	// A locally disabled relay keeps its place in the stage order: lines are
 	// still tried first, and the relay stage then reports why it was skipped.
 	if (useRelay || blocked != "") && stage != "" && len(result.Routes) > 0 {
@@ -291,8 +305,12 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 			result.NextStage = "relay"
 		}
 	} else if useRelay {
+		if err := ctx.Err(); err != nil {
+			return RoutePlan{}, err
+		}
+		requestedTicket = true
 		var ticket wire.RelayTicketResponse
-		if prepared == nil || prepared.relayEpoch != active.relayEpoch {
+		if prepared := options.prepared; prepared == nil || prepared.relayEpoch != active.relayEpoch {
 			ticket, err = k.ViewerTicket(ctx, uuid, "")
 		} else {
 			select {
@@ -314,15 +332,30 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 	}
 	k.mu.Lock()
-	defer k.mu.Unlock()
 	current, stillListed := k.routeTargetLocked(uuid)
-	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn || generation != k.lineEpoch ||
-		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !sameDirectoryLineEndpoints(current.Lines, target.Lines) ||
+	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn ||
+		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) ||
 		publicDirect && (current.PublicDirect == nil) != (target.PublicDirect == nil) ||
 		publicDirect && current.PublicDirect != nil && target.PublicDirect != nil && *current.PublicDirect != *target.PublicDirect ||
 		useRelay && (active.relayEpoch != k.relayEpoch || current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
-		return RoutePlan{}, noRoute("线路状态已变化，请重试")
+		k.mu.Unlock()
+		return RoutePlan{}, errRouteChanged
 	}
+	if err := ctx.Err(); err != nil {
+		k.mu.Unlock()
+		return RoutePlan{}, err
+	}
+	if generation != k.lineEpoch || !sameDirectoryLineEndpoints(current.Lines, target.Lines) {
+		k.mu.Unlock()
+		// A line can finish starting while we enumerate interfaces or check peers.
+		// Rebuild a read-only plan once, without repeating a ticket request or wait.
+		if options.retryOf == nil && !requestedTicket {
+			options.retryOf = &active
+			return k.routeBatch(ctx, uuid, stage, options)
+		}
+		return RoutePlan{}, errRouteChanged
+	}
+	defer k.mu.Unlock()
 	if useRelay && k.relayDisabledLocked(target.Relay.Node) {
 		blocked = k.relayReasonLocked(target.Relay.Node)
 		result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool { return r.Kind == "relay" })

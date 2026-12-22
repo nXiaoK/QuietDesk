@@ -452,7 +452,7 @@ impl Peer {
 }
 
 // Only a DTLS ClientHello can run stateless cookie listen. OpenSSL verifies the cookie, then the handshake and PSK.
-fn initial_hello(packet: &[u8]) -> bool {
+pub(crate) fn initial_hello(packet: &[u8]) -> bool {
     packet.len() >= 25 && packet[0] == 22 && packet[1] == 0xfe && matches!(packet[2], 0xfd | 0xff) && packet[3..5] == [0, 0] && packet[13] == 1
 }
 

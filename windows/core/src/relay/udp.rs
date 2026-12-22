@@ -1,18 +1,21 @@
 //! The QDR1 sequence space, QDP1 agent and bounded early packets belong to
 //! exactly one lease. TCP signalling, credentials and cancellation stay with each role.
+use super::sockets::RelaySockets;
 use super::{LeaseKey, PeerAction, RelayCandidate, RelayDatagram, RelayPeerAgent, RelayPeerAssistMode, RelayPeerPathState, RelayReplayWindow};
 use crate::error::{DeskError, Result};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::net::UdpSocket;
+use std::time::Duration;
 use tokio::time::Instant;
 
 type PathHandler = Arc<dyn Fn(RelayPeerPathState) + Send + Sync>;
 
 pub(super) struct DatagramLease {
-    pub socket: UdpSocket,
-    relay: SocketAddr,
+    pub socket: RelaySockets,
+    retries: std::vec::IntoIter<u64>,
+    first_hello: Vec<u8>,
+    pub announce_at: Instant,
     side: u8,
     id: [u8; 16],
     key: LeaseKey,
@@ -27,22 +30,62 @@ pub(super) struct DatagramLease {
 }
 
 impl DatagramLease {
-    pub fn new(socket: UdpSocket, relay: SocketAddr, side: u8, id: [u8; 16], key: LeaseKey, on_path: Option<PathHandler>) -> Self {
+    pub fn new(socket: RelaySockets, side: u8, id: [u8; 16], key: LeaseKey, on_path: Option<PathHandler>) -> Self {
+        let started = Instant::now();
         Self {
             socket,
-            relay,
+            retries: Vec::new().into_iter(),
+            first_hello: Vec::new(),
+            announce_at: started,
             side,
             id,
             key,
             sequence: 0,
             replay: RelayReplayWindow::default(),
             registered: false,
-            started: Instant::now(),
+            started,
             agent: None,
             candidates: Vec::new(),
             early: VecDeque::new(),
             on_path,
         }
+    }
+
+    pub async fn register(&mut self, first: &[u8]) -> Result<()> {
+        self.started = Instant::now();
+        let mut delays = Vec::new();
+        if self.socket.count() > 1 {
+            // Try both families before the DTLS retransmission timer fires.
+            // Only duplicate a ClientHello, never established media or input.
+            if crate::datagram_transport::initial_hello(first) {
+                self.first_hello = first.to_vec();
+            }
+            delays.extend([150, 400, 800, 1200, 1700, 2250, 2850, 3500]);
+        } else if self.side == 1 {
+            delays.extend([150, 400, 800]);
+        }
+        self.retries = delays.into_iter();
+        self.schedule();
+        self.send_relay(first.to_vec()).await
+    }
+
+    fn schedule(&mut self) {
+        self.announce_at = if !self.registered
+            && let Some(ms) = self.retries.next()
+        {
+            self.started + Duration::from_millis(ms)
+        } else {
+            self.first_hello.clear();
+            Instant::now() + Duration::from_secs(15)
+        };
+    }
+
+    pub async fn announce(&mut self) {
+        if !self.registered {
+            self.socket.advance();
+        }
+        let _ = self.send_relay(self.first_hello.clone()).await;
+        self.schedule();
     }
 
     pub fn checking_peers(&self) -> bool {
@@ -70,7 +113,7 @@ impl DatagramLease {
     }
 
     pub async fn update_candidates(&mut self, candidates: Vec<RelayCandidate>) {
-        self.candidates = candidates;
+        self.candidates = candidates.into_iter().take(super::MAX_PEER_CANDIDATES).filter(|c| self.socket.supports(c)).collect();
         if let Some(agent) = &mut self.agent {
             let actions = agent.update_candidates(&self.candidates, self.started.elapsed().as_secs_f64());
             self.dispatch(actions).await;
@@ -112,7 +155,7 @@ impl DatagramLease {
     pub async fn send_relay(&mut self, payload: Vec<u8>) -> Result<()> {
         self.sequence = self.sequence.checked_add(1).ok_or_else(|| DeskError::Network("中继 UDP 序号已耗尽".into()))?;
         let packet = RelayDatagram { side: self.side, downstream: false, sequence: self.sequence, id: self.id, payload };
-        self.socket.send_to(&packet.encode_for(&self.key)?, self.relay).await?;
+        self.socket.send_relay(&packet.encode_for(&self.key)?).await?;
         Ok(())
     }
 
@@ -141,7 +184,11 @@ impl DatagramLease {
         {
             return None;
         }
-        self.registered = true;
+        if !self.registered {
+            self.registered = true;
+            self.socket.confirm(source);
+            self.schedule();
+        }
         if !RelayPeerAgent::is_peer_packet(&datagram.payload) {
             return Some(datagram.payload);
         }

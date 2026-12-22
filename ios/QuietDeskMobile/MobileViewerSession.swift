@@ -2786,7 +2786,7 @@ public final class MobileViewerSession: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }
                 self.relayPeerPathState = state
-                self.mediaSession?.outerPeerPathChanged(direct: state.isDirect, localLAN: bridge.isDirectPrivateLAN)
+                self.mediaSession?.outerPeerPathChanged(direct: state.isDirect, localLAN: bridge.isDirectPrivateLAN, bridge: bridge)
                 self.syncRelayBudget()
                 self.refreshRelayPathLabel()
             }

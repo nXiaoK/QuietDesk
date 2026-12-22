@@ -58,6 +58,8 @@ public enum MediaPathAction: Equatable, Sendable {
     case restartSession(reason: MediaPathReason)
     // Abandon the current UDP attempt and start a fresh keyframe on UDP after udpRetryDelay.
     case retryUDP
+    // The viewer has another outer route for the same authenticated UDP flow.
+    case tryRelay(MediaPathReason, interrupted: Bool)
 }
 
 public enum MediaNetworkCondition: Equatable, Sendable {
@@ -402,6 +404,8 @@ public struct MediaPathPolicy: Sendable {
         tick(now: now, allowTrialTimeout: true)
     }
 
+    package var directMediaCanUseRelay = false
+
     package mutating func enableRelayRecovery() { relayRecovery = true }
 
     mutating func resetRecoveryEvidence(now: TimeInterval) {
@@ -488,9 +492,10 @@ public struct MediaPathPolicy: Sendable {
         return udpMediaFailed(now: now, abandonAttempt: false)
     }
 
-    package mutating func mediaRecoveryTimedOut(now: TimeInterval, interrupted: Bool) -> [MediaPathAction] {
-        guard accept(now), !paused else { return [] }
-        return fallBack(now: now, reason: .mediaTimeout, interrupted: interrupted)
+    package mutating func mediaRecoveryTimedOut(now: TimeInterval, interrupted: Bool,
+                                                 reason: MediaPathReason = .mediaTimeout) -> [MediaPathAction] {
+        guard accept(now), !paused, phase != .stopped else { return [] }
+        return fallBack(now: now, reason: reason, interrupted: interrupted)
     }
 
     // During TCP playback the host still closes a silent DTLS peer. Discard our
@@ -657,6 +662,12 @@ public struct MediaPathPolicy: Sendable {
 
     private mutating func fallBack(now: TimeInterval, reason: MediaPathReason, interrupted: Bool = false) -> [MediaPathAction] {
         guard targetPath == .udp else { return [] }
+        if directMediaCanUseRelay, activePath == .udp, reason == .mediaTimeout || reason == .networkDegraded {
+            directMediaCanUseRelay = false
+            udpInterruptions.removeAll()
+            udpMediaFailures = 0
+            return [.tryRelay(reason, interrupted: interrupted)]
+        }
         guard advanceEpoch() else { return [.restartSession(reason: .epochExhausted)] }
         // Only UDP that lasted about five minutes earns a fresh backoff. A route that fails every
         // minute or so keeps escalating, instead of switching paths every 30 seconds forever.

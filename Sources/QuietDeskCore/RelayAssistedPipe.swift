@@ -270,6 +270,14 @@ final class RelayAssistedPipe {
 
     func close() { finish(RelayTransportError.cancelled) }
 
+    func releaseDirectMedia() -> Bool {
+        guard !closed, ready, let agent else { return false }
+        let actions = agent.directMediaFailed(now: SessionClock.now)
+        guard !actions.isEmpty else { return false }
+        perform(actions)
+        return true
+    }
+
     private func activateIfAllowed() {
         guard agent == nil, mode != .off, ready, let secret, socket != nil else { return }
         let relay = relayChoices[relayIndex]

@@ -350,6 +350,9 @@ public final class RelayPeerAgent {
         guard mode != .off else { return [] }
         if side == 1 { return beginHostChecks(now, reset: true) }
         if case .direct = phase { return [] }
+        // A mapping refresh may arrive just after releasing a lossy direct path.
+        // Keep the new candidates for the next check without undoing the hold.
+        if case .relayPreferred(let until) = phase, state == .relay, now < until { return [] }
         if !merged.isEmpty {
             for i in remotes.indices {
                 if let known = previous.first(where: { $0.address == remotes[i].address }) {
@@ -410,6 +413,18 @@ public final class RelayPeerAgent {
         if side == 1 { return expireHostPath(selected, now: now) }
         if case .direct(let since) = phase { return lost(now, since: since) }
         return []
+    }
+
+    /// Small authenticated checks can keep succeeding when video fragments do not.
+    /// Leave the DTLS session intact and give the node one chance to carry a keyframe.
+    func directMediaFailed(now: TimeInterval) -> [Action] {
+        guard side == 0, case .direct = phase, selected != nil, recentRelayRTT(now) != nil else { return [] }
+        let actions = releaseNotice()
+        selected = nil
+        pending.removeAll()
+        mediaLossSample = nil
+        phase = .relayPreferred(until: now + timing.reevaluate)
+        return actions + setState(.relay)
     }
 
     public func observeMediaLoss(_ loss: Double?, now: TimeInterval) {

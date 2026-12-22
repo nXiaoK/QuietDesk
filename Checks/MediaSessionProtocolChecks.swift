@@ -31,6 +31,7 @@ func runMediaSessionProtocolChecks() {
         var pending = MediaSession.Transaction(id: UUID(), stream: stream, path: .udp, started: 1)
         pending.fast = true
         pending.stage = .ready
+        try check(!pending.shouldRepeat(at: 2, pendingFrames: 0), "Unordered datagram overtook a control-only prepare")
         pending.sentRequest(at: 2)
         try check(!pending.shouldRepeat(at: 2.049, pendingFrames: 0) && pending.shouldRepeat(at: 2.051, pendingFrames: 0)
                   && !pending.shouldRepeat(at: 2.2, pendingFrames: 1)

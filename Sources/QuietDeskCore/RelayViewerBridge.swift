@@ -189,6 +189,15 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
     }
 
+    func releaseDirectMedia(for endpoint: NWEndpoint, before deadline: TimeInterval,
+                            completion: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [self] in
+            guard !stopped, datagramReady, matchesDatagramEndpoint(endpoint),
+                  SessionClock.uptime < deadline else { completion(false); return }
+            completion(datagramPipe?.releaseDirectMedia() == true)
+        }
+    }
+
     private func matchesDatagramEndpoint(_ endpoint: NWEndpoint) -> Bool {
         guard let port = RelayHostRegistration.loopbackPort(of: endpoint) else { return false }
         return udpListener?.port?.rawValue == port

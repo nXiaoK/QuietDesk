@@ -806,6 +806,27 @@ func runRelayPeerPathChecks() {
         try check(mediaLossNet.viewer.agent.state == .relayFaster && mediaLossNet.host.agent.selected == nil,
                   "Sustained video fragment loss on P2P did not fall back to clean relay: \(mediaLossNet.viewer.states)")
     }
+    run("A failed direct frame chain releases both endpoints to warm UDP before TCP") {
+        for mode in [RelayPeerAssistMode.automatic, .on] {
+            let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted, mode: mode)
+            network.announce(); network.run(for: 3)
+            try check(network.bothDirect, "Missing direct path")
+            try check(network.host.agent.directMediaFailed(now: network.now).isEmpty, "Host overrode the viewer")
+            network.dropViewerToHost = true
+            let release = network.viewer.agent.directMediaFailed(now: network.now)
+            try check(release.count == 3, "Expected direct and relay releases plus a path update")
+            network.perform(release, by: network.viewer)
+            network.run(for: 0.2)
+            try check(network.viewer.agent.state == .relay && network.host.agent.selected == nil, "Host kept sending on P2P")
+            try check(network.viewer.agent.directMediaFailed(now: network.now).isEmpty, "Repeated UDP rescue")
+            network.dropViewerToHost = false
+            network.announce(includeInterfaceCandidates: false)
+            network.run(for: 55)
+            try check(network.viewer.agent.state == .relay, "Refreshed candidates bypassed the relay hold")
+            network.run(for: 8)
+            try check(network.bothDirect, "Direct checks never resumed after the hold")
+        }
+    }
     run("Automatic selection never abandons working P2P based on a stale relay reply") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         network.announce(); network.run(for: 2)
@@ -813,6 +834,7 @@ func runRelayPeerPathChecks() {
         network.dropNextRelayPackets = 100
         network.directLatency = 0.16
         network.run(for: 9)
+        try check(network.viewer.agent.directMediaFailed(now: network.now).isEmpty, "Tried to recover on a stale relay")
         try check(network.bothDirect && network.sendVideo(Data([4])), "Expired relay RTT retired a working direct path")
         network.dropNextRelayPackets = 0
         network.run(for: 8)

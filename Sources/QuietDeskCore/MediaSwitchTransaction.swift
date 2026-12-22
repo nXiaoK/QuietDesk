@@ -70,7 +70,7 @@ extension MediaSession {
 
         package func shouldRepeat(at uptime: TimeInterval, pendingFrames: Int?) -> Bool {
             fast && path == .udp && !hostReady && stage == .ready && pendingFrames == 0
-                && requestSends < Self.maximumFastRequests && uptime - requestSentAt >= Self.fastRequestInterval
+                && requestSends > 0 && requestSends < Self.maximumFastRequests && uptime - requestSentAt >= Self.fastRequestInterval
         }
 
         func control(_ operation: MediaControl.Operation, mediaFailure: Bool? = nil) -> MediaControl {

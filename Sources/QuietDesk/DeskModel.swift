@@ -6422,7 +6422,8 @@ final class DeskModel: ObservableObject, Identifiable {
             let activeBridge = viewerSession.mediaRelayBridge ?? viewerSession.relayBridge
             if wasDirect != isDirect {
                 viewerSession.media?.outerPeerPathChanged(direct: isDirect,
-                                                          localLAN: isDirect && activeBridge?.isDirectPrivateLAN == true)
+                                                          localLAN: isDirect && activeBridge?.isDirectPrivateLAN == true,
+                                                          bridge: activeBridge)
             }
             syncRelayTicketBitrateLimit(for: viewerSession)
         } else if wasDirect != isDirect {

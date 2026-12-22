@@ -485,6 +485,32 @@ func runMediaPathPolicyChecks() {
         try check(failed.nextRecoveryAt == 38, "Keyframe failures earned early recovery")
     }
 
+    run("Committed P2P video tries the node once without spending a TCP epoch or probe backoff") {
+        var path = try udp(relayRecovery: true)
+        let epoch = path.epoch
+        path.directMediaCanUseRelay = true
+        for now in [6.0, 7.0] {
+            try check(path.mediaInterrupted(epoch: epoch, now: now).isEmpty, "Isolated loss released P2P")
+        }
+        try check(path.mediaInterrupted(epoch: epoch, now: 8) == [.tryRelay(.networkDegraded, interrupted: false)],
+                  "Repeated delivery failures bypassed a warm node")
+        try check(path.epoch == epoch && path.nextRecoveryAt == nil && path.targetPath == .udp, "Trial changed policy epoch")
+        try check(path.mediaRecoveryTimedOut(now: 8.5, interrupted: true) == [.selectPath(.tcp, epoch: epoch + 1, reason: .mediaTimeout)],
+                  "Broken relay UDP tried itself again")
+        var silent = try udp()
+        silent.directMediaCanUseRelay = true
+        try check(silent.tick(now: 3) == [.selectPath(.tcp, epoch: silent.epoch, reason: .noPong)], "Dead DTLS peer delayed TCP")
+        var opener = try udp()
+        opener.directMediaCanUseRelay = true
+        for now in [6.0, 7.0] { _ = opener.mediaFailed(epoch: opener.epoch, now: now) }
+        try check(opener.mediaFailed(epoch: opener.epoch, now: 8) == [.tryRelay(.mediaTimeout, interrupted: false)],
+                  "Repeated keyframe loss bypassed the relay")
+        var interrupted = try udp()
+        interrupted.directMediaCanUseRelay = true
+        try check(interrupted.mediaRecoveryTimedOut(now: 7.75, interrupted: true) == [.tryRelay(.mediaTimeout, interrupted: true)],
+                  "Stalled recovery went straight to TCP")
+    }
+
     run("An interrupted relay expires its silent DTLS peer even if media timed out first") {
         var path = try udp(relayRecovery: true)
         path.receivedPong(epoch: path.epoch, now: 7)

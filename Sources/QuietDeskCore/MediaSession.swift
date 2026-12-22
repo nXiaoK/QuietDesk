@@ -269,6 +269,8 @@ public final class MediaSession: @unchecked Sendable {
     private var waitingForDatagramPath = false
     private var udpListener: NWListener?
     private var udpPeer: BoundedDatagramPeer?
+    private weak var directBridge: RelayViewerBridge?
+    private var pendingRelayTrial: UUID?
     private weak var assistAnnouncedPeer: BoundedDatagramPeer?
     private var pendingDatagramPeers: [ObjectIdentifier: BoundedDatagramPeer] = [:]
     private var udpVerified = false
@@ -680,6 +682,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.stopped, self.paused != value else { return }
             self.paused = value
+            self.pendingRelayTrial = nil
             self.challenges.clear()
             self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
@@ -733,37 +736,43 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
-    public func outerPeerPathChanged(direct: Bool, localLAN: Bool = false) {
-        queue.async { [weak self] in
+    public func outerPeerPathChanged(direct: Bool, localLAN: Bool = false, bridge: RelayViewerBridge? = nil) {
+        queue.async { [weak self, weak bridge] in
             guard let self, !self.stopped else { return }
-            let normalizedLAN = direct && localLAN
-            guard self.udpDirectPeer != direct || self.udpDirectLocalLAN != normalizedLAN else { return }
-            self.udpDirectPeer = direct
-            self.udpDirectLocalLAN = normalizedLAN
-            if let active = self.active, active.path == .udp, self.udpRelayed {
-                self.trace(.outerChanged, path: .udp, epoch: active.stream.transportEpoch)
-            }
-            self.policy.resetRecoveryEvidence(now: self.mediaTime)
-            self.observedDeliveryRoundTrip = nil
-            self.deliveryEstimator.reset()
-            self.deliverySentAt.removeAll()
-            self.udpJitter.reset()
-            self.datagramTrend = MediaDatagramTrend()
-            self.lowRatePacing = LowRateUDPPacing()
-            self.lossWindow.reset()
-            self.sampleSettledFragments = 0
-            self.sampleLostFragments = 0
-            self.sampleWaitMilliseconds = 0
-            self.sampleDeliveryMilliseconds = nil
-            if self.side == .viewer {
-                self.receiver?.updateLimits(self.bufferLimits)
-                _ = self.reportLocalNetwork()
-            } else {
-                self.refreshHostFrameWindow()
-            }
-            if self.udpPeer != nil, self.udpVerified, !self.paused, !self.configurationSuspended {
-                self.sendPing()
-            }
+            self.directBridge = direct ? bridge : nil
+            self.policy.directMediaCanUseRelay = self.directBridge != nil
+            self.updateOuterPath(direct: direct, localLAN: localLAN)
+        }
+    }
+
+    private func updateOuterPath(direct: Bool, localLAN: Bool) {
+        let normalizedLAN = direct && localLAN
+        guard udpDirectPeer != direct || udpDirectLocalLAN != normalizedLAN else { return }
+        udpDirectPeer = direct
+        udpDirectLocalLAN = normalizedLAN
+        if let active, active.path == .udp, udpRelayed {
+            trace(.outerChanged, path: .udp, epoch: active.stream.transportEpoch)
+        }
+        policy.resetRecoveryEvidence(now: mediaTime)
+        observedDeliveryRoundTrip = nil
+        deliveryEstimator.reset()
+        deliverySentAt.removeAll()
+        udpJitter.reset()
+        datagramTrend = MediaDatagramTrend()
+        lowRatePacing = LowRateUDPPacing()
+        lossWindow.reset()
+        sampleSettledFragments = 0
+        sampleLostFragments = 0
+        sampleWaitMilliseconds = 0
+        sampleDeliveryMilliseconds = nil
+        if side == .viewer {
+            receiver?.updateLimits(bufferLimits)
+            _ = reportLocalNetwork()
+        } else {
+            refreshHostFrameWindow()
+        }
+        if udpPeer != nil, udpVerified, !paused, !configurationSuspended {
+            sendPing()
         }
     }
 
@@ -774,6 +783,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { completion(); return }
             guard self.negotiated else { completion(); return }
             self.configurationSuspended = true
+            self.pendingRelayTrial = nil
             self.udpRecoveryStartedAt = nil
             self.interruptedRecovery = nil
             self.refreshInteractiveDatagramAvailability()
@@ -1389,6 +1399,8 @@ public final class MediaSession: @unchecked Sendable {
         lowRatePacing = LowRateUDPPacing()
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
         udpDirectPeer = false; udpDirectLocalLAN = false
+        directBridge = nil
+        policy.directMediaCanUseRelay = false
         retryRelayKeyframeAtTargetRate = false
         udpPeer = peer; udpVerified = false; challenges = MediaDatagramChallenges()
         observedDeliveryRoundTrip = nil
@@ -1686,7 +1698,7 @@ public final class MediaSession: @unchecked Sendable {
         beginSwitch(videoBound ? .tcp : .shared, cause: cause)
     }
 
-    private func beginSwitch(_ path: Path, cause: MediaSwitchCause) {
+    private func beginSwitch(_ path: Path, cause: MediaSwitchCause, orderedPrepare: Bool = false) {
         guard side == .viewer, !stopped, !paused, !configurationSuspended, negotiated,
               transaction == nil, let sessionID else { return }
         guard transportEpoch < UInt32.max, codecEpoch < UInt32.max else {
@@ -1694,6 +1706,7 @@ public final class MediaSession: @unchecked Sendable {
             return
         }
         guard path != .udp || udpVerified, path != .tcp || videoBound else { return }
+        pendingRelayTrial = nil
         if path == .udp, udpRecoveryStartedAt == nil { udpRecoveryStartedAt = mediaTime }
         retryAt = 0; retryPath = nil
         transportEpoch += 1; codecEpoch += 1
@@ -1723,7 +1736,9 @@ public final class MediaSession: @unchecked Sendable {
             transaction = pending
         }
         sendTransaction(.prepare, pending)
-        sendFastRequest()
+        // A duplicate on the new UDP route can overtake the previous abort.
+        // Keep that pair ordered on control while retaining fast keyframe delivery.
+        if !orderedPrepare { sendFastRequest() }
     }
 
     private func rejectPreparation(_ request: Transaction) {
@@ -2252,8 +2267,45 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
+    // A live P2P heartbeat only proves that small packets fit. Before giving up a
+    // committed UDP stream, let the bridge release the direct path once. Never
+    // wait on its queue or delay the independent no-pong safety limit.
+    private func tryRelayForDelivery(_ reason: MediaPathReason, rejected: @escaping @Sendable (MediaSession) -> Void) {
+        guard active?.path == .udp, udpRelayed, udpDirectPeer, udpVerified,
+              let bridge = directBridge, let peer = udpPeer else {
+            rejected(self)
+            return
+        }
+
+        if transaction != nil { abortTransaction(retry: false, failure: .delivery) }
+        retryAt = 0
+        retryPath = nil
+        let token = UUID()
+        pendingRelayTrial = token
+        let finish: @Sendable (Bool) -> Void = { [weak self, weak peer] released in
+            guard let self, self.pendingRelayTrial == token else { return }
+            self.pendingRelayTrial = nil
+            guard !self.stopped, !self.paused, !self.configurationSuspended,
+                  self.policy.targetPath == .udp, self.transaction == nil else { return }
+            guard released, let peer, self.udpPeer === peer, self.udpVerified else {
+                rejected(self)
+                return
+            }
+            self.directBridge = nil
+            self.policy.directMediaCanUseRelay = false
+            self.updateOuterPath(direct: false, localLAN: false)
+            self.udpRecoveryStartedAt = self.mediaTime
+            self.interruptedRecovery = UDPRecoveryWindow(now: self.mediaTime)
+            self.beginSwitch(.udp, cause: .policy(reason), orderedPrepare: true)
+        }
+        queue.asyncAfter(deadline: .now() + 0.15) { finish(false) }
+        bridge.releaseDirectMedia(for: peer.endpoint, before: SessionClock.uptime + 0.15) { [queue] released in
+            queue.async { finish(released) }
+        }
+    }
+
     private func requestRecovery(mediaFailure: Bool = false) {
-        guard negotiated, !stopped, !paused, !configurationSuspended, transaction == nil, pendingReliableSwitch == nil,
+        guard pendingRelayTrial == nil, negotiated, !stopped, !paused, !configurationSuspended, transaction == nil, pendingReliableSwitch == nil,
               SessionClock.now - requestedRecoveryAt >= 0.25 else { return }
         resetReferenceAttempt()
         requestedRecoveryAt = SessionClock.now
@@ -2672,7 +2724,7 @@ public final class MediaSession: @unchecked Sendable {
                     promoteVerifiedProbe()
                 }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
-                if let started = udpRecoveryStartedAt, policy.targetPath == .udp {
+                if let started = udpRecoveryStartedAt, pendingRelayTrial == nil, policy.targetPath == .udp {
                     // A complete picture awaiting decode/commit is no longer a delivery stall.
                     let pending = transaction
                     let receiving = pending?.path == .udp && pending?.stream == receiver?.stream
@@ -2804,14 +2856,28 @@ public final class MediaSession: @unchecked Sendable {
                     beginReliableSwitch(cause: .policy(reason))
                 }
             case .reduceLoad(let bottleneck): reportReduction(bottleneck, localNetwork: localNetwork)
+            case .tryRelay(let reason, let interrupted):
+                tryRelayForDelivery(reason) { session in
+                    session.handleActions(session.policy.mediaRecoveryTimedOut(now: session.mediaTime,
+                                                                                interrupted: interrupted, reason: reason))
+                }
             case .retryUDP:
-                // The lower quality requested with this failure reaches the host before the fresh keyframe.
-                if transaction != nil { abortTransaction(retry: false) }
-                trace(.retryScheduled, path: .udp, cause: .retry, retry: MediaPathPolicy.udpRetryDelay)
-                retryAt = SessionClock.now + MediaPathPolicy.udpRetryDelay; retryPath = .udp
+                // A failed recovery keyframe is already a second delivery failure. Try
+                // the warm relay now instead of spending two more retries on P2P.
+                if policy.directMediaCanUseRelay, active?.path == .udp {
+                    tryRelayForDelivery(.mediaTimeout) { $0.scheduleUDPRetry() }
+                } else { scheduleUDPRetry() }
             case .restartSession: control.close("媒体传输代次已耗尽，请重新连接", retryable: true)
             }
         }
+    }
+
+    private func scheduleUDPRetry() {
+        // Let the lower quality requested with this failure reach the host before the fresh keyframe.
+        if transaction != nil { abortTransaction(retry: false) }
+        trace(.retryScheduled, path: .udp, cause: .retry, retry: MediaPathPolicy.udpRetryDelay)
+        retryAt = SessionClock.now + MediaPathPolicy.udpRetryDelay
+        retryPath = .udp
     }
 
     @discardableResult

@@ -235,11 +235,16 @@ impl DatagramLease {
     }
 
     pub async fn check_media_recovery(&mut self, recovery: &super::MediaRecovery) {
+        use super::RecoveryAction;
         if let Some(agent) = &mut self.agent {
             let now = self.started.elapsed().as_secs_f64();
-            if recovery.poll(Instant::now(), agent.selected().is_some(), agent.can_release_video(now)) {
-                let actions = agent.direct_media_failed(now);
-                self.dispatch(actions).await;
+            match recovery.poll(Instant::now(), agent.selected().is_some(), agent.can_release_video(now)) {
+                RecoveryAction::Release => {
+                    let actions = agent.direct_media_failed(now);
+                    self.dispatch(actions).await;
+                }
+                RecoveryAction::ReportMissingReply => self.reporter.missing_relay_reply(),
+                RecoveryAction::Keep => {}
             }
         }
     }

@@ -41,6 +41,7 @@ enum Reason {
     RelayFaster = 12,
     DirectLost = 14,
     VideoProbeFailed = 15,
+    RelayReplyMissing = 16,
 }
 
 impl Round {
@@ -142,6 +143,12 @@ impl Reporter {
         }
     }
 
+    pub fn missing_relay_reply(&self) {
+        if self.side == 0 && matches!(self.state, RelayPeerPathState::Direct(_)) {
+            self.emit(Reason::RelayReplyMissing, None);
+        }
+    }
+
     pub fn transition(&mut self, next: RelayPeerPathState, mut round: Round) {
         let previous = std::mem::replace(&mut self.state, next);
         self.waiting_since = None;
@@ -186,22 +193,26 @@ mod tests {
         let now = Instant::now();
         let mut trace = Reporter::new([3; 16], 0);
         trace.begin(monitor.clone(), RelayPeerAssistMode::On);
+        trace.missing_relay_reply();
         trace.authorized(true, now);
         trace.waiting(now + Duration::from_secs(5), true);
         trace.waiting(now + Duration::from_secs(10), true);
         trace.transition(RelayPeerPathState::Checking, Round::default());
         trace.sent_check();
         trace.transition(RelayPeerPathState::Direct(RelayCandidateKind::Srflx), Round { targets: 1, nomination: true, ..Round::default() });
+        trace.missing_relay_reply();
         drop(trace);
         monitor.observe(None);
         let mut next = Reporter::new([5; 16], 0);
         next.begin(monitor, RelayPeerAssistMode::Off);
         let events = events.lock().unwrap();
-        assert_eq!(events.iter().map(|entry| entry.reason).collect::<Vec<_>>(), [3, 1, 5, 1, 11, 14]);
+        assert_eq!(events.iter().map(|entry| entry.reason).collect::<Vec<_>>(), [3, 1, 5, 1, 11, 16, 14]);
         assert!(events.iter().all(|entry| entry.peer_trace == 1326419176));
         assert_eq!(events[4].round.checks_sent, 1);
         assert!(!events[4].status_only);
-        assert_eq!(events[5].state, "relay");
+        assert!(events[5].status_only);
+        assert_eq!(events[5].state, events[4].state);
+        assert_eq!(events[6].state, "relay");
         let json = serde_json::to_value(events[4]).unwrap();
         assert_eq!(json["checksSent"], 1);
         assert_eq!(json["targetsIPv6"], 0);

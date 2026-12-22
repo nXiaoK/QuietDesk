@@ -1398,7 +1398,7 @@ impl ViewerMedia {
         }
         let try_relay = (!retry || self.transaction.is_some())
             && self.committed_path() == Some(MediaPath::Udp)
-            && self.relay_recovery.as_ref().is_some_and(|recovery| recovery.request(now));
+            && self.relay_recovery.as_ref().is_some_and(|recovery| recovery.request(now, !retry));
         let delay = if try_relay {
             // Leave time for the lease tick to send the two releases and for the
             // abort to reach the host before requesting the next keyframe.
@@ -1815,6 +1815,7 @@ impl ViewerMedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::RecoveryAction;
 
     #[test]
     fn extended_fragments_require_negotiated_dependencies() {
@@ -2394,7 +2395,7 @@ mod tests {
         pair.offer_udp();
         pair.bind_video();
         pair.verify_udp();
-        assert!(!recovery.poll(pair.now, true, true));
+        assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
         let ready = pair.host.prepared().unwrap();
         pair.viewer_receives(ready);
         assert_eq!(pair.viewer.interrupted_opener(), None);
@@ -2407,14 +2408,14 @@ mod tests {
     fn a_committed_direct_stream_can_try_relay_udp_once_before_switching_to_tcp() {
         for usable in [true, false] {
             let (mut pair, recovery) = playing_udp();
-            assert!(!recovery.request(pair.now + Duration::from_secs(1)));
+            assert!(!recovery.request(pair.now + Duration::from_secs(1), true));
             for attempt in 1..=3 {
                 pair.now += Duration::from_millis(500);
-                assert!(!recovery.poll(pair.now, true, true));
+                assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
                 let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
                 pair.viewer_events(events);
                 let rescue = attempt == 3;
-                assert_eq!(recovery.poll(pair.now, true, true), rescue);
+                assert_eq!(recovery.poll(pair.now, true, true), if rescue { RecoveryAction::Release } else { RecoveryAction::Keep });
                 if rescue {
                     assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(150)));
                     pair.now = pair.viewer.deadline().unwrap();
@@ -2430,7 +2431,7 @@ mod tests {
                     let failure = pair.viewer.udp_delivery_failed(pair.now).unwrap();
                     pair.viewer_events(failure);
                     assert_eq!(pair.viewer.frame_path(), MediaPath::Tcp);
-                    assert!(!recovery.poll(pair.now, true, true));
+                    assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
                 } else {
                     assert_eq!(pair.encode(1 + attempt, key_frame()), "udp");
                     assert_eq!(pair.viewer.interrupted_opener(), None);
@@ -2446,7 +2447,7 @@ mod tests {
         for (negotiated, failure, direct) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
             let (mut pair, recovery) = playing_udp();
             pair.viewer.relay_routing = negotiated;
-            assert!(!recovery.poll(pair.now, direct, direct));
+            assert_eq!(recovery.poll(pair.now, direct, direct), RecoveryAction::Keep);
             let mut control = MediaControl::recover(pair.viewer.active().unwrap());
             control.media_failure = failure.then_some(true);
             let mut stale = control.clone();
@@ -2463,8 +2464,8 @@ mod tests {
     #[test]
     fn stale_relay_proof_never_releases_direct_but_a_later_reply_can_rescue_video() {
         let (mut pair, recovery) = playing_udp();
-        assert!(!recovery.poll(pair.now, true, false));
-        assert!(!recovery.request(pair.now));
+        assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
+        assert!(!recovery.request(pair.now, false));
         let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
         pair.viewer_events(events);
         for fresh in [false, false, true] {
@@ -2474,22 +2475,66 @@ mod tests {
             let rx = fragment::Receiver::new(pair.viewer.receiving_stream().unwrap());
             pair.now += Duration::from_millis(450);
             if fresh {
-                assert!(!recovery.poll(pair.now, true, false));
+                assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
                 assert!(!pair.viewer.udp_recovery_stalled(&rx, pair.now, Duration::ZERO));
                 assert!(pair.viewer.udp_recovery_stalled(&rx, pair.now + Duration::from_millis(650), Duration::ZERO));
                 pair.now += Duration::from_millis(50);
             }
-            assert!(!recovery.poll(pair.now, true, fresh));
+            assert_eq!(recovery.poll(pair.now, true, fresh), RecoveryAction::Keep);
             assert!(pair.viewer.udp_recovery_stalled(&rx, pair.now, Duration::ZERO));
             let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
             pair.viewer_events(events);
-            assert_eq!(recovery.poll(pair.now, true, fresh), fresh);
+            assert_eq!(recovery.poll(pair.now, true, fresh), if fresh { RecoveryAction::Release } else { RecoveryAction::Keep });
             assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(if fresh { 150 } else { 1000 })));
             pair.now = pair.viewer.deadline().unwrap();
             let events = pair.viewer.tick(pair.now).unwrap();
             pair.viewer_events(events);
         }
         assert_eq!(pair.viewer.frame_path(), MediaPath::Udp);
+    }
+
+    #[test]
+    fn an_exhausted_direct_recovery_reports_the_missing_reply_and_keeps_tcp_available() {
+        let (mut pair, recovery) = playing_udp();
+        assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
+        let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+        pair.viewer_events(events);
+        for attempt in 1..=3 {
+            let ready = pair.host.prepared().unwrap();
+            pair.viewer_receives(ready);
+            pair.now += Duration::from_millis(1100);
+            assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
+            let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+            pair.viewer_events(events);
+            if attempt == 3 {
+                assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::ReportMissingReply);
+                assert_eq!(pair.viewer.frame_path(), MediaPath::Tcp);
+            } else {
+                assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
+                pair.now = pair.viewer.deadline().unwrap();
+                let retry = pair.viewer.tick(pair.now).unwrap();
+                pair.viewer_events(retry);
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_reply_is_only_reported_once_for_a_current_direct_decision() {
+        let (mut pair, recovery) = playing_udp();
+        let now = pair.now;
+        assert_eq!(recovery.poll(now, true, false), RecoveryAction::Keep);
+        assert!(!recovery.request(now, false));
+        assert_eq!(recovery.poll(now, true, false), RecoveryAction::Keep);
+        assert!(!recovery.request(now + Duration::from_millis(150), true));
+        pair.now += Duration::from_millis(151);
+        assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::Keep);
+        assert!(!recovery.request(pair.now, true));
+        assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::ReportMissingReply);
+        assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
+        assert!(recovery.request(pair.now, true));
+        assert_eq!(recovery.poll(pair.now, true, false), RecoveryAction::ReportMissingReply);
+        assert!(!recovery.request(pair.now, true));
+        assert_eq!(recovery.poll(pair.now, false, false), RecoveryAction::Keep);
     }
 
     #[test]
@@ -3077,7 +3122,7 @@ mod tests {
         let mut pair = fast_pair(MediaPath::Udp);
         let recovery = crate::relay::MediaRecovery::default();
         pair.viewer.relay_recovery = Some(recovery.clone());
-        assert!(!recovery.poll(pair.now, true, true));
+        assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
         let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
         pair.viewer_events(events);
         let ready = pair.host.prepared().unwrap();
@@ -3091,7 +3136,7 @@ mod tests {
 
         let mut pair = fast_pair(MediaPath::Udp);
         pair.viewer.relay_recovery = Some(recovery.clone());
-        assert!(!recovery.poll(pair.now, true, true));
+        assert_eq!(recovery.poll(pair.now, true, true), RecoveryAction::Keep);
         assert_eq!(pair.encode(31, dependent_frame()), "udp");
         assert!(!pair.viewer.playing_direct(pair.now));
         let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();

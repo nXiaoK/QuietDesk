@@ -792,6 +792,14 @@ enum RecoveryState {
         relay: bool,
     },
     Requested(Instant),
+    MissingRelayReply(Instant),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    Keep,
+    Release,
+    ReportMissingReply,
 }
 
 #[derive(Clone, Default)]
@@ -816,20 +824,31 @@ impl MediaRecovery {
         self.0.lock().unwrap().relay_ready(now)
     }
 
-    pub(crate) fn request(&self, now: Instant) -> bool {
+    pub(crate) fn request(&self, now: Instant, final_attempt: bool) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.relay_ready(now) {
             *state = RecoveryState::Requested(now);
             return true;
         }
+        // An expired lease snapshot is not evidence of a missing relay reply.
+        // Earlier keyframe retries can still receive a reply, so report only
+        // the decision which actually exhausts the direct path's retries.
+        if final_attempt && matches!(*state, RecoveryState::Direct { at, relay: false } if now.saturating_duration_since(at) < RecoveryState::FRESH) {
+            *state = RecoveryState::MissingRelayReply(now);
+        }
         false
     }
 
-    pub(crate) fn poll(&self, now: Instant, direct: bool, relay: bool) -> bool {
+    pub(crate) fn poll(&self, now: Instant, direct: bool, relay: bool) -> RecoveryAction {
         let mut state = self.0.lock().unwrap();
-        let release = direct && relay && matches!(*state, RecoveryState::Requested(at) if now.saturating_duration_since(at) < RecoveryState::FRESH);
-        *state = if direct && !release { RecoveryState::Direct { at: now, relay } } else { RecoveryState::Idle };
-        release
+        let current = |at| direct && now.saturating_duration_since(at) < RecoveryState::FRESH;
+        let action = match *state {
+            RecoveryState::Requested(at) if current(at) && relay => RecoveryAction::Release,
+            RecoveryState::Requested(at) | RecoveryState::MissingRelayReply(at) if current(at) => RecoveryAction::ReportMissingReply,
+            _ => RecoveryAction::Keep,
+        };
+        *state = if direct && action != RecoveryAction::Release { RecoveryState::Direct { at: now, relay } } else { RecoveryState::Idle };
+        action
     }
 }
 

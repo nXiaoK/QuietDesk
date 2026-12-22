@@ -40,7 +40,7 @@ public enum RelayPeerPathState: Equatable, Sendable {
 public enum RelayPeerProbeReason: Int, Sendable {
     case notStarted = 1, disabled, waitingForAuthorization, notNegotiated, noCandidates
     case sendFailed, noReply, incomingChecksOnly, noNomination, nominationUnconfirmed
-    case direct, relayFaster, localNetworkBlocked, directLost, videoProbeFailed
+    case direct, relayFaster, localNetworkBlocked, directLost, videoProbeFailed, relayReplyMissing
 }
 
 /// Local, numeric observations for one check round. No addresses, ports,
@@ -427,8 +427,12 @@ public final class RelayPeerAgent {
 
     /// Small authenticated checks can keep succeeding when video fragments do not.
     /// Leave the DTLS session intact and give the node one chance to carry a keyframe.
-    func directMediaFailed(now: TimeInterval) -> [Action] {
-        guard side == 0, case .direct(let since) = phase, selected != nil, recentRelayRTT(now) != nil else { return [] }
+    func directMediaFailed(now: TimeInterval, missingRelayReply: () -> Void = {}) -> [Action] {
+        guard side == 0, case .direct(let since) = phase, selected != nil else { return [] }
+        guard recentRelayRTT(now) != nil else {
+            missingRelayReply()
+            return []
+        }
         var actions = releaseNotice()
         // Negotiate this optional QDP1 extension only after a real video
         // outage. An older peer ignores kind 7 and keeps normal nominations.

@@ -828,7 +828,9 @@ func runRelayPeerPathChecks() {
             try check(network.bothDirect, "Missing direct path")
             try check(network.host.agent.directMediaFailed(now: network.now).isEmpty, "Host overrode the viewer")
             network.dropViewerToHost = true
-            let release = network.viewer.agent.directMediaFailed(now: network.now)
+            var missing = false
+            let release = network.viewer.agent.directMediaFailed(now: network.now) { missing = true }
+            try check(!missing, "A successful relay trial reported a missing probe reply")
             try check(release.count == 4, "Expected both releases, the optional probe offer and a path update")
             network.perform(release, by: network.viewer)
             network.run(for: 0.2)
@@ -897,7 +899,12 @@ func runRelayPeerPathChecks() {
         network.dropNextRelayPackets = 100
         network.directLatency = 0.16
         network.run(for: 9)
-        try check(network.viewer.agent.directMediaFailed(now: network.now).isEmpty, "Tried to recover on a stale relay")
+        var missing = 0
+        let host = network.host.agent.directMediaFailed(now: network.now) { missing += 1 }
+        try check(host.isEmpty && missing == 0, "The host made a viewer-only recovery decision")
+        let release = network.viewer.agent.directMediaFailed(now: network.now) { missing += 1 }
+        try check(release.isEmpty && missing == 1 && RelayPeerProbeReason.relayReplyMissing.rawValue == 16,
+                  "A stale relay must be reported without trying to switch to it")
         try check(network.bothDirect && network.sendVideo(Data([4])), "Expired relay RTT retired a working direct path")
         network.dropNextRelayPackets = 0
         network.run(for: 8)

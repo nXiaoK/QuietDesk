@@ -2644,6 +2644,13 @@ public final class MediaSession: @unchecked Sendable {
             udpPeer?.close("媒体路径保活超时")
         }
         if side == .viewer {
+            let previousDeadline = policy.nextRecoveryAt
+            if udpRelayed, udpVerified, policy.expireIdleRelay(pongAge: pongAge, now: mediaTime) {
+                retireDatagramPath()
+                if let deadline = policy.nextRecoveryAt, deadline != previousDeadline {
+                    trace(.retryScheduled, path: .udp, cause: .policy(.noPong), retry: deadline - mediaTime)
+                }
+            }
             // Do not interrupt a TCP keyframe transaction when the binding arrives late.
             if waitingForDatagramPath, transaction == nil, pendingReliableSwitch == nil,
                retryAt == 0, initialDatagramPathReady?() == true {
@@ -2674,7 +2681,7 @@ public final class MediaSession: @unchecked Sendable {
                         && interruptedRecovery?.expired(now: mediaTime, roundTrip: udpDeliveryRoundTrip,
                                                        progress: receiving ? receiver?.recoveryProgress : nil) == true
                     if blocked || mediaTime - started >= MediaPathPolicy.udpRecoveryBudget {
-                        handleActions(policy.mediaRecoveryTimedOut(now: mediaTime))
+                        handleActions(policy.mediaRecoveryTimedOut(now: mediaTime, interrupted: interruptedRecovery != nil))
                     }
                 }
             }

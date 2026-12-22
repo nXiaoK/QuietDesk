@@ -485,6 +485,41 @@ func runMediaPathPolicyChecks() {
         try check(failed.nextRecoveryAt == 38, "Keyframe failures earned early recovery")
     }
 
+    run("An interrupted relay expires its silent DTLS peer even if media timed out first") {
+        var path = try udp(relayRecovery: true)
+        path.receivedPong(epoch: path.epoch, now: 7)
+        try check(!path.expireIdleRelay(pongAge: 1, now: 7), "An active UDP transaction lost its peer")
+        let fallback = path.mediaRecoveryTimedOut(now: 7.75, interrupted: true)
+        try check(fallback.last == .selectPath(.tcp, epoch: path.epoch, reason: .mediaTimeout)
+                  && path.nextRecoveryAt == 37.75, "Media timeout alone earned a shorter backoff")
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 7.8)
+        try check(!path.expireIdleRelay(pongAge: 0.99, now: 7.99), "A live peer was retired")
+        try check(path.expireIdleRelay(pongAge: 1, now: 8) && path.nextRecoveryAt == 13
+                  && path.activePath == .tcp && path.lastReason == .mediaTimeout, "Silent lease blocked a fresh probe")
+        _ = path.tick(now: 13)
+        guard let probe = path.probeID else { throw CheckFailure("Missing early relay probe") }
+        try check(!path.expireIdleRelay(pongAge: 6, now: 13), "New DTLS handshake was retired")
+        _ = path.probeFailed(id: probe, now: 14)
+        try check(path.nextRecoveryAt == 37.75 && path.recoveryAttempt == 1, "Silent lease consumed the next backoff")
+    }
+
+    run("Only overlapping liveness loss can accelerate an interrupted relay after media timeout") {
+        for (relay, interrupted, failure, silence) in [(true, false, 7.75, 8.0), (true, true, 2.5, 3.0),
+                                                      (true, true, 7.75, 9.5), (false, true, 7.75, 8.0)] {
+            var path = try udp(relayRecovery: relay)
+            _ = path.mediaRecoveryTimedOut(now: failure, interrupted: interrupted)
+            _ = path.expireIdleRelay(pongAge: 1, now: silence)
+            try check(path.nextRecoveryAt == failure + 30, "An unrelated timeout caused an early recheck")
+        }
+        var paused = try udp(relayRecovery: true)
+        _ = paused.mediaRecoveryTimedOut(now: 7.75, interrupted: true)
+        _ = paused.setPaused(true, now: 7.8)
+        try check(!paused.expireIdleRelay(pongAge: 1, now: 8), "Pause retired an idle peer")
+        _ = paused.setPaused(false, now: 8.3)
+        try check(paused.expireIdleRelay(pongAge: 1, now: 9.3) && paused.nextRecoveryAt == 38.25,
+                  "The interruption leaked through a pause")
+    }
+
     run("Relay recovery excludes bursts of delayed answers, stale results and gaps") {
         var evidence = RelayRecoveryEvidence(now: 0)
         for n in 0...3 { evidence.record(sent: 0.2 * Double(n), received: 0.8, full: true) }

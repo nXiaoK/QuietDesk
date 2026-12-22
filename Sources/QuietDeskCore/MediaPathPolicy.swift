@@ -370,6 +370,7 @@ public struct MediaPathPolicy: Sendable {
     private var udpSelectedAt: TimeInterval?
     private var relayRecovery = false
     private var relayCommittedAt: TimeInterval?
+    private var relayInterruptionAt: TimeInterval?
     private var recoveryEvidence: RelayRecoveryEvidence?
     private var regularRecoveryAt: TimeInterval?
     private var trialDuration: TimeInterval = 0
@@ -487,9 +488,21 @@ public struct MediaPathPolicy: Sendable {
         return udpMediaFailed(now: now, abandonAttempt: false)
     }
 
-    mutating func mediaRecoveryTimedOut(now: TimeInterval) -> [MediaPathAction] {
+    package mutating func mediaRecoveryTimedOut(now: TimeInterval, interrupted: Bool) -> [MediaPathAction] {
         guard accept(now), !paused else { return [] }
-        return fallBack(now: now, reason: .mediaTimeout)
+        return fallBack(now: now, reason: .mediaTimeout, interrupted: interrupted)
+    }
+
+    // During TCP playback the host still closes a silent DTLS peer. Discard our
+    // half before the next probe, without touching a handshake already in flight.
+    package mutating func expireIdleRelay(pongAge: TimeInterval, now: TimeInterval) -> Bool {
+        guard pongAge.isFinite, pongAge >= 1, !paused, targetPath == .tcp,
+              phase == .switchingTCP || phase == .tcpTrial || phase == .tcp, accept(now) else { return false }
+        if let failed = relayInterruptionAt, now - failed <= 1 {
+            scheduleEarlyRecovery(now: now, reason: .noPong)
+        }
+        relayInterruptionAt = nil
+        return true
     }
 
     // Called once when delivery of the committed UDP reference chain fails, not for configuration,
@@ -576,6 +589,7 @@ public struct MediaPathPolicy: Sendable {
         udpInterruptions.removeAll()
         if value {
             pausedAt = now
+            relayInterruptionAt = nil
             if let id = probeID {
                 resumeProbeIsInitial = phase == .probingUDP
                 probeID = nil; probeDeadline = nil
@@ -620,6 +634,7 @@ public struct MediaPathPolicy: Sendable {
 
     private mutating func beginProbe(initial: Bool, now: TimeInterval) -> [MediaPathAction] {
         let id = UUID(), timeout: TimeInterval = initial ? initialProbeTimeout : 5
+        relayInterruptionAt = nil
         probeID = id; probeDeadline = now + timeout
         phase = initial ? .probingUDP : .probingRecovery
         resetRecoveryEvidence(now: now)
@@ -640,7 +655,7 @@ public struct MediaPathPolicy: Sendable {
         return [.cancelProbe(id: id)]
     }
 
-    private mutating func fallBack(now: TimeInterval, reason: MediaPathReason) -> [MediaPathAction] {
+    private mutating func fallBack(now: TimeInterval, reason: MediaPathReason, interrupted: Bool = false) -> [MediaPathAction] {
         guard targetPath == .udp else { return [] }
         guard advanceEpoch() else { return [.restartSession(reason: .epochExhausted)] }
         // Only UDP that lasted about five minutes earns a fresh backoff. A route that fails every
@@ -653,13 +668,23 @@ public struct MediaPathPolicy: Sendable {
         lastReason = reason; scheduleRecovery(now: now); resetEvidence()
         // Only a previously committed, sustained relay route earns an earlier
         // background check. Keep the original cooldown after failed keyframes.
-        if let committed = relayCommittedAt, now - committed >= 5, reason == .noPong || reason == .networkDegraded {
-            regularRecoveryAt = nextRecoveryAt
-            let delays: [TimeInterval] = reason == .noPong ? [5, 10, 20, 30] : [15, 30, 60, 120]
-            nextRecoveryAt = now + delays[recoveryAttempt - 1]
+        if let committed = relayCommittedAt, now - committed >= 5 {
+            if reason == .noPong || reason == .networkDegraded {
+                scheduleEarlyRecovery(now: now, reason: reason)
+            } else if interrupted, activePath == .udp {
+                // The reference chain can time out before the one-second pong deadline.
+                // Keep the normal cooldown unless this interruption also loses liveness.
+                relayInterruptionAt = now
+            }
         }
         relayCommittedAt = nil
         return [.selectPath(.tcp, epoch: epoch, reason: reason)]
+    }
+
+    private mutating func scheduleEarlyRecovery(now: TimeInterval, reason: MediaPathReason) {
+        let delays: [TimeInterval] = reason == .noPong ? [5, 10, 20, 30] : [15, 30, 60, 120]
+        regularRecoveryAt = nextRecoveryAt
+        nextRecoveryAt = now + delays[recoveryAttempt - 1]
     }
 
     private mutating func advanceEpoch() -> Bool {

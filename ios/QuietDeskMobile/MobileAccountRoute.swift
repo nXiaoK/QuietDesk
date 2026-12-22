@@ -29,6 +29,13 @@ public final class MobileAccountRoute: @unchecked Sendable {
         let record: @MainActor (Observation) -> Void
 
         enum Observation { case connected, roundTrip(Double), failed }
+
+        // Only same-account desktop selections can opt a platform lease into peer assist.
+        // An older route plan can omit UDP support, leaving discovery to the authenticated node.
+        func relayAssist(_ preference: RelayPeerAssistMode, viewerUDP: Bool, routeUDP: Bool?) -> RelayPeerAssistMode {
+            guard proxyScope == nil, viewerUDP, routeUDP != false else { return .off }
+            return preference
+        }
     }
     private let lineID: String?
     private let release: @Sendable () -> Void

@@ -16,10 +16,28 @@ struct MobileAccountChecks {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkRelaySwitch()
+        try checkDesktopRelayAssist()
         try await checkAccountFileRequest()
         try checkHistory()
         try await checkDownloads(in: root)
         try checkAccountAliases(in: root)
+    }
+
+    private static func checkDesktopRelayAssist() throws {
+        for scope: OutboundProxyRouting.Scope? in [nil, .relay, .direct] {
+            let desktop = MobileAccountRoute.DesktopSelection(reason: .accountPlan, proxyScope: scope,
+                                                              refreshCredential: nil, record: { _ in })
+            for mode in RelayPeerAssistMode.allCases {
+                for allowed: Bool? in [nil, true, false] {
+                    for enabled in [false, true] {
+                        let expected = scope == nil && enabled && allowed != false ? mode : .off
+                        try require(desktop.relayAssist(mode, viewerUDP: enabled, routeUDP: allowed) == expected,
+                                    "Platform desktop assist ignored the proxy, viewer, node or peer-assist policy")
+                    }
+                }
+            }
+        }
+        print("PASS same-account desktop relay assist respects TCP-only, proxy, node and legacy plans")
     }
 
     private static func checkHistory() throws {

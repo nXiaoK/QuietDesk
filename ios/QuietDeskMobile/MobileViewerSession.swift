@@ -1584,6 +1584,12 @@ public final class MobileViewerSession: ObservableObject {
                 self.sessionPairingKey = route.credential.pairingKey
                 self.relayBridge = route.relayBridge
                 self.usingRelayTransport = route.relayBridge != nil
+                // Configure the bridge before the first DTLS packet opens its UDP lease, including
+                // after credential refresh, route fallback and an explicit platform node switch.
+                if let desktop = route.desktop {
+                    route.relayBridge?.setPeerAssistMode(desktop.relayAssist(target.relayPeerAssist,
+                        viewerUDP: target.udpEnabled, routeUDP: route.udpEnabled))
+                }
                 route.relayBridge?.onPeerPath = { [weak self] state in
                     Task { @MainActor [weak self] in
                         guard let self, self.attemptGeneration == generation else { return }

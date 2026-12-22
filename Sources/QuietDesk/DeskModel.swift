@@ -6476,6 +6476,7 @@ final class DeskModel: ObservableObject, Identifiable {
             catch { peer?.close(error.localizedDescription) }
         }
         media.onPathDiagnostic = { [weak self, weak viewer, relayed = viewer.usesRelayControl, dialBack = dialBackLink != nil] event in
+            export?.recordMediaPath(event)
             DiagnosticLog.shared.recordMediaPath(event, role: .viewer, relayControl: relayed)
             guard let path = event.committedPath else { return }
             DispatchQueue.main.async {
@@ -6606,7 +6607,10 @@ final class DeskModel: ObservableObject, Identifiable {
         // A new lease starts on the relay even if its predecessor had confirmed a punched path.
         setPeerPathDiagnostic(nil)
         setPeerPath(.relay, role: .viewer)
-        bridge.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .viewer) }
+        bridge.onPeerProbe = { [export = connectionDiagnostics?.anonymousExport] probe in
+            export?.recordPeerProbe(probe)
+            DiagnosticLog.shared.recordPeerProbe(probe, role: .viewer)
+        }
         bridge.onPeerPath = { [weak self, weak viewer, weak bridge] state in
             DispatchQueue.main.async {
                 guard let self, let viewer, let bridge, self.viewerSession === viewer,

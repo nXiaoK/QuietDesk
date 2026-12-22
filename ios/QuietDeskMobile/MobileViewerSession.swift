@@ -2209,6 +2209,7 @@ public final class MobileViewerSession: ObservableObject {
                             activeRelayBridge?.receiveDirectPeerCandidates(datagramID: id, candidates: cands)
                         }
                     }
+                    media.onPathDiagnostic = { [report = diagnosticExport] in report?.recordMediaPath($0) }
                     media.onDiagnosticVideoPath = { [weak self, weak media] path in
                         guard case .committed = path else { return }
                         DispatchQueue.main.async {
@@ -2780,6 +2781,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func bindRelayPath(_ bridge: RelayViewerBridge, generation: UInt64) {
+        bridge.onPeerProbe = { [report = diagnosticExport] in report?.recordPeerProbe($0) }
         bridge.onPeerPath = { [weak self, weak bridge] state in
             DispatchQueue.main.async {
                 guard let self, let bridge, self.relayBridge === bridge, self.attemptGeneration == generation else { return }

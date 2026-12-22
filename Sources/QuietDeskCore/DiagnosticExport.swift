@@ -24,6 +24,23 @@ public struct DiagnosticExport: Encodable, Sendable {
         }
     }
 
+    /// Last few local observations, in milliseconds since the recording began.
+    /// Both projections have an explicit allowlist of bounded numeric fields.
+    public struct MediaTransition: Encodable, Sendable {
+        let atMs, connectionID, phase, path: Int
+        let epoch: UInt32?
+        let cause, failure, retryMs, pongAgeMs, videoAgeMs, decodeAgeMs, feedbackAgeMs: Int?
+        let repairAgeMs, expiredAgeMs, lossPermille: Int?
+        let relayedUDP, directPeer, incompleteRepair: Bool
+    }
+    public struct PeerObservation: Encodable, Sendable {
+        let atMs, reason: Int
+        let peerTrace: Int?
+        let statusOnly: Bool
+        let targets, targetsIPv6, checksSent, checksReceived, directReplies, relayReplies: Int
+        let nomination: Bool
+    }
+
     public let schemaVersion = 1
     public let platform: Platform
     public let environment: Environment
@@ -42,6 +59,8 @@ public struct DiagnosticExport: Encodable, Sendable {
     public var liveSettings: Bool?
     public var remoteAudio: Bool?
     public var stages: [Stage] = []
+    public fileprivate(set) var mediaTransitions: [MediaTransition]?
+    public fileprivate(set) var peerObservations: [PeerObservation]?
     public enum GPUUtilization: String, Encodable, Sendable { case unknown }
     public let gpuUtilization = GPUUtilization.unknown
 
@@ -106,6 +125,28 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
             $0.controlRoute = route.control
             $0.mediaRoute = route.media
             $0.routeSelectionReason = route.selectionReason
+        }
+    }
+
+    public func recordMediaPath(_ event: MediaPathDiagnostic) {
+        update { report in
+            let entry = DiagnosticExport.MediaTransition(atMs: Int(elapsedMilliseconds), connectionID: event.connectionID,
+                phase: event.phase.rawValue, path: event.pathCode, epoch: event.epoch,
+                cause: event.cause?.diagnosticCode, failure: event.failure?.rawValue, retryMs: event.retryMilliseconds,
+                pongAgeMs: event.pongAge, videoAgeMs: event.videoAge, decodeAgeMs: event.decodeAge, feedbackAgeMs: event.feedbackAge,
+                repairAgeMs: event.repairAge, expiredAgeMs: event.expiredAge, lossPermille: event.lossPermille,
+                relayedUDP: event.relayedUDP, directPeer: event.directPeer, incompleteRepair: event.incompleteRepair)
+            report.mediaTransitions = Array((report.mediaTransitions ?? []).suffix(11)) + [entry]
+        }
+    }
+
+    public func recordPeerProbe(_ probe: RelayPeerProbeSummary) {
+        update { report in
+            let entry = DiagnosticExport.PeerObservation(atMs: Int(elapsedMilliseconds), reason: probe.reason.rawValue,
+                peerTrace: probe.peerTrace, statusOnly: probe.statusOnly, targets: probe.targets, targetsIPv6: probe.targetsIPv6,
+                checksSent: probe.checksSent, checksReceived: probe.checksReceived, directReplies: probe.directReplies,
+                relayReplies: probe.relayReplies, nomination: probe.nomination)
+            report.peerObservations = Array((report.peerObservations ?? []).suffix(5)) + [entry]
         }
     }
 

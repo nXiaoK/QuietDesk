@@ -53,6 +53,8 @@ struct MediaProgress {
 }
 
 public extension MediaPathDiagnostic {
+    var pathCode: Int { path == .udp ? 1 : path == .tcp ? 2 : 3 }
+
     var committedPath: MediaSession.DiagnosticVideoPath? {
         guard phase == .committed || phase == .outerChanged else { return nil }
         return .committed(path, relayedUDP: relayedUDP)

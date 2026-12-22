@@ -169,7 +169,7 @@ final class DiagnosticLog: @unchecked Sendable {
     func recordMediaPath(_ observation: MediaPathDiagnostic, role: Role, relayControl: Bool) {
         var values: [Field: Int] = [
             .relayControl: relayControl ? 1 : 0, .transition: observation.phase.rawValue,
-            .videoPath: observation.path == .udp ? 1 : observation.path == .tcp ? 2 : 3,
+            .videoPath: observation.pathCode,
             .incompleteRepair: observation.incompleteRepair ? 1 : 0,
             .settledFragments: observation.settledFragments, .lostFragments: observation.lostFragments
         ]

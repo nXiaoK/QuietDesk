@@ -2,7 +2,7 @@ import CoreMedia
 import Foundation
 import Network
 import os
-import QuietDeskCore
+@testable import QuietDeskCore
 
 private enum CheckError: Error { case missingFrame, timedOut, invalidExport }
 
@@ -49,6 +49,27 @@ struct DiagnosticExportChecks {
         recorder.route(DiagnosticRoute(control: .direct, media: .directTCP))
         let reconnected = DiagnosticExportRecorder.snapshot(platform: .macOS)
         try verify(reconnected, expected: ["state", "controlRoute", "mediaRoute"])
+        let sessionID = UUID()
+        let connection = MediaPathDiagnostic.connectionID(for: sessionID)
+        let agent = try RelayPeerAgent(side: 0, leaseID: Data(repeating: 5, count: 16),
+                                       secret: Data(repeating: 6, count: 32), mode: .automatic)
+        _ = agent.updateCandidates([RelayCandidate(kind: .srflx, address: "192.0.2.89", port: 41234)], now: 0)
+        _ = agent.tick(now: 6)
+        guard let probe = agent.lastProbeSummary else { throw CheckError.invalidExport }
+        for index in 1...20 {
+            recorder.recordPeerProbe(probe)
+            recorder.recordMediaPath(.init(connectionID: connection, phase: .requested, epoch: UInt32(index), path: .tcp,
+                relayedUDP: false, directPeer: false, samePath: false, cause: .policy(.noPong), failure: nil,
+                retryMilliseconds: 5000, retryAttempt: 1, pongAge: 1015, videoAge: 1008, decodeAge: 1007, feedbackAge: nil,
+                repairAge: nil, expiredAge: nil, incompleteRepair: false, settledFragments: 8, lostFragments: 1, lossPermille: nil))
+        }
+        let bounded = DiagnosticExportRecorder.snapshot(platform: .macOS)
+        let text = String(decoding: try bounded.json(), as: UTF8.self).lowercased()
+        guard bounded.mediaTransitions?.count == 12, bounded.peerObservations?.count == 6,
+              bounded.mediaTransitions?.first?.epoch == 9, bounded.mediaTransitions?.last?.cause == 14,
+              bounded.peerObservations?.last?.reason == RelayPeerProbeReason.noReply.rawValue,
+              !text.contains(sessionID.uuidString.lowercased()), !text.contains("192.0.2.89"), !text.contains("port\""),
+              !text.contains("devicename"), !text.contains("sessionid"), text.utf8.count < 12_288 else { throw CheckError.invalidExport }
         let packet = try makePacket()
         let key = try PairingKey.generate()
         var measured = 0

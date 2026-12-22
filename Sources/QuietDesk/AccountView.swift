@@ -263,7 +263,7 @@ struct AccountView: View {
             }.disabled(model.busy)
         }.accountCard()
 
-        if let preference = AccountTelemetry(state) {
+        ForEach(AccountTelemetry.available(state), id: \.kind) { preference in
             AccountTelemetryToggle(preference, canEnable: { !host.hasInboundController }) { reviewed, enabled in
                 model.updateTelemetry(reviewed, enabled: enabled, canEnable: { !host.hasInboundController })
             }

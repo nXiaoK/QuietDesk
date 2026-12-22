@@ -504,7 +504,7 @@ final class AccountModel: ObservableObject {
 
     func updateTelemetry(_ reviewed: AccountTelemetry, enabled: Bool, canEnable: @escaping () -> Bool) {
         perform { owner in
-            guard reviewed == AccountTelemetry(owner.snapshot), !enabled || canEnable() else {
+            guard reviewed == AccountTelemetry(owner.snapshot, kind: reviewed.kind), !enabled || canEnable() else {
                 throw DeskError.invalid("账号或本机控制状态已变化")
             }
             try await reviewed.setEnabled(enabled, through: owner.bridge)

@@ -206,13 +206,15 @@ final class SessionDataChannel: @unchecked Sendable {
         lock.withLock { (channelTraffic, legacyBytes, frames, settledFragments, lostFragments) }
     }
     @discardableResult
-    func recordFrame() -> Bool {
-        lock.withLock {
-            guard valid else { return false }
+    func recordFrame(onFirst: (() -> Void)? = nil) -> Bool {
+        let count = lock.withLock {
+            guard valid else { return 0 }
             frames += 1
             if frames == 1 { firstFrameAt = firstFrameClock?() }
-            return true
+            return frames
         }
+        if count == 1 { onFirst?() }
+        return count > 0
     }
     func mediaFrameReceived(_ header: MediaFrameHeader) {
         lock.withLock {

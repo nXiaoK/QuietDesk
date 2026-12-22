@@ -71,6 +71,8 @@ private struct AccountTelemetryChecks {
                 fatalError("mismatched telemetry acknowledgement")
             } catch {}
         }
+        precondition(ConnectionReportRecorder.Reason.classify(AccountKernelError(code: "not_allowed", message: "private")) == .permission)
+        precondition(ConnectionReportRecorder.Reason.classify(URLError(.timedOut)) == .timeout)
         let sink = ReportSink()
         for state in try [snapshot(marker), snapshot(nil, reports: "bad"), snapshot(marker, support: nil, reports: marker),
                           snapshot(nil, phase: .loggedOut, reports: marker)] {

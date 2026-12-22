@@ -192,6 +192,17 @@ private struct SessionDataChannelChecks {
                         "Late binding changed the default transport or sent data after invalidation")
         }
 
+        run("Report exactly one first frame even after polling and invalidation") {
+            let channel = SessionDataChannel(send: { _ in }, onFreshFrame: { _ in })
+            var calls = 0
+            channel.recordFrame { calls += 1 }
+            _ = channel.takeMetrics()
+            channel.recordFrame { calls += 1 }
+            channel.invalidate()
+            channel.recordFrame { calls += 1 }
+            try require(calls == 1, "Duplicate first frame after polling or channel close")
+        }
+
         run("Candidate decode metrics do not complete the fresh-frame token before media commit") {
             let fresh = ChannelBox<[UUID]>([]), sent = ChannelBox<[Message]>([])
             let channel = SessionDataChannel(send: { message in sent.update { $0.append(message) } },

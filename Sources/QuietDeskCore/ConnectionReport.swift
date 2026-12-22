@@ -7,6 +7,21 @@ public final class ConnectionReportRecorder: @unchecked Sendable {
     public enum Entry: String, Encodable, Sendable { case account, id, manual, lan, relay, invite, assist, incoming, browser }
     public enum Reason: String, Encodable, Sendable {
         case local, remote, network, timeout, unavailable, auth, permission, busy, media, unknown
+
+        public static func classify(_ error: Error) -> Self {
+            if let error = error as? AccountKernelError {
+                switch error.code {
+                case "invalid_credentials", "id_code_required", "token_invalid": return .auth
+                case "denied", "not_allowed", "device_revoked", "account_disabled": return .permission
+                case "no_route", "line_unavailable", "target_unavailable": return .unavailable
+                case "capacity", "rate_limited": return .busy
+                case "expired": return .timeout
+                default: return .unknown
+                }
+            }
+            if let error = error as? URLError { return error.code == .timedOut ? .timeout : .network }
+            return .unknown
+        }
     }
 
     private struct Report: Encodable, Sendable {

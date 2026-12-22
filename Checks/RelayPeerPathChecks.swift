@@ -278,15 +278,18 @@ func runRelayPeerPathChecks() {
         let bindings = RelayHostDatagramBindings(queue: queue)
         let first = UUID(), second = UUID()
         var deliveries: [Data] = []
+        var observed: [Int] = []
+        let probe = RelayPeerProbeSummary()
         try queue.sync {
-            bindings.record(first, port: 51000) { deliveries.append($0) }
-            guard let stale = bindings.binding(for: 51000) else { throw CheckFailure("Missing original binding") }
+            bindings.record(first, port: 51000, observe: { $0?(probe) }) { deliveries.append($0) }
+            guard let stale = bindings.binding(for: 51000, onProbe: { _ in observed.append(1) }) else { throw CheckFailure("Missing original binding") }
             stale(Data([1]))
             bindings.remove(first)
-            bindings.record(second, port: 51000) { deliveries.append($0) }
-            bindings.binding(for: 51000)?(Data([2]))
+            bindings.record(second, port: 51000, observe: { $0?(probe) }) { deliveries.append($0) }
+            bindings.binding(for: 51000, onProbe: { _ in observed.append(2) })?(Data([2]))
         }
         queue.sync {}
+        try check(observed == [2], "Connection diagnostics crossed a lease replacement")
         try check(deliveries == [Data([2])], "Authentication crossed a lease replacement on the same port")
     }
     run("Assisted relay messages stay optional, bounded and limited to literal addresses") {

@@ -8,9 +8,11 @@ public enum RelayRegistrationStatus {
 // A binding is captured when a DTLS peer is admitted. Only the registration queue
 // mutates leases, so its queued authentication cannot race a removal or port reuse.
 final class RelayHostDatagramBindings {
+    typealias Probe = (RelayPeerProbeSummary) -> Void
     private struct Lease {
         let port: UInt16
         let activate: (Data) -> Void
+        let observe: ((Probe?) -> Void)?
         let attach: ((RelayMediaLink) -> Void)?
         let configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)?
     }
@@ -23,8 +25,8 @@ final class RelayHostDatagramBindings {
 
     func record(_ lease: UUID, port: UInt16, attach: ((RelayMediaLink) -> Void)? = nil,
                 configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)? = nil,
-                activate: @escaping (Data) -> Void) {
-        lock.withLock { leases[lease] = Lease(port: port, activate: activate, attach: attach, configureControl: configureControl) }
+                observe: ((Probe?) -> Void)? = nil, activate: @escaping (Data) -> Void) {
+        lock.withLock { leases[lease] = Lease(port: port, activate: activate, observe: observe, attach: attach, configureControl: configureControl) }
     }
 
     func remove(_ lease: UUID) { _ = lock.withLock { leases.removeValue(forKey: lease) } }
@@ -35,10 +37,13 @@ final class RelayHostDatagramBindings {
         withLease(lease, port: link.bridgePort) { $0.attach?(link) }
     }
 
-    func binding(for port: UInt16) -> ((Data) -> Void)? {
+    func binding(for port: UInt16, onProbe: Probe? = nil) -> ((Data) -> Void)? {
         guard let lease = leaseID(for: port) else { return nil }
         return { [weak self] secret in
-            self?.withLease(lease, port: port) { $0.activate(secret) }
+            self?.withLease(lease, port: port) {
+                $0.observe?(onProbe)
+                $0.activate(secret)
+            }
         }
     }
 
@@ -167,8 +172,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
         datagramBindings.attach(link)
     }
 
-    public func datagramBinding(for endpoint: NWEndpoint) -> ((Data) -> Void)? {
-        Self.loopbackPort(of: endpoint).flatMap { datagramBindings.binding(for: $0) }
+    public func datagramBinding(for endpoint: NWEndpoint, onProbe: ((RelayPeerProbeSummary) -> Void)? = nil) -> ((Data) -> Void)? {
+        Self.loopbackPort(of: endpoint).flatMap { datagramBindings.binding(for: $0, onProbe: onProbe) }
     }
 
     public func setPeerControlSupported(_ supported: Bool, for endpoint: NWEndpoint,
@@ -370,6 +375,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
                             (route.onDirectCandidates ?? self.onDirectCandidates)?(id, candidates)
                         }
                         route.pipe.onProbeSummary = { [weak self, weak route] summary in
+                            // A registration can carry several desktops. Only the
+                            // authenticated DTLS lease identifies this session.
+                            route?.onProbe?(summary)
                             guard let self, let route, self.peerPathRoute === route else { return }
                             self.onPeerProbe?(summary)
                         }
@@ -392,7 +400,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                                 self.selectPeerPathRoute(route)
                                 route.onDirectCandidates = callback
                                 route.pipe.setPeerControlSupported(supported)
-                            }) { [weak self, weak route] secret in
+                            }, observe: { [weak route] in route?.onProbe = $0 }) { [weak self, weak route] secret in
                                 guard let self, let route else { return }
                                 self.selectPeerPathRoute(route)
                                 route.pipe.enableAssist(secret: secret)
@@ -496,6 +504,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
 private final class HostDatagramRoute {
     var onClose: (() -> Void)?
     var onLocalReady: ((UInt16) -> Void)?
+    var onProbe: ((RelayPeerProbeSummary) -> Void)?
     var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     let pipe: RelayAssistedPipe
     private let local: NWConnection

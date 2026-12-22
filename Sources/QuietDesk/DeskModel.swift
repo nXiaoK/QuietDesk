@@ -990,6 +990,7 @@ final class DeskModel: ObservableObject, Identifiable {
     var hasActivePeerConnection: Bool { mode == .host ? hasIncomingControlConnection : peer != nil }
     private var dataChannel: SessionDataChannel?
     private var pending: [UUID: Peer] = [:]
+    private var pendingHostReports: [UUID: ConnectionReportRecorder] = [:]
     private var hostSession = HostSession()
     lazy var applicationSharing: MacApplicationSharing = {
         let sharing = MacApplicationSharing()
@@ -1992,6 +1993,10 @@ final class DeskModel: ObservableObject, Identifiable {
             values[.qualityCause] = cause == .encoder ? 3 : 4
             if let milliseconds, milliseconds.isFinite { values[.computeMicroseconds] = Int(min(60_000, milliseconds) * 1_000) }
         case nil: break
+        }
+        if succeeded {
+            hostSession.connectionReport?.video(state.settings, width: state.width, height: state.height, codec: activeVideoCodec)
+            connectionDiagnostics?.anonymousExport?.update(settings: state.settings) { $0.codec = activeVideoCodec }
         }
         DiagnosticLog.shared.record(.streamConfigured, role: diagnosticRole, state: succeeded ? .ready : .failed, values: values)
     }
@@ -3382,6 +3387,8 @@ final class DeskModel: ObservableObject, Identifiable {
         portMappings.shutdownHost()
         for candidate in pending.values { candidate.close() }
         pending.removeAll()
+        for report in pendingHostReports.values { report.finish(.local) }
+        pendingHostReports.removeAll()
         configuredRelays.stop()
         relayHostStatus = relayEnabled ? "中继共享已停止" : "中继已关闭"
     }
@@ -3997,7 +4004,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let root = self, root.pending[id] === candidate, !activeInputGate.snapshot().closed,
                       root.generation == token, root.active, root.hostingRequested,
                       access.permitsOrganization(identity.account?.mode == .organization) else { candidate.close("桌面共享尚未开启"); return }
+                // Do not count media, file or port-mapping subchannels as new desktops.
+                let entry: ConnectionReportRecorder.Entry = identity.account?.session != nil ? .id
+                    : (identity.account == nil ? .incoming : .account)
+                root.pendingHostReports[id] = ConnectionReportRecorder(root.services.account.snapshot,
+                    through: root.services.account.bridge, role: .host, entry: entry)
                 guard !root.hostRestartingForUpdate, root.canAdmitDesktop() else {
+                    root.pendingHostReports.removeValue(forKey: id)?.finish(.busy)
                     candidate.close("当前无法加入共享，或已达到连接上限", retryable: root.presentationRoom == nil)
                     return
                 }
@@ -4140,6 +4153,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 DiagnosticLog.shared.record(.connectionReady, role: .host, state: .ready,
                     values: relayed ? [.relayControl: 1] : ackStretchingDisabled.map { [.tcpAckStretchingDisabled: $0 ? 1 : 0] } ?? [:])
                 root.pending.removeValue(forKey: id)
+                host.connectionReport = root.pendingHostReports.removeValue(forKey: id)
                 owner.hostSession = host
                 root.refreshInboundClipboard()
                 root.publishInboundSessions()
@@ -4163,8 +4177,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     history.reportCountingError(error.localizedDescription)
                 }
                 owner.status = "正在准备连接画面…"
+                let reportControl: DiagnosticRoute.Control = relayed ? .relay : (loopback && !dialledBack ? .tailnet : .direct)
                 if screenWall {
-                    owner.startScreenWallCapture(host, candidate: candidate, channel: channel, relayID: relayRegistration?.deviceID)
+                    owner.startScreenWallCapture(host, candidate: candidate, channel: channel, relayID: relayRegistration?.deviceID,
+                                                 reportControl: reportControl)
                     return
                 }
                 let toolBinding = SessionPermissionBinding(
@@ -4428,9 +4444,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.onRelayMediaLink = { link in
                             for registration in relayRegistrations { registration.attachMediaLink(link) }
                         }
+                        let report = host.connectionReport
                         media.hostDatagramBinding = { endpoint in
                             for registration in relayRegistrations {
-                                if let binding = registration.datagramBinding(for: endpoint) { return binding }
+                                if let binding = registration.datagramBinding(for: endpoint, onProbe: report?.recordPeerProbe) { return binding }
                             }
                             return nil
                         }
@@ -4545,8 +4562,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             media?.recordComputeTiming(encodeMilliseconds: seconds * 1000)
                         }
                         media.onBytes = { channel.recordBytes($0) }
-                        media.onFrameSent = { channel.recordFrame() }
+                        media.onFrameSent = { channel.recordFrame(onFirst: report?.firstFrame) }
                         media.onPathDiagnostic = { [weak self, weak host, relayed = host.usesRelayControl] event in
+                            report?.recordMediaPath(event)
                             DiagnosticLog.shared.recordMediaPath(event, role: .host, relayControl: relayed)
                             guard let path = event.committedPath else { return }
                             DispatchQueue.main.async {
@@ -4609,6 +4627,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         host.extensions.beginHost(advertised: hello.advertised,
                             limitingTo: LoginWindowHost.active ? LoginWindowHost.capabilities : host.applications.allowedCapabilities)
                         candidate.send(hello.message)
+                        report?.connected(hello: announcement, control: reportControl, peerPlatform: host.accountConnection?.peer.platform)
                         self.hostRoot.publishInboundSessions()
                         candidate.setVideoPacing(VideoSendPacing(settings: settings))
                         // A legacy viewer may never subscribe. Its first validated frame acknowledgement
@@ -4848,12 +4867,13 @@ final class DeskModel: ObservableObject, Identifiable {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.pending.removeValue(forKey: id)
+                self.pendingHostReports.removeValue(forKey: id)?.finish(candidate?.closeIsRetryable == true ? .network : .permission)
                 self.finishConnectionApproval(id: id, allowed: false)
                 self.finishPresentationApproval(id, allow: false)
                 self.finishAccountApproval(id: id, allowed: false)
                 if let candidate, self.generation == token, let owner = self.inboundOwner(for: candidate, id: id) {
                     owner.recordDisconnect(reason)
-                    owner.clearSession()
+                    owner.clearSession(reportReason: candidate.closeIsRetryable ? .network : .remote)
                     owner.status = owner.active ? "等待重新连接 · \(reason)" : "共享已停止"
                 }
             }
@@ -4862,7 +4882,8 @@ final class DeskModel: ObservableObject, Identifiable {
         candidate.start()
     }
 
-    private func startScreenWallCapture(_ host: HostSession, candidate: Peer, channel: SessionDataChannel, relayID: UUID?) {
+    private func startScreenWallCapture(_ host: HostSession, candidate: Peer, channel: SessionDataChannel,
+                                        relayID: UUID?, reportControl: DiagnosticRoute.Control) {
         host.prepareCapture(after: hostRoot.effectsCleanupTask, and: hostRoot.hostCaptureCleanup) { [weak self, weak candidate] host in
             guard let self, let candidate else { return }
             do {
@@ -4904,6 +4925,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 try await streamer.start(plan)
                 guard self.hostSession === host else { return }
                 self.connected = true
+                host.connectionReport?.connected(hello: hello, control: reportControl, peerPlatform: host.accountConnection?.peer.platform)
                 self.status = "正在共享屏幕墙 · 仅观看"
             } catch { candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .captureUnavailable) }
         }
@@ -5757,11 +5779,14 @@ final class DeskModel: ObservableObject, Identifiable {
         let target = launch.target
         let preferenceID: UUID?
         let accountPreference: AccountVideoPreference?
+        let entry: ConnectionReportRecorder.Entry
         switch launch.destination {
         case .legacy(let legacy):
+            entry = legacy.relay == nil ? .manual : .relay
             preferenceID = legacy.recordID
             accountPreference = nil
         case .account(let account):
+            entry = account.discoversByID ? .id : .account
             preferenceID = account.recordID
             accountPreference = screenWallViewer || screenWallTile != nil
                 ? nil : account.videoPreferenceKey.flatMap { AccountVideoPreferenceStore.load(forKey: $0) }
@@ -5795,7 +5820,9 @@ final class DeskModel: ObservableObject, Identifiable {
         savedTarget = false
         retryBackoff.reset()
         generation = UUID()
-        connectionDiagnostics = ViewerConnectionDiagnostics(anonymousExport: .begin(platform: .macOS))
+        let upload = launch.benchmarkKind == nil ? ConnectionReportRecorder(services.account.snapshot,
+            through: services.account.bridge, role: .viewer, entry: entry) : nil
+        connectionDiagnostics = ViewerConnectionDiagnostics(anonymousExport: .begin(platform: .macOS, upload: upload))
         beginMetrics()
         switch launch.destination {
         case .legacy(let target):
@@ -5905,7 +5932,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 let message = "无法连接「\(requested.name)」：\(error.localizedDescription)"
-                stop(reason: message)
+                stop(reason: message, reportReason: .classify(error))
                 connectionError = message
                 status = message
                 if (error as? AccountKernelError)?.code == "id_code_required" { idCodeRequested?(requested.nid) }
@@ -7368,6 +7395,7 @@ final class DeskModel: ObservableObject, Identifiable {
             history.requestFlush()
             let relayError = relayBridge?.failedBeforeDesktopStream == true ? relayBridge?.lastFailure : nil
             let retryable = (relayError as? RelayServiceError)?.retryable ?? (relayError as? RelayTransportError)?.retryable ?? (relayError as? OutboundProxy.Failure)?.retryable ?? (candidate?.closeIsRetryable == true)
+            let reportReason: ConnectionReportRecorder.Reason = retryable ? .network : .unknown
             let mayTryAlternate = candidate?.closeAllowsAlternateRoute == true
             DispatchQueue.main.async {
                 guard let self, let candidate, self.peer === candidate else { return }
@@ -7381,13 +7409,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else { originalReason }
                 if let tile = self.screenWallTile {
                     tile.invalidateImage()
-                    self.stop(reason: reason)
+                    self.stop(reason: reason, reportReason: reportReason)
                     self.connectionError = reason
                     return
                 }
                 if self.viewerApplications.scoped {
                     self.recordDisconnect(reason)
-                    self.stop(reason: reason)
+                    self.stop(reason: reason, reportReason: reportReason)
                     self.connectionError = reason
                     return
                 }
@@ -7423,7 +7451,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         self.scheduleReconnect(update.status)
                     } else {
                         self.recordDisconnect(reason)
-                        self.stop(reason: reason)
+                        self.stop(reason: reason, reportReason: reportReason)
                         self.status = reason
                         self.connectionError = reason
                     }
@@ -7432,7 +7460,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.recordDisconnect(reason)
                 let wasConnected = self.connected
                 if self.viewerInPresentation {
-                    self.stop(reason: reason)
+                    self.stop(reason: reason, reportReason: reportReason)
                     self.status = reason
                     self.connectionError = reason
                     return
@@ -7465,7 +7493,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     } else if retryable && self.effectiveAutoReconnect {
                         self.scheduleReconnect(reason)
                     } else {
-                        self.stop(reason: reason)
+                        self.stop(reason: reason, reportReason: reportReason)
                         self.status = reason
                         self.connectionError = reason
                     }
@@ -7493,7 +7521,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     self.scheduleReconnect(reason)
                 } else {
-                    self.stop(reason: reason)
+                    self.stop(reason: reason, reportReason: reportReason)
                     self.status = reason
                     self.connectionError = reason
                 }
@@ -7731,7 +7759,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard let launch = prepareSavedRouteLaunch(record, viaRelayNode: nodeAddress) else { return }
         if active || working || reconnecting {
             guard sessionTargetIdentity.recordID == record.id else { return }
-            stop(reason: "已切换连接线路", exitFullScreen: false)
+            stop(reason: "已切换连接线路", exitFullScreen: false, reportReason: .local)
         }
         startLaunchedSession(launch)
     }
@@ -8655,7 +8683,7 @@ final class DeskModel: ObservableObject, Identifiable {
             // Invalidate this attempt before the transport's EOF/failure or a relay fallback can retry it.
             let reason = notification.endReason
             recordDisconnect(reason)
-            stop(reason: reason)
+            stop(reason: reason, reportReason: .remote)
             status = reason
             connectionError = reason
         case .cursorControl:
@@ -12056,11 +12084,13 @@ final class DeskModel: ObservableObject, Identifiable {
         if let metricsTimer { RunLoop.main.add(metricsTimer, forMode: .common) }
     }
 
-    private func clearSession() {
+    private func clearSession(reportReason: ConnectionReportRecorder.Reason = .local) {
         relaySelectionTask?.cancel()
         relaySelectionTask = nil
         screenWallTile?.invalidateImage()
         let oldHost = hostSession
+        oldHost.connectionReport?.finish(reportReason, traffic: oldHost.peer?.trafficMeter.snapshot().totals)
+        oldHost.connectionReport = nil
         let root = hostRoot
         let inboundID = oldHost.connectionID
         let oldEffectsState = oldHost.effects?.state
@@ -12394,8 +12424,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    func stop(reason: String? = nil, exitFullScreen: Bool = true) {
-        if let hostParent { hostParent.stop(reason: reason, exitFullScreen: exitFullScreen); return }
+    func stop(reason: String? = nil, exitFullScreen: Bool = true, reportReason: ConnectionReportRecorder.Reason? = nil) {
+        if let hostParent { hostParent.stop(reason: reason, exitFullScreen: exitFullScreen, reportReason: reportReason); return }
         if let pending = pendingPresentationApproval { finishPresentationApproval(pending.id, allow: false) }
         endOtherInboundSessions(reason: reason ?? (presentationRoom == nil ? "共享已停止" : "演示已结束"))
         if presentationRoom != nil {
@@ -12417,6 +12447,8 @@ final class DeskModel: ObservableObject, Identifiable {
             else { name = "远端 Mac" }
             let end = reason ?? (reconnecting ? "已停止重连" : connected ? "已主动断开连接" : "已取消连接")
             report = diagnostics.finish(remoteName: name, endpointLabel: target?.trafficEndpoint.label ?? "", reason: end)
+            diagnostics.anonymousExport?.finishReporting(reportReason ?? (reason == nil ? .local : .unknown),
+                traffic: report.map { TrafficTotals(sentBytes: $0.traffic.totalSentBytes, receivedBytes: $0.traffic.totalReceivedBytes) })
             accountAttempt?.finishedTraffic = report?.traffic
             connectionDiagnostics = nil
         } else { report = nil }

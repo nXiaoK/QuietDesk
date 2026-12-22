@@ -2,6 +2,7 @@
 mod retry;
 use crate::datagram_transport::{self, DatagramEvent, DatagramSender, DatagramTransport};
 use crate::media::{MediaControl, MediaOperation, age, cause, connection_id};
+use crate::relay::MediaRecovery;
 use openssl::rand::rand_bytes;
 use retry::{Evidence, Failure, Recovery};
 use std::collections::VecDeque;
@@ -33,9 +34,34 @@ struct Challenge {
     received: bool,
     last_pong: Option<Instant>,
     evidence: Option<Evidence>,
+    relay: Option<MediaRecovery>,
 }
 
 impl Challenge {
+    fn recovering(relay: Option<MediaRecovery>) -> Self {
+        Self { evidence: Some(Evidence::default()), relay, ..Self::default() }
+    }
+
+    fn reset(&mut self) {
+        *self = if self.evidence.is_some() { Self::recovering(self.relay.take()) } else { Self::default() };
+    }
+
+    // TCP can still be playing through a new DTLS handshake while the outer
+    // lease keeps its old direct route. If only small challenges survive,
+    // try the proven relay once, inside the existing five-second budget.
+    fn try_relay(&mut self, now: Instant, resumed: Instant) -> bool {
+        if !(Duration::from_millis(1600)..=PROBE_TIMEOUT - NONCE_LIFETIME).contains(&now.saturating_duration_since(resumed))
+            || !self.received
+            || !self.evidence.as_ref().is_some_and(|proof| proof.small_only(now))
+            || !self.relay.as_ref().is_some_and(|relay| relay.request(now, false))
+        {
+            return false;
+        }
+        // No outstanding nonce or partial proof from direct may verify relay.
+        *self = Self::recovering(None);
+        true
+    }
+
     fn ping(&mut self, now: Instant, test_media: bool, send: impl FnOnce(Vec<u8>) -> bool) {
         let mut nonce = [0; 16];
         if rand_bytes(&mut nonce).is_err() {
@@ -122,6 +148,7 @@ pub(crate) struct DatagramPath {
     endpoint: Option<SocketAddr>,
     pub host_observer: Option<datagram_transport::HostSocketObserver>,
     pub peer_control: crate::relay::DesktopCandidates,
+    pub relay_recovery: Option<MediaRecovery>,
     driver: Option<PathDriver>,
     started: bool,
     paused: bool,
@@ -143,6 +170,7 @@ impl DatagramPath {
             endpoint,
             host_observer: None,
             peer_control: Default::default(),
+            relay_recovery: None,
             driver: None,
             started: false,
             paused: false,
@@ -199,7 +227,8 @@ impl DatagramPath {
         let (rtt, measured_rtt) = watch::channel(Measurement { rtt: self.rtt, pong: None, timed_out: false });
         let (fresh_probe, probes) = watch::channel(None);
         let recovering = media_probe && !host && self.recovery.deadline().is_some();
-        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe, recovering));
+        let challenge = if recovering { Challenge::recovering(self.relay_recovery.clone()) } else { Challenge::default() };
+        let task = tokio::spawn(drive(io, events, pause_events, probes, rtt, media_probe, challenge));
         self.driver = Some(PathDriver { send, events: received, paused, fresh_probe, rtt: measured_rtt, task });
         true
     }
@@ -385,9 +414,8 @@ async fn drive(
     mut probes: watch::Receiver<Option<uuid::Uuid>>,
     measured_rtt: watch::Sender<Measurement>,
     media_probe: bool,
-    recovering: bool,
+    mut challenge: Challenge,
 ) {
-    let mut challenge = Challenge { evidence: recovering.then(Evidence::default), ..Challenge::default() };
     let mut resumed = Instant::now();
     let mut next_ping = resumed;
     let mut ready = false;
@@ -411,11 +439,18 @@ async fn drive(
                 paused = *pause_events.borrow_and_update();
                 resumed = Instant::now();
                 next_ping = resumed;
-                challenge = Challenge { evidence: (recovering && !verified).then(Evidence::default), ..Challenge::default() };
+                challenge.reset();
                 continue;
             }
             _ = tokio::time::sleep_until(next_ping), if ready && !paused => {
                 let now = Instant::now();
+                if !verified && challenge.try_relay(now, resumed) {
+                    log::info!("viewer UDP recovery received only small echoes, requested a relay trial");
+                    // Allow the lease tick to dispatch the release before
+                    // collecting fresh, full-size echoes on the new route.
+                    next_ping = now + Duration::from_millis(150);
+                    continue;
+                }
                 let last = challenge.last_pong.unwrap_or(resumed).max(resumed);
                 let age = now.duration_since(last);
                 let overdue = age >= Duration::from_millis(360);
@@ -468,6 +503,7 @@ async fn drive(
                 if !paused && !verified && challenge.verified(now) {
                     verified = true;
                     challenge.evidence = None;
+                    challenge.relay = None;
                     log::info!("media UDP path verified");
                     if events.send(PathEvent::Verified).await.is_err() {
                         return;
@@ -483,8 +519,7 @@ async fn drive(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn relayed_recovery_waits_for_sustained_full_sized_dtls_echoes() {
+    fn recovery_pair(proxy: Option<SocketAddr>, relay: Option<MediaRecovery>) -> (DatagramPath, DatagramPath, SocketAddr) {
         let address = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let offer = MediaControl {
             operation: MediaOperation::Offer,
@@ -495,12 +530,19 @@ mod tests {
             ..crate::media::ViewerMedia::request()
         };
         let mut host = DatagramPath::new(Some(address));
-        let mut viewer = DatagramPath::new(Some(address));
+        let mut viewer = DatagramPath::new(Some(proxy.unwrap_or(address)));
+        viewer.relay_recovery = relay;
         viewer.request_relay_probes(&mut crate::media::ViewerMedia::request(), true);
         viewer.recovery.failed(Instant::now(), Failure::Other);
         assert!(host.offer(&offer, true));
-        let start = Instant::now();
         assert!(viewer.offer(&offer, false));
+        (host, viewer, address)
+    }
+
+    #[tokio::test]
+    async fn relayed_recovery_waits_for_sustained_full_sized_dtls_echoes() {
+        let start = Instant::now();
+        let (mut host, mut viewer, _) = recovery_pair(None, None);
         tokio::time::timeout(Duration::from_secs(4), async {
             assert!(matches!(host.next().await, PathEvent::Verified));
             assert!(matches!(viewer.next().await, PathEvent::Verified));
@@ -510,6 +552,101 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_recovery_probe_can_leave_a_small_only_direct_route_and_reverify_udp() {
+        use crate::relay::RecoveryAction;
+        use tokio::net::UdpSocket;
+
+        let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let lease = MediaRecovery::default();
+        let (_host, mut viewer, server) = recovery_pair(Some(proxy.local_addr().unwrap()), Some(lease.clone()));
+
+        // Forward actual DTLS traffic. Drop only host-to-viewer large records
+        // until the authenticated peer lease consumes a release request.
+        let mut client = None;
+        let mut buf = [0; 2048];
+        let mut blocked = 0;
+        let mut released = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if lease.poll(Instant::now(), released.is_none(), true) == RecoveryAction::Release {
+                        assert!(blocked >= 3);
+                        released = Some(Instant::now());
+                    }
+                }
+                packet = proxy.recv_from(&mut buf) => {
+                    let (n, from) = packet.unwrap();
+                    let dest = if from == server {
+                        const DTLS_APPLICATION_DATA: u8 = 23;
+                        if released.is_none() && n > MEDIA_PROBE_SIZE && buf[0] == DTLS_APPLICATION_DATA {
+                            blocked += 1;
+                            continue;
+                        }
+                        client.expect("host responds to the viewer")
+                    } else {
+                        client = Some(from);
+                        server
+                    };
+                    proxy.send_to(&buf[..n], dest).await.unwrap();
+                }
+                event = viewer.next() => {
+                    assert!(matches!(event, PathEvent::Verified), "the original recovery window must suffice");
+                    assert!(released.expect("did not leave direct").elapsed() >= Duration::from_millis(600));
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_needs_recent_small_echoes_and_an_authenticated_relay_and_must_restart_evidence() {
+        use crate::relay::RecoveryAction;
+
+        let lease = MediaRecovery::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut probe = Challenge::recovering(Some(lease.clone()));
+        let small = |probe: &mut Challenge, base: u64| {
+            probe.received = true;
+            for t in [400, 800, 1200, 1600] {
+                probe.evidence.as_mut().unwrap().record(at(base + t), at(base + t + 10), false);
+            }
+        };
+        small(&mut probe, 0);
+        lease.poll(at(1700), true, false);
+        assert!(!probe.try_relay(at(1700), start));
+        assert_eq!(lease.poll(at(1700), true, true), RecoveryAction::Keep);
+        assert!(!probe.try_relay(at(1700), at(200)));
+        assert!(!probe.try_relay(at(1890), start)); // expired lease snapshot
+        lease.poll(at(2200), true, true);
+        assert!(!probe.try_relay(at(2200), start)); // expired echoes
+        probe.reset();
+        assert!(probe.evidence.is_some() && !probe.received);
+        small(&mut probe, 2200);
+        probe.evidence.as_mut().unwrap().record(at(3850), at(3860), true);
+        lease.poll(at(3900), true, true);
+        assert!(!probe.try_relay(at(3900), at(2200)));
+        probe.reset();
+        small(&mut probe, 3900);
+        let mut echo = Vec::new();
+        probe.ping(at(5600), true, |ping| {
+            echo = ping;
+            true
+        });
+        lease.poll(at(5600), true, true);
+        assert!(!probe.try_relay(at(5600), start)); // no remaining probe budget
+        assert!(probe.try_relay(at(5600), at(3900)));
+        assert_eq!(lease.poll(at(5600), true, true), RecoveryAction::Release);
+        assert!(probe.pong(&echo, at(5610)).is_none());
+        assert!(!probe.received && !probe.verified(at(5610)));
+        probe.reset();
+        small(&mut probe, 5700);
+        lease.poll(at(7400), true, true);
+        assert!(!probe.try_relay(at(7400), at(5700))); // at most one release per driver
     }
 
     #[tokio::test]

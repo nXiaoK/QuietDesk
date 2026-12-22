@@ -36,11 +36,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     pub(super) fn datagram_event(&mut self, event: PathEvent) -> Result<()> {
         match event {
             PathEvent::Verified => {
+                let bridge = self.platform.relay_bridge();
+                self.datagrams.relay_recovery = bridge.map(|bridge| bridge.media_recovery());
                 if let Some(media) = self.media.as_mut() {
-                    media.relay_recovery = self.platform.relay_bridge().map(|bridge| bridge.media_recovery());
+                    media.relay_recovery.clone_from(&self.datagrams.relay_recovery);
                 }
                 if let Some(secret) = self.datagrams.peer_assist_secret() {
-                    if let Some(bridge) = self.platform.relay_bridge() {
+                    if let Some(bridge) = bridge {
                         bridge.authorize(self.datagrams.peer_control.grant(secret).with_report(&self.report));
                     } else {
                         self.platform.datagram_authenticated(secret);

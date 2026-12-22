@@ -36,14 +36,21 @@ impl Evidence {
         self.0.push_back((sent, received, full));
     }
 
-    pub fn ready(&self, now: Instant) -> bool {
+    fn sustained(&self, now: Instant) -> bool {
         let (Some(first), Some(last)) = (self.0.front(), self.0.back()) else { return false };
         self.0.len() >= 3
             && now >= last.1
             && now - last.1 <= Duration::from_millis(450)
             && last.0 - first.0 >= Duration::from_millis(600)
             && last.1 - first.1 >= Duration::from_millis(600)
-            && self.0.iter().filter(|sample| sample.2).take(2).count() == 2
+    }
+
+    pub fn ready(&self, now: Instant) -> bool {
+        self.sustained(now) && self.0.iter().filter(|sample| sample.2).take(2).count() == 2
+    }
+
+    pub fn small_only(&self, now: Instant) -> bool {
+        self.sustained(now) && !self.0.iter().any(|sample| sample.2)
     }
 }
 

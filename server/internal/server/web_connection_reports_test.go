@@ -75,7 +75,7 @@ func TestWebConnectionReports(t *testing.T) {
 	}
 	detail := "?id=" + strconv.FormatInt(id, 10)
 	page := admin.get(path+detail, http.StatusOK)
-	for _, text := range []string{"连接时间线", "直连已建立", "P2P 视频大小的数据包未通过验证", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP"} {
+	for _, text := range []string{"连接时间线", "直连已建立", "P2P 视频大小的数据包未通过验证", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP", "最后确认的关键帧路径", "最近一次 P2P 视频包验证失败", "4400 ms"} {
 		if !strings.Contains(page.body, text) {
 			t.Fatal("missing detail", text)
 		}
@@ -103,6 +103,9 @@ func TestWebConnectionReports(t *testing.T) {
 	rows, err := csv.NewReader(strings.NewReader(strings.TrimPrefix(download.body, "\ufeff"))).ReadAll()
 	if err != nil || len(rows) != 71 || rows[1][4] != "'=device <tag>" || rows[1][10] != "interrupted" {
 		t.Fatal("CSV formula, rows or order", err)
+	}
+	if fields := rows[1]; strings.Join(fields[34:38], ",") != "TCP,4200,,4400" {
+		t.Fatal("missing frame confirmation or probe failure")
 	}
 	if fields := rows[1]; strings.Join(fields[len(fields)-4:], ",") != "4200,画面恢复超时,45," {
 		t.Fatal("missing failure time or wrong event metrics")
@@ -142,7 +145,7 @@ func TestRelayUDPSelectionNeedsKeyframeConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail := path + "?id=" + strconv.FormatInt(id, 10)
-	for _, s := range []string{"尚无该路径的关键帧确认", "尚未收到结束记录"} {
+	for _, s := range []string{"尚无该路径的关键帧确认", "尚未收到结束记录", "最后确认的关键帧路径", "之后的 UDP 路径变化", "不能单凭路径变化确认画面送达"} {
 		if !strings.Contains(admin.get(detail, http.StatusOK).body, s) {
 			t.Fatal("missing uncertainty", s)
 		}

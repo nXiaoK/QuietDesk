@@ -15,6 +15,52 @@ type connectionLogEvent struct {
 
 func (e connectionLogEvent) Offset() string { return fmt.Sprintf("+%d.%03d s", e.At/1000, e.At%1000) }
 
+type videoSummary struct {
+	FramePath, Changes     string
+	FrameAt, ProbeFailedAt *uint64
+}
+
+// Re-selecting P2P can preserve the DTLS stream without a new keyframe.
+// Closing the pipe can also switch its destination back to the node.
+// Show both events without presenting either as proof of video delivery.
+func (row connectionReportRow) VideoSummary() videoSummary {
+	var summary videoSummary
+	for _, p := range row.Report.Peers {
+		if p.Reason == 15 && (summary.ProbeFailedAt == nil || p.AtMS > *summary.ProbeFailedAt) {
+			summary.ProbeFailedAt = &p.AtMS
+		}
+	}
+	last := -1
+	media := row.Report.Media
+	for i, m := range media {
+		if m.Phase == 2 && (last < 0 || m.AtMS >= media[last].AtMS) {
+			last = i
+		}
+	}
+	if last < 0 {
+		return summary
+	}
+	frame := media[last]
+	summary.FrameAt, summary.FramePath = &frame.AtMS, mediaTransport(frame)
+	if frame.Path != 1 {
+		return summary
+	}
+	var changes []connectionLogEvent
+	for i, m := range media {
+		if m.ConnectionID == frame.ConnectionID && m.Phase == 7 && m.Path == 1 &&
+			(m.AtMS > frame.AtMS || m.AtMS == frame.AtMS && i > last) {
+			changes = append(changes, connectionLogEvent{At: m.AtMS, Path: mediaTransport(m)})
+		}
+	}
+	sort.SliceStable(changes, func(i, j int) bool { return changes[i].At < changes[j].At })
+	var paths []string
+	for _, change := range changes {
+		paths = append(paths, change.Path+" ("+change.Offset()+")")
+	}
+	summary.Changes = strings.Join(paths, " → ")
+	return summary
+}
+
 var mediaPhases = [...]string{"", "请求画面", "画面已切换", "放弃切换", "开始探测", "探测失败", "安排重试", "外层路径变化"}
 var mediaReasons = [...]string{"", "首次启动", "画面恢复", "重试", "独立通道关闭", "中继握手超时", "无效数据报", "", "", "", "初始探测", "恢复探测", "探测超时", "探测失败", "心跳超时", "画面恢复超时", "连续交付中断", "传输代次耗尽"}
 var mediaFailures = [...]string{"", "已取消", "对端终止", "交付失败", "等待超时", "解码失败", "不可用", "准备被拒绝"}

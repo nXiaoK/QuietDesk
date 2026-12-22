@@ -35,6 +35,8 @@ func reportCSVRow(row connectionReportRow) []string {
 		reportMetric(r.ConnectedMS), reportMetric(r.FirstFrameMS), reportMetric(r.RoundTripMS), r.Codec, fmt.Sprint(r.Width), fmt.Sprint(r.Height),
 		fmt.Sprint(r.FPS), fmt.Sprint(r.VideoKbps), reportMetric(r.SentBytes), reportMetric(r.ReceivedBytes), fmt.Sprint(row.ConnectionID),
 		fmt.Sprint(row.PeerTrace), fmt.Sprint(len(r.Media)), fmt.Sprint(len(r.Peers)), strconv.FormatBool(row.RelayAttempted)}
+	video := row.VideoSummary()
+	fields = append(fields, video.FramePath, reportMetric(video.FrameAt), video.Changes, reportMetric(video.ProbeFailedAt))
 	// A normal end can follow an earlier disruption. Keep the event and
 	// heartbeat measurements together instead of using the last session RTT.
 	last := -1
@@ -81,6 +83,7 @@ func (w *Web) exportConnectionReports(response http.ResponseWriter, r *http.Requ
 		}
 		writer = csv.NewWriter(response)
 		if err := writer.Write([]string{"记录", "开始 UTC", "接收 UTC", "账号", "设备名称", "设备 ID", "平台", "版本", "角色", "入口", "结果", "原因", "对端平台", "控制线路", "视频线路", "P2P", "中继 UDP 已确认关键帧", "TCP", "时长 ms", "接通 ms", "首帧 ms", "往返 ms", "编码", "宽", "高", "目标帧率", "目标码率 kbps", "发送字节", "接收字节", "媒体跟踪号", "打洞跟踪号", "媒体事件数", "打洞事件数", "已尝试中继 UDP",
+			"最后确认的关键帧路径", "关键帧确认偏移 ms", "之后的 UDP 路径变化", "最近一次 P2P 视频包验证失败偏移 ms",
 			"最近一次超时或交付中断偏移 ms", "超时或交付中断原因", "事发时距心跳 ms", "事发时距画面 ms"}); err != nil {
 			return
 		}

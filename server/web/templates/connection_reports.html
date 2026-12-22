@@ -7,7 +7,7 @@
 {{end}}
 
 {{define "connection-reports"}}{{$d:=.Data}}{{$q:=$d.Query}}
-{{with $d.Detail}}{{$r:=.Report}}
+{{with $d.Detail}}{{$r:=.Report}}{{$video:=.VideoSummary}}
 <div class="action-row report-actions">
   <a class="btn btn-ghost" href="{{ $d.Link "" "" }}">返回筛选结果</a>
   <a class="btn" href="?id={{.ID}}&amp;format=json">导出本次 JSON</a>
@@ -32,7 +32,12 @@
     <div><dt>打洞跟踪号</dt><dd>{{or .PeerTrace "—"}}</dd></div>
     <div><dt>上行 / 下行字节</dt><dd>{{with $r.SentBytes}}{{.}}{{else}}—{{end}} / {{with $r.ReceivedBytes}}{{.}}{{else}}—{{end}}</dd></div>
     <div><dt>画面配置</dt><dd>{{or .Picture "—"}}</dd></div>
+    {{with $video}}
+    {{if .FrameAt}}<div><dt>最后确认的关键帧路径</dt><dd>{{.FramePath}} · +{{.FrameAt}} ms</dd></div>{{end}}
+    {{if .ProbeFailedAt}}<div><dt>最近一次 P2P 视频包验证失败</dt><dd>+{{.ProbeFailedAt}} ms</dd></div>{{end}}
+    {{end}}
   </dl>
+  {{with $video.Changes}}<p class="panel-sub">之后的 UDP 路径变化 · {{.}}。切换和关闭连接都可能触发变化，不能单凭路径变化确认画面送达。</p>{{end}}
   {{if and .RelayAttempted (not .RelayUDP)}}<p class="panel-sub">已尝试中继 UDP，尚无该路径的关键帧确认。探测或心跳成功时，画面仍可能无法送达。</p>{{end}}
   {{if not $r.Final}}<p class="panel-sub">尚未收到结束记录。这里显示最后一次上报的状态，无法据此判断是否仍在线。</p>{{end}}
   <p class="panel-sub">跟踪号用于关联两端记录，请结合时间和角色核对。横线表示该端未提供此项。</p>

@@ -376,6 +376,23 @@ private struct AccountDialBackChecks {
         }
         print("PASS same-account typed IDs and saved records both dial back")
 
+        for flags in 0..<64 {
+            let connected = flags & 1 != 0, hello = flags & 2 != 0, reused = flags & 4 != 0
+            let cross = flags & 8 != 0, reverse = flags & 16 != 0, direct = flags & 32 != 0
+            for duration: Double? in [nil, 0, 59.999, 60, 120] {
+                let loss = AccountViewerAttempt.Disconnect(connected: connected, helloReceived: hello, reused: reused,
+                    crossAccount: cross, reverse: reverse, publicDirect: direct, elapsed: duration)
+                let early = !connected && !hello
+                try require(loss.beforeHello == early && loss.crossAccount == cross && loss.rejectedCache == (early && reused),
+                            "Account recovery credential classification")
+                try require(loss.failedDialBack == (early && reverse) && loss.failedPublicDirect == (early && direct),
+                            "Account recovery route classification")
+                try require(loss.restDialBack == (reverse && (!connected || duration.map { $0 < 60 } != false)),
+                            "Dial-back rest window")
+            }
+        }
+        print("PASS 320 account disconnect combinations share route and dial-back recovery decisions")
+
         let settlement = DialBackBridge(peer: capable, forward: host.localPort)
         let viewer = AccountViewerAttempt(target(capable), secret: "once", bridge: settlement)
         try require(viewer.takeSecret() == "once" && viewer.takeSecret() == nil, "Reused login secret")

@@ -48,6 +48,38 @@ final class AccountViewerAttempt {
         return relay.node
     }
 
+    /// Classify before closing the lease. An accepted reverse offer already
+    /// proved the credential even when its loopback connection fails.
+    struct Disconnect {
+        let beforeHello: Bool
+        let rejectedCache: Bool
+        let crossAccount: Bool
+        let failedDialBack: Bool
+        let failedPublicDirect: Bool
+        let restDialBack: Bool
+
+        init(connected: Bool, helloReceived: Bool, reused: Bool, crossAccount: Bool,
+             reverse: Bool, publicDirect: Bool, elapsed: TimeInterval?) {
+            beforeHello = !connected && !helloReceived
+            rejectedCache = beforeHello && reused
+            self.crossAccount = crossAccount
+            failedDialBack = beforeHello && reverse
+            failedPublicDirect = beforeHello && publicDirect
+            restDialBack = reverse && (!connected || (elapsed ?? 0) < 60)
+        }
+    }
+
+    func disconnect(connected: Bool, helloReceived: Bool, onDialBackFailure: (AccountPeerState) -> Void) -> Disconnect {
+        let loss = Disconnect(connected: connected, helloReceived: helloReceived, reused: reusedCredential,
+                              crossAccount: serviceSession != nil, reverse: lease?.reverse != nil,
+                              publicDirect: lease?.route.kind == .publicDirect, elapsed: startedAt.map { Date().timeIntervalSince($0) })
+        if loss.restDialBack {
+            allowsReverseDirect = false
+            if let peer = destination.peer { onDialBackFailure(peer) }
+        }
+        return loss
+    }
+
     func trafficEndpoint(for resolved: AccountRouteRunner.Resolved) throws -> TrafficEndpoint {
         // A dial-back link ends on loopback. Count bytes against the host that dialled us.
         if let remote = resolved.lease.reverse?.remoteEndpoint,

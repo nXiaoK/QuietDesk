@@ -5913,15 +5913,10 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    /// A dial-back link that never carried the session, or dropped it within a minute, is not tried again
-    /// for this connection and rests for this device. Returns whether it failed before the session began.
-    private func dialBackFailed(_ attempt: AccountViewerAttempt, wasConnected: Bool) -> Bool {
-        guard attempt.lease?.reverse != nil else { return false }
-        if !wasConnected || attempt.startedAt.map({ Date().timeIntervalSince($0) < 60 }) != false {
-            attempt.allowsReverseDirect = false
-            if let peer = attempt.destination.peer { services.recordReverseDirect(.failed, peer: peer) }
+    private func accountDisconnect(_ account: AccountViewerAttempt, helloReceived: Bool) -> AccountViewerAttempt.Disconnect {
+        account.disconnect(connected: connected, helloReceived: helloReceived) { peer in
+            services.recordReverseDirect(.failed, peer: peer)
         }
-        return !wasConnected
     }
 
     private func startAccountPeer(_ resolved: AccountRouteRunner.Resolved, attempt: AccountViewerAttempt, endpoint: TrafficEndpoint) {
@@ -7405,19 +7400,16 @@ final class DeskModel: ObservableObject, Identifiable {
                 if let update = self.viewerSession.awaitingHostUpdate {
                     let wasConnected = self.connected
                     if let account = self.accountAttempt {
-                        let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
-                        let crossAccount = account.serviceSession != nil
-                        let failedDialBack = self.dialBackFailed(account, wasConnected: wasConnected) && viewer?.helloReceived != true
-                        let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
+                        let loss = self.accountDisconnect(account, helloReceived: viewer?.helloReceived == true)
                         // A restarting host drops its in-memory account credentials; never keep retrying a stale cache.
                         account.cache = nil
-                        if failedPublicDirect {
+                        if loss.failedPublicDirect {
                             self.clearSession()
-                            if !failedDialBack { account.allowsPublicDirect = false }
+                            if !loss.failedDialBack { account.allowsPublicDirect = false }
                             self.beginAccountConnection(account, reuseCredential: false)
                             return
                         }
-                        if rejectedCache && !crossAccount {
+                        if loss.rejectedCache && !loss.crossAccount {
                             self.clearSession()
                             self.scheduleReconnect(update.status)
                             return
@@ -7445,31 +7437,28 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 if let account = self.accountAttempt {
-                    let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
-                    let crossAccount = account.serviceSession != nil
-                    let failedDialBack = self.dialBackFailed(account, wasConnected: wasConnected) && viewer?.helloReceived != true
-                    let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
+                    let loss = self.accountDisconnect(account, helloReceived: viewer?.helloReceived == true)
                     self.clearSession()
-                    if let previous = account.restoreRelay, !wasConnected, retryable, viewer?.helloReceived != true {
+                    if let previous = account.restoreRelay, retryable, loss.beforeHello {
                         account.restoreRelay = nil
                         account.selectedRelay = previous
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
-                    } else if failedDialBack {
+                    } else if loss.failedDialBack {
                         // The host accepted the offer under this credential, so the link failed, not the credential.
                         self.beginAccountConnection(account)
-                    } else if failedPublicDirect {
+                    } else if loss.failedPublicDirect {
                         account.allowsPublicDirect = false
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
-                    } else if rejectedCache && crossAccount && relayError == nil {
+                    } else if loss.rejectedCache && loss.crossAccount && relayError == nil {
                         account.cache = nil
                         let message = "原有信任无法建立连接，请重新输入对方的验证码。"
                         let nid = account.destination.nid
                         self.stop(reason: message)
                         self.connectionError = message
                         self.idCodeRequested?(nid)
-                    } else if rejectedCache && !crossAccount {
+                    } else if loss.rejectedCache && !loss.crossAccount {
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
                     } else if retryable && self.effectiveAutoReconnect {

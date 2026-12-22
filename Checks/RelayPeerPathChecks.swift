@@ -790,6 +790,44 @@ func runRelayPeerPathChecks() {
         try check(network.bothDirect && network.sendVideo(Data([23])),
                   "The viewer reported a direct path while the host sent video through the relay: \(network.viewer.agent.state) \(network.host.agent.state)")
     }
+    run("Dual-stack relay matches observed IPv6 ports separately from interface candidates") {
+        let target = RelayPeerAddress(host: "2001:db8::4", port: 3021)
+        let observed = RelayCandidate(kind: .srflx, address: target.host, port: target.port)
+        let interface = RelayCandidate(kind: .host, address: target.host, port: 4012)
+        try check(RelayAssistedPipe.isObservedIPv6Target(target, candidates: [interface, observed]), "Lost IPv6 observation")
+        let other = RelayPeerAddress(host: target.host, port: interface.port)
+        try check(!RelayAssistedPipe.isObservedIPv6Target(other, candidates: [observed, interface]), "Host and observed ports were conflated")
+        try check(!RelayAssistedPipe.isObservedIPv6Target(target, candidates: []), "An unknown target overrode interface routing")
+    }
+    run("Dual-stack relay observes the alternate family only after a verified primary reply") {
+        let queue = DispatchQueue(label: "checks.relay-dual-stack")
+        let node = try RelayPeerSocket(queue: queue), auxiliary = try RelayPeerSocket(queue: queue)
+        let id = Data(repeating: 3, count: 16), key = Data(repeating: 5, count: 32)
+        let endpoint = try RelayEndpoint(address: "tls://localhost:\(node.port)")
+        let addresses = RelayPeerAddress.resolve(host: endpoint.host, port: node.port)
+        guard addresses.contains(where: { $0.host == "::1" }), addresses.contains(where: { $0.host == "127.0.0.1" }) else { return }
+        let pipe = try RelayAssistedPipe(endpoint: endpoint, id: id, key: key, side: 0, mode: .automatic, queue: queue,
+                                         counter: RelayPeerTrafficCounter(), probePort: auxiliary.port, interfaceCandidates: false)
+        defer { queue.sync { pipe.close(); node.close(); auxiliary.close() } }
+        let registered = DispatchSemaphore(value: 0), alternate = DispatchSemaphore(value: 0)
+        let first = Box<RelayPeerAddress?>(nil)
+        node.onPacket = { data, address in
+            guard let packet = try? RelayDatagram.decode(data, key: key), packet.payload.isEmpty else { return }
+            if let primary = first.read() {
+                if address.port == primary.port, address.host != primary.host { alternate.signal() }
+            } else {
+                first.update { $0 = address }
+                registered.signal()
+            }
+        }
+        queue.sync { pipe.start() }
+        try check(registered.wait(timeout: .now() + 2) == .success, "Missing primary binding")
+        try check(alternate.wait(timeout: .now() + 0.08) == .timedOut, "The alternate family could win the node binding before primary confirmation")
+        guard let destination = first.read() else { throw RelayServiceError.invalid }
+        let reply = try RelayDatagram(side: 0, downstream: true, sequence: 1, id: id, payload: Data([42])).encode(key: key)
+        try check(queue.sync { node.send(reply, to: destination) } == .sent, "Could not send authenticated downlink")
+        try check(alternate.wait(timeout: .now() + 2) == .success, "Alternate mapping did not use the confirmed source port")
+    }
     run("A path update without an interface change keeps the LAN sockets and their ports") {
         let queue = DispatchQueue(label: "checks.relay-peer-pipe")
         let pipe = try RelayAssistedPipe(endpoint: RelayEndpoint(address: "tls://127.0.0.1:9"), id: Data(repeating: 3, count: 16),

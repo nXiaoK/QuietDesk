@@ -1450,6 +1450,7 @@ final class RelayAssistedPipe {
     private let probePort: UInt16?
     private var mode: RelayPeerAssistMode
     private var socket: RelayPeerSocket?
+    private weak var observedIPv6Socket: RelayPeerSocket?
     private var lanRoutes: [LANRoute] = []
     private var localCandidateAddresses: Set<String> = []
     private var directRoutes: [RelayPeerAddress: DirectRoute] = [:]
@@ -1735,6 +1736,12 @@ final class RelayAssistedPipe {
         directRoutes.removeAll()
     }
 
+    static func isObservedIPv6Target(_ destination: RelayPeerAddress, candidates: [RelayCandidate]) -> Bool {
+        IPv6Address(destination.host) != nil && candidates.contains {
+            $0.kind == .srflx && $0.port == destination.port && $0.address == destination.host
+        }
+    }
+
     private func sendDirect(_ data: Data, to destination: RelayPeerAddress) -> RelayPeerSocket.SendResult {
         let routed: RelayPeerSocket?
         if let remembered = directRoutes[destination] { routed = remembered.socket }
@@ -1744,7 +1751,13 @@ final class RelayAssistedPipe {
         else if let v4 = IPv4Address(destination.host) {
             routed = lanRoutes.first { $0.ipv4Subnets.contains { $0.contains(v4) } }?.socket
         } else if let v6 = IPv6Address(destination.host), v6.rawValue.first.map({ ($0 & 0xe0) == 0x20 }) == true {
-            routed = lanRoutes.first { !$0.globalIPv6.isEmpty }?.socket
+            // An IPv6 firewall may admit only the exact pair of ports that
+            // punched each other. Reserve interface sockets for host candidates.
+            if observedIPv6Socket === socket, Self.isObservedIPv6Target(destination, candidates: relayCandidates) {
+                routed = socket
+            } else {
+                routed = lanRoutes.first { !$0.globalIPv6.isEmpty }?.socket
+            }
         } else { routed = nil }
         if let routed, routed !== socket {
             let result = routed.send(data, to: destination)
@@ -1775,6 +1788,7 @@ final class RelayAssistedPipe {
         if data.starts(with: Self.relayMagic) || RelayDatagram.isShort(data) {
             guard let packet = try? RelayDatagram.decode(data, key: key), packet.id == id, packet.side == side, packet.downstream,
                   replay.accept(packet.sequence), !packet.payload.isEmpty else { return }
+            if !relayRegistered, IPv6Address(relayAddress.host) != nil { observedIPv6Socket = receivingSocket }
             relayRegistered = true
             if relayChoices.count > 1 {
                 // The node learned this socket's port from our registration at relayAddress.
@@ -1887,12 +1901,16 @@ final class RelayAssistedPipe {
         // The auxiliary listener authenticates the registration with an independent replay window.
         _ = socket.send(registration, to: RelayPeerAddress(host: activeRelay.host, port: probePort))
         let activeIsIPv4 = IPv4Address(activeRelay.host) != nil
-        guard sequence < .max, let alternate = resolvedRelays.first(where: { (IPv4Address($0.host) != nil) != activeIsIPv4 }) else { return }
+        // An empty packet arriving before the primary can take the node's
+        // forwarding slot. The first authenticated downlink confirms the
+        // primary socket and triggers a fresh observation on that same port.
+        guard relayRegistered, sequence < .max,
+              let alternate = resolvedRelays.first(where: { (IPv4Address($0.host) != nil) != activeIsIPv4 }) else { return }
         // The other family uses the main listener and therefore its shared sequence space.
         sequence += 1
         guard let packet = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: Data(),
                                                 short: shortDatagrams && sequence < 1 << 48).encode(key: key) else { return }
-        _ = socket.send(packet, to: alternate)
+        if socket.send(packet, to: alternate) == .sent, activeIsIPv4 { observedIPv6Socket = socket }
     }
 
     private func perform(_ actions: [RelayPeerAgent.Action]) {

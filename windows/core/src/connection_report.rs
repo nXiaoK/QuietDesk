@@ -44,6 +44,16 @@ pub enum Control {
     Tailnet,
 }
 
+impl Control {
+    fn shared_video(self) -> &'static str {
+        match self {
+            Self::Direct => "directCompatibleTCP",
+            Self::Relay => "relayCompatibleTCP",
+            Self::Tailnet => "tailnetCompatibleTCP",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
@@ -180,18 +190,16 @@ impl State {
         // Retiring a direct pipe can change the outer route during shutdown.
         // Only video commits should replace the last decoded transport.
         if observation.phase == 2 {
-            report.media_route = Some(match observation.path {
-                1 if direct_peer => "punchedUDP",
-                1 if relay => "relayUDP",
-                1 if tailnet => "tailnetUDP",
-                1 => "directUDP",
-                2 if relay => "relayTCP",
-                2 if tailnet => "tailnetTCP",
-                2 => "directTCP",
-                _ if relay => "relayCompatibleTCP",
-                _ if tailnet => "tailnetCompatibleTCP",
-                _ => "directCompatibleTCP",
-            });
+            report.media_route = match observation.path {
+                1 if direct_peer => Some("punchedUDP"),
+                1 if relay => Some("relayUDP"),
+                1 if tailnet => Some("tailnetUDP"),
+                1 => Some("directUDP"),
+                2 if relay => Some("relayTCP"),
+                2 if tailnet => Some("tailnetTCP"),
+                2 => Some("directTCP"),
+                _ => report.control_route.map(Control::shared_video),
+            };
             self.last_committed = Some(observation);
         }
         if report.media_transitions.len() == 64 {
@@ -303,6 +311,7 @@ impl ConnectionAttempt {
         guard.last_committed = None;
         guard.report.control_route = Some(control);
         guard.report.media_route = Some("negotiating");
+        stream.first_frame.store(false, Ordering::Relaxed);
         ConnectionReport { stream: Some(stream.clone()), generation: guard.generation }
     }
 
@@ -369,7 +378,7 @@ impl ConnectionReport {
                 report.video(settings, width, height, VideoCodec::H264);
             }
             if shared {
-                report.media_route = Some("relayCompatibleTCP");
+                report.media_route = report.control_route.map(Control::shared_video);
             }
         })
     }
@@ -379,12 +388,21 @@ impl ConnectionReport {
     }
 
     pub fn first_frame(&self) {
+        self.video_frame(false);
+    }
+
+    pub(crate) fn video_frame(&self, legacy: bool) {
         if let Some(stream) = &self.stream
             && !stream.first_frame.load(Ordering::Relaxed)
         {
             self.update(false, |state| {
                 let now = state.now();
                 state.report.first_frame_ms.get_or_insert(now);
+                // A legacy video message has no media-path commit. Only a
+                // delivered frame can resolve it, including after reconnect.
+                if legacy && state.last_committed.is_none() {
+                    state.report.media_route = state.report.control_route.map(Control::shared_video);
+                }
                 stream.first_frame.store(true, Ordering::Relaxed);
             });
         }
@@ -484,6 +502,32 @@ mod tests {
         assert_eq!(end["droppedPeer"], 39);
         assert!(!end.to_string().contains("private"));
         assert!(end.to_string().len() < 48 * 1024);
+    }
+
+    #[tokio::test]
+    async fn legacy_frames_resolve_the_current_route_without_inventing_a_commit() {
+        let kernel = Arc::new(Fixture::default());
+        let attempt = ConnectionAttempt::start(kernel.clone(), &"a".repeat(32), Role::Host, Entry::Incoming);
+        let first = attempt.select(Control::Direct);
+        first.connected(StreamSettings::new(1280, 30, 6), 320, 200, None);
+        first.video_frame(true);
+        let stream = attempt.stream.as_ref().unwrap();
+        let start = stream.state.lock().unwrap().report.clone();
+        assert_eq!(start.media_route, Some("directCompatibleTCP"));
+        assert!(start.first_frame_ms.is_some());
+        let next = attempt.select(Control::Tailnet);
+        first.video_frame(true);
+        assert_eq!(stream.state.lock().unwrap().report.media_route, Some("negotiating"));
+        next.video_frame(true);
+        assert_eq!(stream.state.lock().unwrap().report.media_route, Some("tailnetCompatibleTCP"));
+        let relay = attempt.select(Control::Relay);
+        relay.video_frame(true);
+        attempt.finish(Reason::Local).await;
+        let entries = kernel.0.lock().unwrap();
+        let end = &entries.last().unwrap()["report"];
+        assert_eq!(end["firstFrameMs"], start.first_frame_ms.unwrap());
+        assert_eq!(end["mediaRoute"], "relayCompatibleTCP");
+        assert!(end["mediaTransitions"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]

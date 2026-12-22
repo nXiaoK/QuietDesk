@@ -124,7 +124,9 @@ private final class AndroidCore: @unchecked Sendable {
     private typealias Free = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
     private let tailnet: TextCall, account: TextCall, portMapping: TextCall
     private typealias Frame = @convention(c) (UInt64, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int
+    private typealias Decoded = @convention(c) (UInt64, UInt32) -> Bool
     private let frame: Frame
+    private let decoded: Decoded
     private let start: Start, events: Events, command: Command, stop: Stop, free: Free
 
     init(library: DynamicLibrary) throws {
@@ -135,6 +137,7 @@ private final class AndroidCore: @unchecked Sendable {
         events = try library.symbol("qd_mobile_viewer_poll_events")
         command = try library.symbol("qd_mobile_viewer_command")
         frame = try library.symbol("qd_mobile_viewer_pop_video_frame")
+        decoded = try library.symbol("qd_mobile_viewer_decoded")
         stop = try library.symbol("qd_mobile_viewer_stop")
         free = try library.symbol("qd_mobile_string_free")
     }
@@ -171,10 +174,29 @@ private final class AndroidCore: @unchecked Sendable {
         return handle
     }
 
-    func answerPIN(_ handle: UInt64, request: String, pin: String) throws {
-        let data = try JSONSerialization.data(withJSONObject: ["op": "accountPin", "request": request, "pin": pin])
+    private func send(_ handle: UInt64, _ fields: [String: String]) throws {
+        let data = try JSONSerialization.data(withJSONObject: fields)
         let status = data.withUnsafeBytes { command(handle, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
-        try require(status == 0, "Android viewer did not accept the pending PIN response")
+        try require(status == 0, "Android viewer rejected a fixture command")
+    }
+
+    func answerPIN(_ handle: UInt64, request: String, pin: String) throws {
+        try send(handle, ["op": "accountPin", "request": request, "pin": pin])
+    }
+
+    func checkLocalEnd(nid: Int) async throws {
+        let handle = try open(nid: nid)
+        defer { close(handle) }
+        let _: Bool = try await awaitCondition("Android reporting fixture received its synthetic first frame") {
+            self.popFixtureFrame(handle, marker: 1) ? true : nil
+        }
+        try require(decoded(handle, 1), "Viewer did not accept the synthetic decode receipt")
+        try send(handle, ["op": "disconnect"])
+        let _: Bool = try await awaitCondition("Android reporting fixture closed locally") {
+            guard let end = try self.readEvents(handle).first(where: { $0["event"] as? String == "ended" }) else { return nil }
+            try require(end["localStop"] as? Bool == true, "Expected the viewer to record a local stop")
+            return true
+        }
     }
 
     func readEvents(_ handle: UInt64) throws -> [[String: Any]] {
@@ -423,8 +445,9 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
         guard let device = state["device"] as? [String: Any], let rawID = device["uuid"] as? String,
               let deviceID = UUID(uuidString: rawID), let nid = device["nid"] as? Int else { throw CheckFailure("Host device identity missing") }
         let backupAddress = serve ? nil : environment["QUIETDESK_ANDROID_ACCOUNT_FALLBACK_IP"]
+        let reporting = !serve && environment["QUIETDESK_VERIFY_CONNECTION_REPORTS"] == "1"
         let host = try AccountFixtureHost(account: account, deviceID: deviceID, ip: args[4],
-                                          sendProbeFrames: backupAddress != nil)
+                                          sendProbeFrames: backupAddress != nil || reporting)
         let _: Bool = try await awaitCondition("Swift fixture listener") { host.port != 0 && host.echoPort != 0 ? true : nil }
         let announcedAddress = serve ? "10.0.2.2" : args[4]
         if let backupAddress { try host.startBackup(ip: backupAddress) }
@@ -484,7 +507,6 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             ])
         }
 
-        let reporting = environment["QUIETDESK_VERIFY_CONNECTION_REPORTS"] == "1"
         if reporting {
             let current = try android.call("account.state")
             guard let owner = (current["account"] as? [String: Any])?["id"] as? String,
@@ -525,6 +547,11 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             print("PASS Android cancelled the in-flight account handshake without trying the backup")
         }
 
+        if reporting {
+            try await android.checkLocalEnd(nid: nid)
+            host.controlLanes.update { $0.removeAll() }
+            host.exchangeLanes.update { $0.removeAll() }
+        }
         _ = try account.call("account.settings.set", ["confirmAccountDirect": true])
         let pinValue = String(format: "%06d", Int.random(in: 1...999_999))
         host.unattendedPIN.update { $0 = pinValue }

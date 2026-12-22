@@ -222,7 +222,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             let fallback = self.selection(self.desired)?;
             return self.send_selection(fallback, false);
         }
-        self.report.first_frame();
+        self.report.video_frame(matches!(receipt, DecodeReceipt::Legacy(_)));
         if let Some(media) = &mut self.media {
             let events = media.decoded(receipt)?;
             return self.apply_media_events(events);

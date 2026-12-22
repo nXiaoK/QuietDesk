@@ -24,6 +24,13 @@ def check(database, platform):
         assert any(report["entry"] == "account" and report["result"] == "ended"
                    and "firstFrameMs" in report for report in reports)
         assert any(report["entry"] == "id" and "connectedMs" in report for report in reports)
+    if platform == "android":
+        completed = [report for report in reports if report["result"] == "ended"]
+        assert len(completed) == 1
+        local = completed[0]
+        assert local["reason"] == "local" and local["entry"] == "account"
+        assert local["connectedMs"] <= local["firstFrameMs"] <= local["durationMs"]
+        assert local["mediaRoute"] == "directCompatibleTCP"
     for report in reports:
         assert report["role"] == "viewer"
         assert report.get("connectedMs", 0) <= report["durationMs"]

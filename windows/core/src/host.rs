@@ -1318,7 +1318,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
         }
         self.sequence = self.sequence.wrapping_add(1);
-        match self.media.frame(self.sequence, captured.frame)? {
+        let frame = self.media.frame(self.sequence, captured.frame)?;
+        let legacy = matches!(frame, HostFrame::Legacy(_));
+        match frame {
             HostFrame::Legacy(packet) => {
                 self.unacknowledged.push_back((self.sequence, captured.credit));
                 self.peer.send(&Message::new(MessageKind::Video, packet.encode()?))?;
@@ -1377,7 +1379,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 return Ok(());
             }
         }
-        self.report.first_frame();
+        self.report.video_frame(legacy);
         self.sync_gate();
         Ok(())
     }

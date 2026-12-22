@@ -13,6 +13,35 @@ func runMediaPathPolicyChecks() {
                         isLocalNetwork: local, roundTripMilliseconds: roundTrip)
     }
 
+    run("UDP probes isolate proof between peers and validate negotiated wire sizes") {
+        var sender = MediaDatagramChallenges(), receiver = MediaDatagramChallenges()
+        let a = Data(repeating: 1, count: 16), b = Data(repeating: 2, count: 16)
+        try check(sender.request(nonce: Data(), testMedia: false) == nil, "Invalid nonce")
+        guard let small = sender.request(nonce: a, testMedia: true),
+              let echo = receiver.response(to: small, media: false) else { throw CheckFailure("Legacy ping") }
+        try check(receiver.receivedChallenge && !sender.receivedChallenge, "Wrong side recorded receipt")
+        try check(sender.receiveEcho(echo, at: 1, media: true) == nil, "Unsent probe counted")
+        sender.sent(a, at: 1, bytes: small.count)
+        guard let large = sender.request(nonce: b, testMedia: true),
+              let reply = receiver.response(to: large, media: true) else { throw CheckFailure("Media ping") }
+        try check(receiver.response(to: large, media: false) == nil && receiver.response(to: echo, media: true) == nil,
+                  "Unnegotiated size or wrong type accepted")
+        sender.sent(b, at: 1.1, bytes: large.count)
+        try check(sender.receiveEcho(reply, at: 1.2, media: false) == nil &&
+                  sender.receiveEcho(large, at: 1.2, media: true) == nil, "Invalid echo")
+        try check(sender.receiveEcho(reply, at: 1.3, media: true) != nil &&
+                  sender.receiveEcho(echo, at: 1.5, media: true) != nil, "Reordered proof lost")
+        try check(sender.lastAnsweredChallengeAt == 1.1 && sender.lastPongAt == 1.5 &&
+                  sender.hasFreshEcho(at: 2.49) && !sender.hasFreshEcho(at: 2.5), "Freshness mismatch")
+        sender.sent(a, at: 1.6)
+        sender.clear()
+        try check(sender.receiveEcho(echo, at: 1.7, media: false) == nil, "Consumed a pre-pause nonce")
+        sender.sent(a, at: 1.8)
+        sender = MediaDatagramChallenges()
+        try check(sender.receiveEcho(echo, at: 1.9, media: true) == nil && !sender.hasFreshEcho(at: 1.9) &&
+                  sender.lastAnsweredChallengeAt == 0 && !sender.receivedChallenge, "Old DTLS peer supplied proof")
+    }
+
     run("Relay media probes require the exact echoed size and preserve legacy challenges") {
         var challenges = MediaDatagramChallenges()
         try check(challenges.nextBytes(testMedia: true) == 1_024, "First probe changed size")

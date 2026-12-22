@@ -33,49 +33,6 @@ private final class MediaTrafficRelay: @unchecked Sendable {
     }
 }
 
-package struct MediaDatagramChallenges {
-    package static let standardBytes = 1_024
-    package static let mediaBytes = MediaFragment.maximumDatagramBytes + 1
-    private static let lifetime: TimeInterval = 1
-    private static let maximumOutstanding = 20
-    private var outstanding: [(nonce: Data, sentAt: TimeInterval, bytes: Int)] = []
-    private var lastBytes = 0
-
-    package init() {}
-
-    // A few lost challenges or echoes can exhaust the entire liveness
-    // window. Retry sooner on an established path, only while a pong is
-    // overdue. Verification, nonce expiry and the fallback deadline stay fixed.
-    package static func keepaliveInterval(activeUDP: Bool, pongAge: TimeInterval, roundTrip: TimeInterval) -> TimeInterval {
-        guard activeUDP, pongAge >= min(0.6, max(0.36, roundTrip * 2)), pongAge < lifetime else { return 0.2 }
-        return 0.075
-    }
-
-    package func nextBytes(testMedia: Bool) -> Int {
-        testMedia && lastBytes == Self.standardBytes ? Self.mediaBytes : Self.standardBytes
-    }
-
-    package mutating func sent(_ nonce: Data, at now: TimeInterval, bytes: Int = 1_024) {
-        outstanding.removeAll { now - $0.sentAt >= Self.lifetime }
-        if outstanding.count == Self.maximumOutstanding { outstanding.removeFirst() }
-        lastBytes = bytes
-        outstanding.append((nonce, now, bytes))
-    }
-
-    package mutating func answer(_ nonce: Data, at now: TimeInterval, bytes: Int = 1_024) -> (sentAt: TimeInterval, roundTrip: TimeInterval)? {
-        guard let index = outstanding.firstIndex(where: { $0.bytes == bytes && $0.nonce == nonce }) else { return nil }
-        let sentAt = outstanding.remove(at: index).sentAt
-        let roundTrip = now - sentAt
-        guard roundTrip >= 0, roundTrip < Self.lifetime else { return nil }
-        return (sentAt, roundTrip)
-    }
-
-    package mutating func clear() {
-        lastBytes = 0
-        outstanding.removeAll(keepingCapacity: true)
-    }
-}
-
 // A 1.25x burst plus DTLS overhead can outrun a metered link even
 // while the encoder is meeting its target. Use only locally timed,
 // authenticated challenges, independent of decode and repair delays.
@@ -390,10 +347,8 @@ public final class MediaSession: @unchecked Sendable {
     private weak var assistAnnouncedPeer: BoundedDatagramPeer?
     private var pendingDatagramPeers: [ObjectIdentifier: BoundedDatagramPeer] = [:]
     private var udpVerified = false
-    private var receivedChallenge = false
     private var challenges = MediaDatagramChallenges()
     private var lastPingAt: TimeInterval = 0
-    private var lastPongAt: TimeInterval = 0
     private var livenessResumedAt: TimeInterval = 0
     private var schedulingClock = MediaSchedulingClock()
     private var mediaTime: TimeInterval { schedulingClock.now }
@@ -403,8 +358,6 @@ public final class MediaSession: @unchecked Sendable {
     private var roundTrip: TimeInterval = 0.01
     // Higher RTT observed from unrepaired UDP reassembly feedback before the next challenge answers.
     private var observedDeliveryRoundTrip: (seconds: TimeInterval, sentAt: TimeInterval, observedAt: TimeInterval)?
-    // Send time of the newest answered challenge.
-    private var lastAnsweredChallengeAt: TimeInterval = 0
     private var controlRoundTrip: (milliseconds: Double, at: TimeInterval)?
     private var reportedLocalNetwork: Bool?
     private var videoPeer: Peer?
@@ -831,8 +784,7 @@ public final class MediaSession: @unchecked Sendable {
             self.refreshInteractiveDatagramAvailability()
             self.controlRoundTrip = nil
             self.udpJitter.reset()
-            self.receivedChallenge = false
-            self.challenges.clear()
+            self.challenges.invalidatePath()
             self.udpPeer?.close("媒体网络路径变化，需要重新验证")
             self.clearDatagrams()
         }
@@ -846,7 +798,7 @@ public final class MediaSession: @unchecked Sendable {
             let usingAlternate = self.udpPeer != nil && self.udpRelayed && !self.initialDatagramRelayed
             self.alternateEndpoint = nil; self.alternateProbePending = false; self.alternateRequested = false
             guard usingAlternate else { return }
-            self.udpVerified = false; self.receivedChallenge = false; self.challenges.clear()
+            self.udpVerified = false; self.challenges.invalidatePath()
             self.udpDirectPeer = false; self.udpDirectLocalLAN = false
             self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
@@ -1281,7 +1233,7 @@ public final class MediaSession: @unchecked Sendable {
     // out faster meanwhile.
     private func produceFastKeyFrame() {
         guard side == .host, var pending = transaction, pending.fast, pending.stage == .ready else { return }
-        if pending.awaitingLiveness, lastAnsweredChallengeAt < pending.livenessFrom { return }
+        if pending.awaitingLiveness, challenges.lastAnsweredChallengeAt < pending.livenessFrom { return }
         pending.awaitingLiveness = false; pending.stage = .producing; transaction = pending
         onProduceRecoveryFrame?()
     }
@@ -1519,8 +1471,7 @@ public final class MediaSession: @unchecked Sendable {
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
         udpDirectPeer = false; udpDirectLocalLAN = false
         retryRelayKeyframeAtTargetRate = false
-        udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
-        lastAnsweredChallengeAt = 0
+        udpPeer = peer; udpVerified = false; challenges = MediaDatagramChallenges()
         observedDeliveryRoundTrip = nil
         if decodeWindowEnabled { refreshHostFrameWindow() }
         refreshInteractiveDatagramAvailability()
@@ -1584,11 +1535,10 @@ public final class MediaSession: @unchecked Sendable {
         guard !paused, udpPeer != nil, let nonce = try? randomBytes(16) else { return }
         let now = SessionClock.uptime
         lastPingAt = now
-        let overdue = mediaTime - max(lastPongAt, livenessResumedAt) >= 0.36
+        let overdue = mediaTime - max(challenges.lastPongAt, livenessResumedAt) >= 0.36
         let testMedia = mediaProbeNegotiated && (!udpVerified || policy.phase == .probingRecovery || overdue)
-        let bytes = challenges.nextBytes(testMedia: testMedia)
-        var payload = Data([1]); payload.append(nonce); payload.append(Data(count: bytes - payload.count))
-        if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime, bytes: bytes) }
+        guard let payload = challenges.request(nonce: nonce, testMedia: testMedia) else { return }
+        if sendDatagram(payload) { challenges.sent(nonce, at: mediaTime, bytes: payload.count) }
     }
 
     private func receiveDatagram(_ data: Data) {
@@ -1603,22 +1553,16 @@ public final class MediaSession: @unchecked Sendable {
         do {
             switch kind {
             case 1:
-                guard data.count == MediaDatagramChallenges.standardBytes ||
-                        (mediaProbeNegotiated && data.count == MediaDatagramChallenges.mediaBytes) else { return }
-                receivedChallenge = true
-                var response = data; response[response.startIndex] = 2
+                guard let response = challenges.response(to: data, media: mediaProbeNegotiated) else { return }
                 sendDatagram(response)
-                if !paused, !udpVerified, lastPongAt > 0, mediaTime - lastPongAt < 1 {
+                if !paused, !udpVerified, challenges.hasFreshEcho(at: mediaTime) {
                     verifiedUDP(receivedPong: false)
                 }
             case 2:
-                guard !paused, data.count == MediaDatagramChallenges.standardBytes ||
-                        (mediaProbeNegotiated && data.count == MediaDatagramChallenges.mediaBytes) else { return }
+                guard !paused else { return }
                 let now = mediaTime
-                guard let sample = challenges.answer(data.dropFirst().prefix(16), at: now, bytes: data.count) else { return }
+                guard let sample = challenges.receiveEcho(data, at: now, media: mediaProbeNegotiated) else { return }
                 let measured = sample.roundTrip
-                lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
-                lastPongAt = now
                 progress.pong = SessionClock.now
                 if sample.sentAt >= schedulingClock.lastGapAt {
                     policy.recoveryEcho(sent: sample.sentAt, received: now, full: data.count == MediaDatagramChallenges.mediaBytes)
@@ -1642,7 +1586,7 @@ public final class MediaSession: @unchecked Sendable {
                     }
                 }
                 onAuthenticatedUDPPong?(SessionClock.now)
-                if receivedChallenge { verifiedUDP() }
+                if challenges.receivedChallenge { verifiedUDP() }
                 if transaction?.awaitingLiveness == true { produceFastKeyFrame() }
             case 3, Self.repairedFragmentKind, Self.interleavedFragmentKind:
                 let striped = kind == Self.interleavedFragmentKind
@@ -1946,7 +1890,7 @@ public final class MediaSession: @unchecked Sendable {
     private var canLimitDecodeWindow: Bool {
         decodeWindowEnabled && active?.path == .udp && transaction == nil && !recoveryHold && !paused && !configurationSuspended
             && udpVerified && hasMeasuredRoundTrip && !schedulingClock.hasRecentGap
-            && MediaDecodeWindow.allows(roundTrip: effectiveRoundTripSeconds, lastPongAt: lastPongAt, at: mediaTime)
+            && MediaDecodeWindow.allows(roundTrip: effectiveRoundTripSeconds, lastPongAt: challenges.lastPongAt, at: mediaTime)
     }
 
     private var tracksLowRatePacing: Bool {
@@ -2927,7 +2871,7 @@ public final class MediaSession: @unchecked Sendable {
             resetReferenceAttempt()
             requestRecovery(mediaFailure: true)
         }
-        let pongAge = mediaTime - max(lastPongAt, livenessResumedAt)
+        let pongAge = mediaTime - max(challenges.lastPongAt, livenessResumedAt)
         if udpPeer != nil {
             let interval = transaction?.awaitingLiveness == true ? Self.fastRequestInterval
                 : MediaDatagramChallenges.keepaliveInterval(activeUDP: udpVerified && active?.path == .udp,
@@ -2960,7 +2904,7 @@ public final class MediaSession: @unchecked Sendable {
             }
             if udpAvailable, pendingReliableSwitch == nil {
                 if initialDatagramRelayed, transaction == nil, udpVerified, policy.probeID != nil,
-                   lastPongAt > 0, mediaTime - lastPongAt < 1 {
+                   challenges.hasFreshEcho(at: mediaTime) {
                     promoteVerifiedProbe()
                 }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
@@ -3005,7 +2949,7 @@ public final class MediaSession: @unchecked Sendable {
                 // UDP RTT, or the initial 10 ms estimate, as evidence that the current video path is healthy.
                 var measuredRoundTrip = controlRoundTrip.flatMap { $0.at >= sampleStartedAt ? $0.milliseconds : nil }
                 let isActiveUDP = (transaction?.path ?? active?.path) == .udp && udpVerified
-                if isActiveUDP, lastPongAt > 0, mediaTime - lastPongAt < 1 {
+                if isActiveUDP, challenges.hasFreshEcho(at: mediaTime) {
                     measuredRoundTrip = max(measuredRoundTrip ?? 0, roundTrip * 1_000)
                 }
                 let windowJitter = udpJitter.takeWindowMilliseconds()
@@ -3141,7 +3085,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func retireDatagramPath() {
         let previous = udpPeer
-        udpPeer = nil; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
+        udpPeer = nil; udpVerified = false; challenges = MediaDatagramChallenges()
         udpDirectPeer = false; udpDirectLocalLAN = false
         observedDeliveryRoundTrip = nil
         refreshInteractiveDatagramAvailability()

@@ -157,6 +157,8 @@ public final class MediaSession: @unchecked Sendable {
     public var onState: ((String) -> Void)?
     // Viewer only, on the media queue: a new transaction moves video to another path (labels match onState).
     public var onPathSwitch: ((String, MediaSwitchCause) -> Void)?
+    /// Host and viewer. Includes aborted attempts, same-path recoveries and probe outcomes.
+    public var onPathDiagnostic: ((MediaPathDiagnostic) -> Void)?
     /// Viewer only, set before start. A bridge can still be waiting for an authenticated
     /// UDP mapping when the host offers video. Let TCP start without spending the UDP probe.
     public var initialDatagramPathReady: (@Sendable () -> Bool)?
@@ -248,6 +250,7 @@ public final class MediaSession: @unchecked Sendable {
         let path: Path
         let started: TimeInterval
         var stage: Stage = .preparing
+        var cause: MediaSwitchCause?
         var packet: VideoPacket?
         var diagnostic: PerformanceDiagnostics.Token?
         var frameSubmitted = false
@@ -474,6 +477,7 @@ public final class MediaSession: @unchecked Sendable {
     private var sampleDirectReduction = false
     private var lastVideoAt: TimeInterval = 0
     private var lastDecodedAt: TimeInterval?
+    private var progress = MediaProgress()
 
     public static func host(control: Peer, key: PairingKey, port: UInt16, settings: StreamSettings,
                             relayRouting: Bool = false, udpEnabled: Bool = true, applicationOnly: Bool = false,
@@ -859,6 +863,9 @@ public final class MediaSession: @unchecked Sendable {
             guard self.udpDirectPeer != direct || self.udpDirectLocalLAN != normalizedLAN else { return }
             self.udpDirectPeer = direct
             self.udpDirectLocalLAN = normalizedLAN
+            if let active = self.active, active.path == .udp, self.udpRelayed {
+                self.trace(.outerChanged, path: .udp, epoch: active.stream.transportEpoch)
+            }
             self.policy.resetRecoveryEvidence(now: self.mediaTime)
             self.observedDeliveryRoundTrip = nil
             self.deliveryEstimator.reset()
@@ -953,6 +960,9 @@ public final class MediaSession: @unchecked Sendable {
     public func stop() {
         queue.async { [self] in
             guard !self.stopped else { return }
+            if let pending = self.transaction, pending.stage != .committed {
+                self.trace(.aborted, pending, failure: .cancelled)
+            }
             self.stopped = true
             self.refreshInteractiveDatagramAvailability()
             _ = self.policy.stop()
@@ -1132,9 +1142,11 @@ public final class MediaSession: @unchecked Sendable {
         switch value.operation {
         case .prepare:
             guard side == .host else { throw DeskError.invalid("媒体切换请求方向无效") }
+            var request = Transaction(id: id, stream: stream, path: path, started: deliveryTime(for: path))
+            request.cause = value.switchCause.flatMap(MediaSwitchCause.init(diagnosticCode:))
             if let current = transaction {
                 guard current.id == id else {
-                    sendTransaction(.abort, Transaction(id: id, stream: stream, path: path, started: SessionClock.now))
+                    rejectPreparation(request)
                     return
                 }
                 guard current.stream == stream, current.path == path else { throw DeskError.invalid("媒体事务标识冲突") }
@@ -1144,13 +1156,14 @@ public final class MediaSession: @unchecked Sendable {
             let canAwaitUDP = path == .udp && !udpVerified && (udpPeer != nil || !pendingDatagramPeers.isEmpty)
             guard transport > transportEpoch, codec > codecEpoch, !paused, !configurationSuspended,
                   path != .udp || udpVerified || canAwaitUDP, path != .tcp || videoBound else {
-                sendTransaction(.abort, Transaction(id: id, stream: stream, path: path, started: SessionClock.now))
+                rejectPreparation(request)
                 return
             }
             resetReferenceAttempt()
             transportEpoch = transport; codecEpoch = codec
             recoveryHold = true
-            var pending = Transaction(id: id, stream: stream, path: path, started: deliveryTime(for: path))
+            var pending = request
+            trace(.requested, pending)
             pending.diagnostic = diagnostics?.start()
             // The viewer coordinates switches and already holds this stream's receiver when it asks for the
             // short exchange. This side's own view of the active path can lag an aborted commit, so it is not consulted.
@@ -1193,6 +1206,7 @@ public final class MediaSession: @unchecked Sendable {
             if pending.stage == .producing {
                 let header = MediaFrameHeader(stream: stream, frameID: 1, isIDR: true)
                 // This reliable, transaction-bound confirmation may precede the UDP ACK.
+                progress.feedback = SessionClock.now
                 handleSendEvents(cache?.handle(try MediaFeedback(kind: .decoded, header: header), estimatedRoundTrip: roundTrip) ?? [])
                 guard transaction?.id == id else { return }
             }
@@ -1213,7 +1227,7 @@ public final class MediaSession: @unchecked Sendable {
             active = (stream, path, pending.localNetwork); transaction = nil; recoveryHold = false
             retryRelayKeyframeAtTargetRate = false
             refreshInteractiveDatagramAvailability()
-            recordTransport(path)
+            recordTransport(pending)
             if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
             onState?(stateLabel(path)); onResumeFrames?()
         case .abort:
@@ -1249,7 +1263,7 @@ public final class MediaSession: @unchecked Sendable {
         active = (stream, path, pending.localNetwork)
         refreshInteractiveDatagramAvailability()
         diagnostics?.record(.mediaSwitch, since: pending.diagnostic, kind: .mediaFrame, identifier: 1)
-        recordTransport(path)
+        recordTransport(pending)
         onCommitStream?(stream, packet)
         _ = policy.mediaBecameUsable(epoch: policy.epoch, path: path == .udp ? .udp : .tcp, now: mediaTime)
         sendTransaction(.committed, pending)
@@ -1293,7 +1307,7 @@ public final class MediaSession: @unchecked Sendable {
         diagnostics?.record(.mediaSwitch, since: pending.diagnostic, kind: .mediaFrame, identifier: 1)
         active = (pending.stream, pending.path, pending.localNetwork); transaction = nil; recoveryHold = false
         refreshInteractiveDatagramAvailability()
-        recordTransport(pending.path)
+        recordTransport(pending)
         if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
         onState?(stateLabel(pending.path)); onResumeFrames?()
     }
@@ -1605,6 +1619,7 @@ public final class MediaSession: @unchecked Sendable {
                 let measured = sample.roundTrip
                 lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
                 lastPongAt = now
+                progress.pong = SessionClock.now
                 if sample.sentAt >= schedulingClock.lastGapAt {
                     policy.recoveryEcho(sent: sample.sentAt, received: now, full: data.count == MediaDatagramChallenges.mediaBytes)
                     if tracksLowRatePacing {
@@ -1818,6 +1833,8 @@ public final class MediaSession: @unchecked Sendable {
         transportEpoch += 1; codecEpoch += 1
         var pending = Transaction(id: UUID(), stream: MediaStreamID(sessionID: sessionID,
             transportEpoch: transportEpoch, codecEpoch: codecEpoch), path: path, started: deliveryTime(for: path))
+        pending.cause = cause
+        trace(.requested, pending)
         pending.localNetwork = localNetworkClassification(path) ?? false
         pending.diagnostic = diagnostics?.start()
         transaction = pending
@@ -1843,8 +1860,17 @@ public final class MediaSession: @unchecked Sendable {
         sendFastRequest()
     }
 
-    private func abortTransaction(retry: Bool, notify: Bool = true, mediaFailure: Bool = false) {
+    private func rejectPreparation(_ request: Transaction) {
+        trace(.aborted, request, failure: .rejected)
+        sendTransaction(.abort, request)
+    }
+
+    private func abortTransaction(retry: Bool, notify: Bool = true, mediaFailure: Bool = false,
+                                  failure: MediaPathDiagnostic.Failure? = nil) {
         guard let pending = transaction else { return }
+        let reason = failure ?? (mediaFailure ? .delivery : !notify ? .remote : retry ? .unavailable : .cancelled)
+        let reattempt = side == .viewer && retry && !(mediaFailure && pending.path == .udp)
+        trace(.aborted, pending, failure: reason, retry: reattempt ? 0.5 : nil)
         if side == .host, udpRelayed, pending.path == .udp, active?.path != .udp, pending.frameSubmitted, mediaFailure {
             retryRelayKeyframeAtTargetRate = true
         }
@@ -2279,7 +2305,7 @@ public final class MediaSession: @unchecked Sendable {
                         let events = self.receiver?.decoded(frame.header, success: success, onConfirmed: confirmed) ?? []
                         self.handleReceiveEvents(events, decoderFailure: !success)
                         if !success, self.transaction?.stream == frame.header.stream {
-                            self.abortTransaction(retry: true)
+                            self.abortTransaction(retry: true, failure: .decoder)
                             return
                         }
                         if success, var pending = self.transaction, pending.stream == frame.header.stream,
@@ -2310,14 +2336,17 @@ public final class MediaSession: @unchecked Sendable {
                     }
                     recordDuration(.mediaReassembly, seconds: waited, identifier: feedback.header.frameID)
                 }
-                if feedback.kind == .expired { diagnostics?.recordValue(.mediaExpired, 1, kind: .mediaFrame, identifier: feedback.header.frameID) }
+                if feedback.kind == .nack { progress.repair = SessionClock.now }
+                if feedback.kind == .expired { progress.expired = SessionClock.now; diagnostics?.recordValue(.mediaExpired, 1, kind: .mediaFrame, identifier: feedback.header.frameID) }
                 if !decoderFailure || feedback.kind != .expired { sendFeedback(feedback) }
             case .recoveryRequired(let header):
                 let udp = (transaction?.path ?? active?.path) == .udp
                 let deliveryFailed = (udp || hasDeliveryFailureEvidence) && !decoderFailure && !reassembledLocally.contains(header)
                 // The reassembler invalidated this entire prediction chain.
                 reassembledLocally = reassembledLocally.filter { $0.stream != header.stream }
-                if transaction?.stream == header.stream { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
+                if transaction?.stream == header.stream {
+                    abortTransaction(retry: true, mediaFailure: deliveryFailed, failure: decoderFailure ? .decoder : nil)
+                }
                 else if deliveryFailed, canRefresh(header), decoding.isEmpty {
                     // The expired feedback already asks the sender to repair the
                     // chain. A lost request or absent token must never stall it.
@@ -2401,6 +2430,7 @@ public final class MediaSession: @unchecked Sendable {
         if viaControl, udp, feedback.kind != .decoded { return }
         if feedback.kind == .decoded, feedback.header == targetHeader, targetHeader.isIDR, targetHeader.frameID == 1,
            transaction?.fast == true, transaction?.stream == targetHeader.stream {
+            progress.feedback = SessionClock.now
             commitFastHostTransaction()
             return
         }
@@ -2415,6 +2445,11 @@ public final class MediaSession: @unchecked Sendable {
             // Its delivery time now includes a repair round trip, which is loss rather than queueing.
             deliverySentAt.removeValue(forKey: targetHeader)
             accepted = filtered
+        }
+        if accepted.header == targetHeader {
+            progress.feedback = SessionClock.now
+            if accepted.kind == .nack { progress.repair = progress.feedback }
+            if accepted.kind == .expired { progress.expired = progress.feedback }
         }
         if !(viaControl && udp), feedback.kind == .reassembled || feedback.kind == .decoded,
            let sent = deliverySentAt.removeValue(forKey: feedback.header) {
@@ -2874,11 +2909,11 @@ public final class MediaSession: @unchecked Sendable {
         let uptime = SessionClock.uptime
         let now = SessionClock.now
         if let pending = transaction, pending.awaitingUDPVerification, mediaTime - pending.started >= 0.35 {
-            abortTransaction(retry: true)
+            abortTransaction(retry: true, failure: .timeout)
         } else if let pending = transaction, (pending.path != .udp || side == .host),
                   deliveryTime(for: pending.path) - pending.started > MediaBufferLimits.transactionLifetime {
             let header = MediaFrameHeader(stream: pending.stream, frameID: 1, isIDR: true)
-            abortTransaction(retry: true, mediaFailure: pending.path != .udp && hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header))
+            abortTransaction(retry: true, mediaFailure: pending.path != .udp && hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header), failure: .timeout)
         }
         if side == .host { checkVideoSendBacklog(now: now) }
         else if reliableInputNegotiated {
@@ -3029,15 +3064,25 @@ public final class MediaSession: @unchecked Sendable {
         guard side == .viewer, !stopped else { return }
         for action in actions {
             switch action {
-            case .beginProbe: startUDP(); if udpPeer != nil { sendPing() }
+            case .beginProbe:
+                trace(.probeStarted, path: .udp, cause: .policy(policy.phase == .probingRecovery ? .recoveryProbe : .initialProbe))
+                startUDP(); if udpPeer != nil { sendPing() }
             case .cancelProbe:
-                if policy.lastReason == .probeFailed || policy.lastReason == .probeTimeout { retireDatagramPath() }
+                if let reason = policy.lastReason, reason == .probeFailed || reason == .probeTimeout {
+                    if !policy.paused {
+                        trace(.probeFailed, path: .udp, cause: .policy(reason), retry: policy.nextRecoveryAt.map { $0 - mediaTime })
+                    }
+                    retireDatagramPath()
+                }
                 // A failed alternate resumes the reliable retry it deferred, so delivery failures stay bounded.
                 if alternateRetryDeferred, !paused {
                     alternateRetryDeferred = false
                     if policy.targetPath == .tcp, transaction == nil { retryAt = SessionClock.now; retryPath = nil }
                 }
             case .selectPath(let path, _, let reason):
+                if path == .tcp, let deadline = policy.nextRecoveryAt {
+                    trace(.retryScheduled, path: .udp, cause: .policy(reason), retry: deadline - mediaTime)
+                }
                 if path == .tcp, reason == .noPong { retireDatagramPath() }
                 if transaction != nil { abortTransaction(retry: false) }
                 else { retryAt = 0; retryPath = nil }
@@ -3051,6 +3096,7 @@ public final class MediaSession: @unchecked Sendable {
             case .retryUDP:
                 // The lower quality requested with this failure reaches the host before the fresh keyframe.
                 if transaction != nil { abortTransaction(retry: false) }
+                trace(.retryScheduled, path: .udp, cause: .retry, retry: MediaPathPolicy.udpRetryDelay)
                 retryAt = SessionClock.now + MediaPathPolicy.udpRetryDelay; retryPath = .udp
             case .restartSession: control.close("媒体传输代次已耗尽，请重新连接", retryable: true)
             }
@@ -3110,7 +3156,8 @@ public final class MediaSession: @unchecked Sendable {
     private func transactionControl(_ operation: MediaControl.Operation, _ value: Transaction, mediaFailure: Bool? = nil) -> MediaControl {
         MediaControl(operation, sessionID: value.stream.sessionID, transactionID: value.id,
             transportEpoch: value.stream.transportEpoch, codecEpoch: value.stream.codecEpoch, path: value.path.rawValue,
-            mediaFailure: mediaFailure, fast: operation == .prepare && value.fast ? true : nil)
+            mediaFailure: mediaFailure, fast: operation == .prepare && value.fast ? true : nil,
+            switchCause: operation == .prepare ? value.cause?.diagnosticCode : nil)
     }
 
     private func sendTransaction(_ operation: MediaControl.Operation, _ value: Transaction, mediaFailure: Bool? = nil) {
@@ -3142,7 +3189,34 @@ public final class MediaSession: @unchecked Sendable {
         diagnostics?.recordValue(metric, value, kind: .mediaFrame, identifier: identifier)
     }
 
-    private func recordTransport(_ path: Path) {
+    private func trace(_ phase: MediaPathDiagnostic.Phase, _ pending: Transaction,
+                       failure: MediaPathDiagnostic.Failure? = nil, retry: TimeInterval? = nil) {
+        trace(phase, path: pending.path, epoch: pending.stream.transportEpoch, cause: pending.cause,
+              failure: failure, retry: retry)
+    }
+
+    private func trace(_ phase: MediaPathDiagnostic.Phase, path: Path, epoch: UInt32? = nil,
+                       cause: MediaSwitchCause? = nil, failure: MediaPathDiagnostic.Failure? = nil,
+                       retry: TimeInterval? = nil) {
+        guard let onPathDiagnostic, let sessionID else { return }
+        let now = SessionClock.now
+        func age(_ at: TimeInterval?) -> Int? { MediaPathDiagnostic.milliseconds(at.map { now - $0 }) }
+        let relay = path == .udp && (udpRelayed || initialDatagramRelayed)
+        onPathDiagnostic(MediaPathDiagnostic(
+            connectionID: MediaPathDiagnostic.connectionID(for: sessionID), phase: phase,
+            epoch: epoch, path: path, relayedUDP: relay, directPeer: relay && udpDirectPeer,
+            cause: cause, failure: failure, retryMilliseconds: MediaPathDiagnostic.milliseconds(retry),
+            retryAttempt: retry != nil && policy.recoveryAttempt > 0 ? policy.recoveryAttempt : nil,
+            pongAge: age(progress.pong), videoAge: age(lastVideoAt > 0 ? lastVideoAt : nil),
+            decodeAge: age(lastDecodedAt), feedbackAge: age(progress.feedback),
+            repairAge: age(progress.repair), expiredAge: age(progress.expired),
+            incompleteRepair: receiver?.hasIncompleteRepair == true,
+            settledFragments: sampleSettledFragments, lostFragments: sampleLostFragments))
+    }
+
+    private func recordTransport(_ pending: Transaction) {
+        trace(.committed, pending)
+        let path = pending.path
         diagnostics?.recordValue(.mediaTransport, path == .udp ? 1 : path == .tcp ? 2 : 3, kind: .mediaFrame)
     }
 

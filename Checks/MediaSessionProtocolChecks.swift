@@ -2,6 +2,25 @@ import Foundation
 import QuietDeskCore
 
 func runMediaSessionProtocolChecks() {
+    run("Media switch diagnostic codes are optional, bounded and confined to prepare") {
+        let id = UUID(uuidString: "12345678-1234-5678-9abc-def012345678")!
+        try check(MediaPathDiagnostic.connectionID(for: id) == 829710127, "Cross-platform session trace changed")
+        func prepare(_ code: Int?) throws -> MediaControl {
+            let message = try MediaControl(.prepare, sessionID: id, transactionID: UUID(), transportEpoch: 1,
+                                           codecEpoch: 1, path: "udp", switchCause: code).message()
+            return try MediaControl.read(message.payload)
+        }
+        try check(prepare(nil).switchCause == nil, "Legacy preparation gained a reason")
+        let causes: [MediaSwitchCause] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout]
+        for cause in causes + MediaPathReason.allCases.map(MediaSwitchCause.policy) {
+            let observed = try prepare(cause.diagnosticCode)
+            try check(observed.switchCause.flatMap(MediaSwitchCause.init(diagnosticCode:)) == cause, "Lost switch cause")
+        }
+        try check(prepare(255).switchCause.flatMap(MediaSwitchCause.init(diagnosticCode:)) == nil, "Unknown cause became policy")
+        try rejects("Out of bounds reason") { _ = try prepare(256) }
+        try rejects("Invalid reason") { _ = try prepare(0) }
+        try rejects("Unexpected reason") { try MediaControl(.request, switchCause: 14).validate() }
+    }
     run("Screen scroll patches require explicit request and offer and leave legacy messages unchanged") {
         let legacy = try MediaControl(.request).message()
         try check(MediaControl.read(legacy.payload).scrollPatchV1 == nil

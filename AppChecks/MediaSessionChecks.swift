@@ -102,6 +102,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let reportRoundTrips = Box<[Double]>([]), reportFragments = Box((trial: 0, committed: 0, lost: 0))
     let reportResumeFrame = DispatchSemaphore(value: 0), reportTailFrame = DispatchSemaphore(value: 0)
     let reportPongSeen = DispatchSemaphore(value: 0)
+    let hostTrace = Box<[MediaPathDiagnostic]>([])
+    let viewerTrace = Box<[MediaPathDiagnostic]>([])
     let pathSwitches=Box<[(String,MediaSwitchCause)]>([])
     let overlapSent=Box(false)
     let cursorID = UUID()
@@ -182,6 +184,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                     if !schedulingStall { session?.sendVideo(nextPacket(false)) }
                     hostResumed.signal()
                 }
+                session.onPathDiagnostic = { event in hostTrace.update { $0.append(event) } }
                 session.onState={ state in print("HOST",state) }
                 session.onAcknowledged={ seq in
                     if applicationOnly, seq == 0 { discarded.signal() }
@@ -279,6 +282,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 if localRoutes.get().last != false { errors.update{$0.append("Loopback reduction preceded its non-LAN classification")} }
                 reductions.update{$0.append(cause)}
             }
+            session.onPathDiagnostic = { event in viewerTrace.update { $0.append(event) } }
             session.onPathSwitch={ label,cause in pathSwitches.update{$0.append((label,cause))} }
             session.onSample={ sample in
                 if localRoutes.get().last != false || sample.isLocalNetwork {
@@ -419,11 +423,22 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         DispatchQueue.global().asyncAfter(deadline:.now()+0.2) { checked.signal() }
         try wait(checked,"Cancellation fence did not settle")
         try require(committedCount.get()==0,"A late decoder callback committed after stop")
+        try require(viewerTrace.get().last?.failure == .cancelled, "Stop lost the outstanding candidate")
         return
     }
     try wait(committed,"No committed media stream; states \(states.get()), errors \(errors.get())",seconds:10)
     try wait(pathStable,"Committed path state was not published")
     try wait(hostResumed,"Initial host commit did not resume")
+    func requireMatchedCommit() throws {
+        guard let a = viewerTrace.get().last(where: { $0.phase == .committed }),
+              let b = hostTrace.get().last(where: { $0.phase == .committed }) else {
+            throw Failure(message: "Missing committed path diagnostics")
+        }
+        try require(a.connectionID == b.connectionID && a.epoch == b.epoch && a.cause != nil && a.cause == b.cause
+                    && a.path == b.path && a.decodeAge != nil && a.videoAge != nil,
+                    "Media endpoints disagree on committed transition or progress: \(a), \(b)")
+    }
+    try requireMatchedCommit()
     if delayedDatagramBinding {
         try require(states.get().last == "TCP 视频" && pathSwitches.get().count == 1,
                     "Video did not start on TCP while the UDP binding was pending")
@@ -603,6 +618,11 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         try wait(pathStable,"Fallback path state was not published")
         try require(states.get().last=="TCP 视频","UDP path failure selected the wrong fallback")
         try require(pathSwitches.get().last?.0=="TCP 视频","UDP fallback did not report its route change \(pathSwitches.get())")
+        try wait(hostResumed, "Missing host commit on fallback")
+        try requireMatchedCommit()
+        try require(viewerTrace.get().contains { $0.phase == .retryScheduled && $0.cause == .policy(.noPong)
+                    && $0.retryMilliseconds == 30_000 && $0.pongAge != nil && $0.videoAge != nil && $0.decodeAge != nil },
+                    "Fallback lost the cause, last media progress or cooldown")
         if restoreUDP {
             let fallbackTime=SessionClock.now
             try wait(committed,"Healthy UDP did not recover after cooldown",seconds:37)

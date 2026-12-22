@@ -57,6 +57,8 @@ public struct MediaControl: Codable, Sendable {
     public let scrollPatchV1: Bool?
     // Prepare only, after fastRecovery was negotiated: this transaction uses that shorter exchange.
     public let fast: Bool?
+    /// Optional viewer observation on prepare only. Never a policy input.
+    public let switchCause: Int?
     // Exchanged on the desktop control connection after both peers advertise the capability.
     public let peerAssistV1: Bool?
     // Negotiated over request/offer: keys, clicks and scrolls carry `reliableSequence` and may use acknowledged datagrams.
@@ -74,7 +76,7 @@ public struct MediaControl: Codable, Sendable {
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil,
                 reliableInputV1: Bool? = nil, timedFragmentsV1: Bool? = nil, interleavedFECV1: Bool? = nil,
-                referenceRefreshV1: Bool? = nil, relayMediaV1: Bool? = nil, mediaProbeV1: Bool? = nil) {
+                referenceRefreshV1: Bool? = nil, relayMediaV1: Bool? = nil, mediaProbeV1: Bool? = nil, switchCause: Int? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -98,6 +100,7 @@ public struct MediaControl: Codable, Sendable {
         self.relayMediaV1 = relayMediaV1
         self.mediaProbeV1 = mediaProbeV1
         self.scrollPatchV1 = scrollPatchV1
+        self.switchCause = switchCause
         self.fast = fast
         self.peerAssistV1 = peerAssistV1
         self.peerDatagramID = peerDatagramID
@@ -127,6 +130,7 @@ public struct MediaControl: Codable, Sendable {
               referenceRefreshV1 == nil || operation == .request || operation == .offer,
               scrollPatchV1 == nil || operation == .request || operation == .offer,
               fast == nil || operation == .prepare,
+              switchCause.map({ operation == .prepare && (1...255).contains($0) }) ?? true,
               peerAssistV1 == nil || operation == .request || operation == .offer,
               reliableInputV1 == nil || operation == .request || operation == .offer,
               peerDatagramID == nil || operation == .peerCandidates,

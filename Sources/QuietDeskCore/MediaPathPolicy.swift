@@ -10,7 +10,7 @@ public enum MediaBottleneck: String, Sendable {
     case network, encoder, decoder
 }
 
-public enum MediaPathReason: String, Sendable {
+public enum MediaPathReason: String, CaseIterable, Sendable {
     case initialProbe, recoveryProbe, probeTimeout, probeFailed, noPong, mediaTimeout, networkDegraded, epochExhausted
 }
 
@@ -18,6 +18,14 @@ public enum MediaPathReason: String, Sendable {
 public enum MediaSwitchCause: Equatable, Sendable {
     case initial, recovery, retry, auxiliaryClosed, relayHandshakeTimeout
     case policy(MediaPathReason)
+
+    /// Unknown peer codes have no effect on the local policy.
+    public init?(diagnosticCode: Int) {
+        let cases: [Self] = [.initial, .recovery, .retry, .auxiliaryClosed, .relayHandshakeTimeout]
+        guard let cause = (cases + MediaPathReason.allCases.map(Self.policy)).first(where: { $0.diagnosticCode == diagnosticCode })
+        else { return nil }
+        self = cause
+    }
 
     public var diagnosticCode: Int {
         switch self {

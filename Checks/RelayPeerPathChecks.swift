@@ -32,6 +32,10 @@ private final class SimulatedPeerNetwork {
     var dropNextRelayPackets = 0
     var blackhole = false
     var dropViewerToHost = false
+    var legacyProbePeer = false
+    var dropLargeReplies = false
+    var largeChecks = 0
+    var largeReplies = 0
     var dropNominationAck = false
     var sameLAN = false
     var clockStep = 10
@@ -98,6 +102,7 @@ private final class SimulatedPeerNetwork {
             switch action {
             case .state(let state): sender.states.append(state)
             case .sendViaRelay(let data):
+                if legacyProbePeer, data.count > 5, data[5] & 0x7f == RelayPeerAgent.Kind.videoProbe.rawValue { continue }
                 if dropNextRelayPackets > 0 {
                     dropNextRelayPackets -= 1
                     continue
@@ -112,6 +117,13 @@ private final class SimulatedPeerNetwork {
     }
 
     func send(_ data: Data, from sender: Endpoint, to destination: RelayPeerAddress) {
+        if data.count == RelayPeerAgent.overhead + RelayPeerAgent.maximumPayloadBytes,
+           data[5] == RelayPeerAgent.Kind.videoProbe.rawValue {
+            if sender === host {
+                largeReplies += 1
+                if dropLargeReplies { return }
+            } else { largeChecks += 1 }
+        }
         if dropNominationAck, data.count > 5, data[5] == RelayPeerAgent.Kind.nominateAck.rawValue { return }
         let peer = sender === viewer ? host : viewer
         let source: RelayPeerAddress
@@ -817,7 +829,7 @@ func runRelayPeerPathChecks() {
             try check(network.host.agent.directMediaFailed(now: network.now).isEmpty, "Host overrode the viewer")
             network.dropViewerToHost = true
             let release = network.viewer.agent.directMediaFailed(now: network.now)
-            try check(release.count == 3, "Expected direct and relay releases plus a path update")
+            try check(release.count == 4, "Expected both releases, the optional probe offer and a path update")
             network.perform(release, by: network.viewer)
             network.run(for: 0.2)
             try check(network.viewer.agent.state == .relay && network.host.agent.selected == nil, "Host kept sending on P2P")
@@ -828,7 +840,55 @@ func runRelayPeerPathChecks() {
             try check(network.viewer.agent.state == .relay, "Refreshed candidates bypassed the relay hold")
             network.run(for: 8)
             try check(network.bothDirect, "Direct checks never resumed after the hold")
+            try check(network.largeReplies > 0, "Promoted a recovered path without verifying media-size datagrams")
         }
+    }
+    run("Failed video-size checks never displace a working relay and back off until recovery") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.announce(); network.run(for: 3)
+        try check(network.bothDirect && network.largeChecks == 0, "Added a probe to initial punching")
+        network.dropLargeReplies = true
+        network.perform(network.viewer.agent.directMediaFailed(now: network.now), by: network.viewer)
+        network.run(for: 63)
+        let round = network.viewer.agent.lastProbeSummary
+        try check(network.viewer.agent.state == .relay && network.host.agent.selected == nil, "Failed validation hijacked video")
+        try check((round?.directReplies ?? 0) > 0 && round?.reason == .videoProbeFailed && round?.nomination == false,
+                  "Small checks incorrectly authorized a nomination")
+        try check((1...4).contains(network.largeReplies) && (1...4).contains(network.largeChecks), "Datagram checks expected 1 to 4, saw \(network.largeChecks) requests and \(network.largeReplies) replies")
+        network.dropLargeReplies = false
+        network.run(for: 65)
+        try check(network.viewer.agent.state == .relay, "Retried the same failed video path every minute")
+        network.run(for: 57)
+        try check(network.bothDirect && network.sendVideo(Data([8, 9])), "A verified path could not recover")
+    }
+    run("A network refresh after losing direct video must still verify the new path") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.announce(); network.run(for: 3)
+        network.dropLargeReplies = true
+        network.perform(network.viewer.agent.directMediaFailed(now: network.now), by: network.viewer)
+        network.run(for: 1)
+        network.perform(network.viewer.agent.networkChanged(now: network.now), by: network.viewer)
+        network.run(for: 4)
+        try check(network.largeReplies > 0 && network.viewer.agent.state == .relay && network.host.agent.selected == nil,
+                  "A path update bypassed the negotiated video check")
+        network.dropLargeReplies = false
+        network.perform(network.viewer.agent.networkChanged(now: network.now), by: network.viewer)
+        network.run(for: 4)
+        try check(network.bothDirect, "Refused a recovered new network after valid video checks")
+    }
+    run("Losing the optional probe offer preserves legacy nominations and network changes reset video backoff") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.legacyProbePeer = true
+        network.announce(); network.run(for: 3)
+        network.perform(network.viewer.agent.directMediaFailed(now: network.now), by: network.viewer)
+        network.run(for: 64)
+        try check(network.bothDirect && network.largeChecks == 0, "Sent an unnegotiated probe")
+        network.perform(network.viewer.agent.directMediaFailed(now: network.now), by: network.viewer)
+        network.run(for: 64)
+        try check(network.viewer.agent.state == .relay, "Repeated legacy outages did not extend the relay hold")
+        network.perform(network.viewer.agent.networkChanged(now: network.now), by: network.viewer)
+        network.run(for: 4)
+        try check(network.bothDirect, "Network change did not give a new path a chance")
     }
     run("Automatic selection never abandons working P2P based on a stale relay reply") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)

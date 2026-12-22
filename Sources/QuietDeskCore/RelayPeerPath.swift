@@ -40,7 +40,7 @@ public enum RelayPeerPathState: Equatable, Sendable {
 public enum RelayPeerProbeReason: Int, Sendable {
     case notStarted = 1, disabled, waitingForAuthorization, notNegotiated, noCandidates
     case sendFailed, noReply, incomingChecksOnly, noNomination, nominationUnconfirmed
-    case direct, relayFaster, localNetworkBlocked, directLost
+    case direct, relayFaster, localNetworkBlocked, directLost, videoProbeFailed
 }
 
 /// Local, numeric observations for one check round. No addresses, ports,
@@ -49,6 +49,7 @@ public struct RelayPeerProbeSummary: Equatable, Sendable {
     public fileprivate(set) var outcome: RelayPeerPathState = .relay
     public fileprivate(set) var peerTrace: Int?
     public fileprivate(set) var statusOnly = false
+    fileprivate var videoProbeFailed = false
     private var observation: RelayPeerProbeReason?
 
     static func status(_ reason: RelayPeerProbeReason, state: RelayPeerPathState, trace: Int) -> Self {
@@ -77,6 +78,7 @@ public struct RelayPeerProbeSummary: Equatable, Sendable {
 
     public var reason: RelayPeerProbeReason {
         if let observation { return observation }
+        if videoProbeFailed { return .videoProbeFailed }
         if outcome.isDirect { return .direct }
         if outcome == .relayFaster { return .relayFaster }
         if targets == 0 { return .noCandidates }
@@ -187,10 +189,11 @@ public final class RelayPeerAgent {
         case state(RelayPeerPathState)
     }
 
-    enum Kind: UInt8 { case data, check, checkAck, nominate, nominateAck, release, attempt }
+    enum Kind: UInt8 { case data, check, checkAck, nominate, nominateAck, release, attempt, videoProbe }
     private enum Phase {
         case idle(next: TimeInterval?)
         case checking(started: TimeInterval, firstSuccess: TimeInterval?)
+        case verifyingVideo(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval)
         case nominating(RelayPeerAddress, RelayCandidate.Kind, transaction: UInt64, started: TimeInterval, nextSend: TimeInterval)
         case direct(since: TimeInterval)
         case expiredHostPath(RelayPeerAddress, notifyAfter: TimeInterval)
@@ -256,6 +259,9 @@ public final class RelayPeerAgent {
     private var preferPublic = true
     private var pending: [UInt64: Pending] = [:]
     private var failures = 0
+    private var videoFailures = 0
+    private var videoProbeOffer: UInt64?
+    private var videoProbeSupported = false
     private var hostChecksUntil: TimeInterval = 0
     private var lastDirectReceive: TimeInterval = 0
     private var lastRenominate: TimeInterval = 0
@@ -370,6 +376,9 @@ public final class RelayPeerAgent {
             if case .nominating(let target, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
                 return []
             }
+            if case .verifyingVideo(let target, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
+                return []
+            }
         }
         failures = 0
         return startAttempt(now)
@@ -377,6 +386,7 @@ public final class RelayPeerAgent {
 
     public func setMode(_ newMode: RelayPeerAssistMode, now: TimeInterval) -> [Action] {
         guard newMode != mode else { return [] }
+        videoFailures = 0
         let previous = mode
         mode = newMode
         degradedSince = nil
@@ -397,7 +407,7 @@ public final class RelayPeerAgent {
 
     /// The local network changed: our node-observed mapping and interface addresses are about to change too.
     public func networkChanged(now: TimeInterval) -> [Action] {
-        failures = 0; candidatesChanged = now
+        failures = 0; videoFailures = 0; candidatesChanged = now
         guard side == 0, mode != .off else { return [] }
         resetRelayComparison()
         pending = pending.filter { $0.value.target != nil }
@@ -418,13 +428,30 @@ public final class RelayPeerAgent {
     /// Small authenticated checks can keep succeeding when video fragments do not.
     /// Leave the DTLS session intact and give the node one chance to carry a keyframe.
     func directMediaFailed(now: TimeInterval) -> [Action] {
-        guard side == 0, case .direct = phase, selected != nil, recentRelayRTT(now) != nil else { return [] }
-        let actions = releaseNotice()
+        guard side == 0, case .direct(let since) = phase, selected != nil, recentRelayRTT(now) != nil else { return [] }
+        var actions = releaseNotice()
+        // Negotiate this optional QDP1 extension only after a real video
+        // outage. An older peer ignores kind 7 and keeps normal nominations.
+        if !videoProbeSupported {
+            let id = nextTransaction()
+            videoProbeOffer = id
+            var offer = Data(); offer.put(id)
+            if let packet = seal(.videoProbe, offer, viaRelay: true) { actions.append(.sendViaRelay(packet)) }
+        }
+        if now - since >= timing.stableReset { videoFailures = 0 }
         selected = nil
         pending.removeAll()
         mediaLossSample = nil
-        phase = .relayPreferred(until: now + timing.reevaluate)
-        return actions + setState(.relay)
+        return actions + holdAfterVideoFailure(now)
+    }
+
+    private func holdAfterVideoFailure(_ now: TimeInterval) -> [Action] {
+        // Keep trying in the background, without interrupting the relay
+        // every minute when only small packets get through.
+        videoFailures = min(videoFailures + 1, 3)
+        let scale: Double = videoFailures == 1 ? 1 : (videoFailures == 2 ? 2 : 5)
+        phase = .relayPreferred(until: now + timing.reevaluate * scale)
+        return setState(.relay)
     }
 
     public func observeMediaLoss(_ loss: Double?, now: TimeInterval) {
@@ -461,6 +488,8 @@ public final class RelayPeerAgent {
         switch kind {
         case .data:
             return (source == nil ? nil : payload, [])
+        case .videoProbe:
+            return (nil, receiveVideoProbe(payload, from: source, now: now))
         case .check:
             guard mode != .off, payload.count == 8 else { return (nil, []) }
             if let source {
@@ -545,6 +574,35 @@ public final class RelayPeerAgent {
         }
     }
 
+    // An 8-byte offer/echo uses the authenticated relay. The full-size
+    // echo is direct-only, never reflected to an unverified destination.
+    private func receiveVideoProbe(_ payload: Data, from source: RelayPeerAddress?, now: TimeInterval) -> [Action] {
+        guard mode != .off else { return [] }
+        guard let source else {
+            guard let id = Self.transaction(payload) else { return [] }
+            if side == 1, let reply = seal(.videoProbe, payload, viaRelay: true) {
+                videoProbeSupported = true
+                return [.sendViaRelay(reply)]
+            }
+            if id == videoProbeOffer { videoProbeSupported = true; videoProbeOffer = nil }
+            return []
+        }
+        guard videoProbeSupported, payload.count == Self.maximumPayloadBytes else { return [] }
+        if side == 1 {
+            guard verified(source), let reply = seal(.videoProbe, payload, viaRelay: false) else { return [] }
+            return [.send(reply, source)]
+        }
+        guard case .verifyingVideo(let target, let kind, let id, let started, _) = phase,
+              source == target, now < started + timing.nominate, Self.transaction(payload.prefix(8)) == id else { return [] }
+        return nominate(target, kind, now: now)
+    }
+
+    private func nominate(_ target: RelayPeerAddress, _ kind: RelayCandidate.Kind, now: TimeInterval) -> [Action] {
+        round.nomination = true
+        phase = .nominating(target, kind, transaction: nextTransaction(), started: now, nextSend: now)
+        return viewerTick(now)
+    }
+
     public func tick(now: TimeInterval) -> [Action] {
         expirePending(now)
         guard mode != .off else { return [] }
@@ -583,12 +641,25 @@ public final class RelayPeerAgent {
                     phase = .relayPreferred(until: now + timing.reevaluate)
                     return actions + setState(.relayFaster)
                 }
-                let id = nextTransaction()
-                round.nomination = true
-                phase = .nominating(best.address, best.kind, transaction: id, started: now, nextSend: now)
-                return actions + viewerTick(now)
+                // A path update can reset the hold early. It does not prove
+                // video delivery or cancel the negotiated check.
+                if videoProbeSupported {
+                    phase = .verifyingVideo(best.address, best.kind, transaction: nextTransaction(), started: now, nextSend: now)
+                    return actions + viewerTick(now)
+                }
+                return actions + nominate(best.address, best.kind, now: now)
             }
             return now - started >= timing.attempt ? actions + fail(now) : actions
+        case .verifyingVideo(let target, let kind, let id, let started, let nextSend):
+            if now >= started + timing.nominate {
+                round.videoProbeFailed = true
+                return holdAfterVideoFailure(now)
+            }
+            guard now >= nextSend else { return [] }
+            phase = .verifyingVideo(target, kind, transaction: id, started: started, nextSend: now + 0.25)
+            var payload = Data(); payload.put(id)
+            payload.append(Data(repeating: 0, count: Self.maximumPayloadBytes - payload.count))
+            return seal(.videoProbe, payload, viaRelay: false).map { [.send($0, target)] } ?? []
         case .nominating(let target, let kind, let id, let started, let nextSend):
             if now - started >= timing.nominate { return fail(now) }
             guard now >= nextSend else { return [] }

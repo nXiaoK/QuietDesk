@@ -6,19 +6,27 @@ use tokio::time::Instant;
 #[derive(Default)]
 pub(super) struct UdpTrials {
     pub relay_trial: Option<u8>,
+    pub interrupted_direct: bool,
     failed_openers: usize,
     interrupted: VecDeque<Instant>,
 }
 
 impl UdpTrials {
+    const MAX_OPENERS: usize = 3;
+
     pub fn opened(&mut self) {
         self.relay_trial = None;
+        self.interrupted_direct = false;
         self.failed_openers = 0;
     }
 
     pub fn retry_opener(&mut self) -> bool {
         self.failed_openers += 1;
-        self.failed_openers < 3
+        self.failed_openers < Self::MAX_OPENERS
+    }
+
+    pub fn last_direct_opener(&self) -> bool {
+        self.interrupted_direct && self.relay_trial.is_none() && self.failed_openers + 1 == Self::MAX_OPENERS
     }
 
     pub fn retry_playback(&mut self, now: Instant) -> bool {

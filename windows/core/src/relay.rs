@@ -787,27 +787,48 @@ type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
 enum RecoveryState {
     #[default]
     Idle,
-    Ready(Instant),
+    Direct {
+        at: Instant,
+        relay: bool,
+    },
     Requested(Instant),
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct MediaRecovery(Arc<Mutex<RecoveryState>>);
 
+impl RecoveryState {
+    const FRESH: Duration = Duration::from_millis(150);
+
+    fn relay_ready(&self, now: Instant) -> bool {
+        matches!(*self, Self::Direct { at, relay: true } if now.saturating_duration_since(at) < Self::FRESH)
+    }
+}
+
 impl MediaRecovery {
+    // A known direct path can restart its own video even if we have no
+    // recent authenticated relay reply. Only request() may ask to leave it.
+    pub(crate) fn direct(&self, now: Instant) -> bool {
+        matches!(*self.0.lock().unwrap(), RecoveryState::Direct { at, .. } if now.saturating_duration_since(at) < RecoveryState::FRESH)
+    }
+
+    pub(crate) fn relay_ready(&self, now: Instant) -> bool {
+        self.0.lock().unwrap().relay_ready(now)
+    }
+
     pub(crate) fn request(&self, now: Instant) -> bool {
         let mut state = self.0.lock().unwrap();
-        if matches!(*state, RecoveryState::Ready(at) if now.saturating_duration_since(at) < Duration::from_millis(150)) {
+        if state.relay_ready(now) {
             *state = RecoveryState::Requested(now);
             return true;
         }
         false
     }
 
-    pub(crate) fn poll(&self, now: Instant, eligible: bool) -> bool {
+    pub(crate) fn poll(&self, now: Instant, direct: bool, relay: bool) -> bool {
         let mut state = self.0.lock().unwrap();
-        let release = eligible && matches!(*state, RecoveryState::Requested(at) if now.saturating_duration_since(at) < Duration::from_millis(150));
-        *state = if eligible && !release { RecoveryState::Ready(now) } else { RecoveryState::Idle };
+        let release = direct && relay && matches!(*state, RecoveryState::Requested(at) if now.saturating_duration_since(at) < RecoveryState::FRESH);
+        *state = if direct && !release { RecoveryState::Direct { at: now, relay } } else { RecoveryState::Idle };
         release
     }
 }

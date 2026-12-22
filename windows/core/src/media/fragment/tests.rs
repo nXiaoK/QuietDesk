@@ -58,6 +58,44 @@ fn swift_records_match_both_directions_and_reordered_parts_make_one_frame() {
 }
 
 #[test]
+fn recovery_waits_for_new_data_but_neither_duplicates_nor_unusable_parity_extend_it() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let parts = originals(&mut RepairCache::new(stream()), &frame(1, PAYLOAD * 10 - 100), now);
+    assert_eq!(parts.len(), 10);
+    let mut rx = Receiver::new(stream());
+    assert!(!rx.recovery_stalled(now, now + ms(449), ms(0)));
+    assert!(rx.recovery_stalled(now, now + ms(450), ms(0)));
+    assert!(!rx.recovery_stalled(now, now + ms(1149), ms(250)));
+    assert!(rx.recovery_stalled(now, now + ms(1150), ms(250)));
+    rx.push(&parts[0].record(), now + ms(25)).unwrap();
+    rx.push(&parts[0].record(), now + ms(390)).unwrap();
+    let shard = fec::plan(&parts, fec::Protection::Block { parity_per_block: 1 }).unwrap().remove(0).encode().remove(0).datagram();
+    rx.parity(shard[0], &shard[1..], now + ms(395)).unwrap();
+    assert!(!rx.recovery_stalled(now, now + ms(399), ms(40)));
+    assert!(rx.recovery_stalled(now, now + ms(400), ms(40)));
+    assert!(!rx.recovery_stalled(now, now + ms(400), ms(200)));
+    rx.push(&parts[1].record(), now + ms(401)).unwrap();
+    assert!(!rx.recovery_stalled(now, now + ms(600), ms(40)));
+    assert!(rx.recovery_stalled(now, now + ms(601), ms(40)));
+}
+
+#[test]
+fn nearly_complete_recovery_allows_an_extra_round_trip_and_never_cancels_decode() {
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    let parts = originals(&mut RepairCache::new(stream()), &frame(1, PAYLOAD * 10 - 100), now);
+    let mut rx = Receiver::new(stream());
+    for part in &parts[..9] {
+        rx.push(&part.record(), now + ms(300)).unwrap();
+    }
+    assert!(!rx.recovery_stalled(now, now + ms(649), ms(100)));
+    assert!(rx.recovery_stalled(now, now + ms(650), ms(100)));
+    rx.push(&parts[9].record(), now + ms(651)).unwrap();
+    assert!(!rx.recovery_stalled(now, now + ms(2200), ms(100)));
+}
+
+#[test]
 fn exposed_holes_are_repaired_without_requesting_a_tail_that_is_still_being_sent() {
     let source = frame(1, 5100);
     let now = Instant::now();

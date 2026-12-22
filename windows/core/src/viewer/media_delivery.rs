@@ -88,7 +88,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         let Some(receiver) = &mut self.udp_receiver else { return Ok(()) };
         let now = Instant::now();
         receiver.poll_at = now + Duration::from_millis(10);
-        receiver.frames.set_round_trip(self.datagrams.rtt());
+        let rtt = self.datagrams.rtt();
+        receiver.frames.set_round_trip(rtt);
+        if self.media.as_ref().is_some_and(|media| media.udp_recovery_stalled(&receiver.frames, now, rtt)) {
+            return self.update_media(|media| media.udp_delivery_failed(now));
+        }
         let events = receiver.frames.poll(now);
         self.receive_datagrams(events)
     }

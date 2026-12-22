@@ -347,7 +347,7 @@ async fn serve_viewer_udp(
     let mut backoff_ms = 250;
     loop {
         state.received = false;
-        link.media_recovery.poll(tokio::time::Instant::now(), false);
+        link.media_recovery.poll(tokio::time::Instant::now(), false, false);
         let Err(error) = run_viewer_udp_lease(local_udp, cfg, link, &mut signals, &mut state).await else { return };
         *last_error.lock().unwrap() = Some(error.to_string());
         if let Some(callback) = &cfg.on_peer_path {

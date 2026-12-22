@@ -18,6 +18,7 @@ struct Assembly {
     count: usize,
     first: Instant,
     progress: Instant,
+    data_progress: Instant,
     last_nack: Option<Instant>,
     complete: Option<Instant>,
     fec: Option<Box<fec::Stored>>,
@@ -34,6 +35,7 @@ impl Assembly {
             count: 0,
             first: now,
             progress: now,
+            data_progress: now,
             last_nack: None,
             complete: None,
             fec: None,
@@ -61,6 +63,7 @@ impl Assembly {
         self.count += 1;
         self.expose(index + 1, now);
         self.progress = now;
+        self.data_progress = now;
         if self.count == self.received.len() {
             self.complete = Some(now);
         }
@@ -151,6 +154,28 @@ impl Receiver {
 
     pub fn set_round_trip(&mut self, rtt: Duration) {
         self.p_ttl = (rtt.min(DECODE_TIMEOUT) * 3 + Duration::from_millis(80)).clamp(Duration::from_millis(250), DECODE_TIMEOUT);
+    }
+
+    /// Match the Apple viewer's interruption window. Only new data (including
+    /// recovered shards) advances progress. Duplicates and pongs do not.
+    pub(crate) fn recovery_stalled(&self, started: Instant, now: Instant, rtt: Duration) -> bool {
+        if self.next_delivery != 1 || self.committed || self.failed {
+            return false;
+        }
+        let ms = Duration::from_millis;
+        let rtt = rtt.clamp(ms(20), ms(500));
+        let elapsed = now.saturating_duration_since(started);
+        let a = match self.slots.get(&1) {
+            Some(Slot::Parts(a)) if a.count > 0 => a,
+            _ => return elapsed >= ms(450).max(rtt * 4 + ms(150)),
+        };
+        if a.complete.is_some() {
+            return false;
+        }
+        let close = a.count * 10 >= a.received.len() * 9;
+        let idle = ms(200).max(rtt * 2 + ms(50)) + if close { rtt } else { Duration::ZERO };
+        let limit = ms(1100).max(rtt * 5 + ms(300)) + if close { ms(200).max(rtt * 2) } else { Duration::ZERO };
+        elapsed >= limit || (elapsed >= ms(400).max(rtt * 3) && now.saturating_duration_since(a.data_progress) >= idle)
     }
 
     fn fail(&mut self, header: MediaFrameHeader) -> Vec<ReceiveEvent> {

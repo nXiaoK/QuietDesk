@@ -1106,7 +1106,6 @@ const FAST_REQUEST_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_FAST_REQUESTS: u8 = 20;
 
 struct FastReceive {
-    host_ready: bool,
     held: Option<VideoPacket>,
     sends: u8,
     repeat_at: Option<Instant>,
@@ -1118,6 +1117,7 @@ struct ViewerTransaction {
     stage: ViewerStage,
     fast: Option<FastReceive>,
     started: Instant,
+    ready_at: Option<Instant>,
 }
 
 /// Identifies the decoder submission even when an encoder restarts its packet sequence.
@@ -1174,6 +1174,7 @@ impl ViewerMediaEvent {
 pub struct ViewerMedia {
     progress: Progress,
     pub(crate) relay_recovery: Option<crate::relay::MediaRecovery>,
+    relay_routing: bool,
     relay_probe: bool,
     udp_trials: UdpTrials,
     datagram_interactive: bool,
@@ -1340,15 +1341,60 @@ impl ViewerMedia {
         self.auxiliary_enabled = true;
     }
 
+    fn playing_direct(&self, now: Instant) -> bool {
+        self.udp_verified
+            && self.transaction.is_none()
+            && self.committed_path() == Some(MediaPath::Udp)
+            && self.receiving.as_ref().is_some_and(|rx| Some(rx.stream) == self.active() && rx.pending.is_empty())
+            && self.relay_recovery.as_ref().is_some_and(|recovery| recovery.direct(now))
+    }
+
+    /// Only shorten a stalled replacement IDR after a direct video outage.
+    /// A slow Prepare, an initial trial and a picture already decoding keep their own timeouts.
+    fn interrupted_opener(&self) -> Option<Instant> {
+        let tx = self.transaction.as_ref()?;
+        let rx = self.receiving.as_ref()?;
+        tx.ready_at.filter(|_| {
+            self.udp_trials.interrupted_direct
+                && self.udp_verified
+                && tx.route.path == MediaPath::Udp
+                && tx.stage == ViewerStage::Ready
+                && rx.stream == tx.route.stream
+                && rx.next_frame == 1
+        })
+    }
+
+    pub(crate) fn udp_recovery_stalled(&self, frames: &fragment::Receiver, now: Instant, rtt: Duration) -> bool {
+        let Some(start) = self.interrupted_opener() else { return false };
+        if !frames.recovery_stalled(start, now, rtt) {
+            return false;
+        }
+        // Before exhausting the last direct attempt, allow one normal 1 s
+        // relay probe interval plus two lease ticks. Act on a fresh reply immediately.
+        !self.udp_trials.last_direct_opener()
+            || now.saturating_duration_since(start) >= Duration::from_millis(1100)
+            || self.relay_recovery.as_ref().is_some_and(|recovery| recovery.relay_ready(now))
+    }
+
     /// An expired reference chain may be retried on a live path. Keep the last displayed picture during the retry.
     pub(crate) fn udp_delivery_failed(&mut self, now: Instant) -> Result<Vec<ViewerMediaEvent>> {
         if !self.udp_verified || self.frame_path() != MediaPath::Udp || self.receiving.is_none() && self.transaction.is_none() {
             return Ok(Vec::new());
         }
+        self.recover_udp(now, self.playing_direct(now))
+    }
+
+    fn recover_udp(&mut self, now: Instant, interrupted_direct: bool) -> Result<Vec<ViewerMediaEvent>> {
         let retry = if self.transaction.is_some() { self.udp_trials.retry_opener() } else { self.udp_trials.retry_playback(now) };
         let reason = if self.udp_trials.playback_failed() { cause::DEGRADED } else { cause::MEDIA_TIMEOUT };
         if self.udp_trials.relay_trial.is_some() {
             return self.update_udp(false, now, reason);
+        }
+        if interrupted_direct {
+            self.udp_trials.interrupted_direct = true;
+            if retry {
+                return self.begin(now, cause::RECOVERY);
+            }
         }
         let try_relay = (!retry || self.transaction.is_some())
             && self.committed_path() == Some(MediaPath::Udp)
@@ -1413,8 +1459,9 @@ impl ViewerMedia {
             id: Uuid::new_v4(),
             route: RoutedStream { stream, path, cause: Some(reason) },
             stage: if fast { ViewerStage::Ready } else { ViewerStage::Preparing },
-            fast: fast.then_some(FastReceive { host_ready: false, held: None, sends: 0, repeat_at: (path == MediaPath::Udp).then_some(now) }),
+            fast: fast.then_some(FastReceive { held: None, sends: 0, repeat_at: (path == MediaPath::Udp).then_some(now) }),
             started: now,
+            ready_at: None,
         };
         self.progress.viewer(transaction.route, phase::REQUESTED, None, None);
         let mut prepare = transaction.route.transaction(MediaOperation::Prepare, transaction.id);
@@ -1457,6 +1504,7 @@ impl ViewerMedia {
                     return Ok(Vec::new());
                 }
                 self.session = control.session_id;
+                self.relay_routing = control.relay_routing == Some(true);
                 self.relay_probe = control.media_probe_v1 == Some(true);
                 self.fragments = FragmentFeatures::from_peer(control);
                 self.fast_recovery &= control.fast_recovery == Some(true);
@@ -1481,7 +1529,13 @@ impl ViewerMedia {
             Recover => {
                 let named = (control.transport_epoch, control.codec_epoch);
                 let current = self.active().map(|stream| (Some(stream.transport_epoch), Some(stream.codec_epoch)));
-                return if current == Some(named) && self.retry_at.is_none() { self.begin(now, cause::RECOVERY) } else { Ok(Vec::new()) };
+                if current != Some(named) || self.retry_at.is_some() || self.transaction.is_some() {
+                    return Ok(Vec::new());
+                }
+                if self.relay_routing && control.media_failure == Some(true) && self.playing_direct(now) {
+                    return self.recover_udp(now, true);
+                }
+                return self.begin(now, cause::RECOVERY);
             }
             _ => {}
         }
@@ -1494,12 +1548,13 @@ impl ViewerMedia {
         Ok(match (control.operation, transaction.stage) {
             (Ready, _) if transaction.fast.is_some() => {
                 let fast = transaction.fast.as_mut().unwrap();
-                fast.host_ready = true;
+                transaction.ready_at.get_or_insert(now);
                 fast.repeat_at = None;
                 fast.held.take().map(|packet| ViewerMediaEvent::Video(packet, stream, true)).into_iter().collect()
             }
             (Ready, ViewerStage::Preparing) => {
                 transaction.stage = ViewerStage::Ready;
+                transaction.ready_at = Some(now);
                 self.receiving = Some(ReceivingStream::new(stream));
                 vec![ViewerMediaEvent::Send(MediaControl::transaction(Ready, id, stream, path).message()?)]
             }
@@ -1596,7 +1651,7 @@ impl ViewerMedia {
         if report_arrival {
             events.push(ViewerMediaEvent::feedback(self.frame_path(), FeedbackKind::Reassembled, frame.header));
         }
-        if let Some(fast) = self.transaction.as_mut().and_then(|tx| tx.fast.as_mut()).filter(|f| !f.host_ready) {
+        if let Some(fast) = self.transaction.as_mut().filter(|tx| tx.ready_at.is_none()).and_then(|tx| tx.fast.as_mut()) {
             fast.held = Some(frame.packet);
             fast.repeat_at = None;
         } else {
@@ -1637,6 +1692,7 @@ impl ViewerMedia {
         // If even the opening IDR failed, pace further attempts just like an aborted transaction.
         // A decoder failure on a working route does not count as a UDP delivery failure.
         if self.transaction.is_some() {
+            self.udp_trials.interrupted_direct = false;
             let abort = self.abandon(failure::DECODER, Some(Self::RETRY_MS)).expect("a receiving transaction is present");
             self.retry_at = Some(now + Self::RETRY_DELAY);
             return Ok(vec![ViewerMediaEvent::Send(abort.message()?)]);
@@ -2331,47 +2387,109 @@ mod tests {
         }
     }
 
+    fn playing_udp() -> (Pair, crate::relay::MediaRecovery) {
+        let mut pair = Pair::new();
+        let recovery = crate::relay::MediaRecovery::default();
+        pair.viewer.relay_recovery = Some(recovery.clone());
+        pair.offer_udp();
+        pair.bind_video();
+        pair.verify_udp();
+        assert!(!recovery.poll(pair.now, true, true));
+        let ready = pair.host.prepared().unwrap();
+        pair.viewer_receives(ready);
+        assert_eq!(pair.viewer.interrupted_opener(), None);
+        assert_eq!(pair.encode(1, key_frame()), "udp");
+        pair.decode(1);
+        (pair, recovery)
+    }
+
     #[test]
     fn a_committed_direct_stream_can_try_relay_udp_once_before_switching_to_tcp() {
         for usable in [true, false] {
-            let mut pair = Pair::new();
-            pair.offer_udp();
-            pair.bind_video();
-            pair.verify_udp();
-            let ready = pair.host.prepared().unwrap();
-            pair.viewer_receives(ready);
-            assert_eq!(pair.encode(1, key_frame()), "udp");
-            pair.decode(1);
-            let recovery = crate::relay::MediaRecovery::default();
-            pair.viewer.relay_recovery = Some(recovery.clone());
-            assert!(!recovery.request(pair.now));
-            assert!(!recovery.poll(pair.now, true));
+            let (mut pair, recovery) = playing_udp();
             assert!(!recovery.request(pair.now + Duration::from_secs(1)));
             for attempt in 1..=3 {
-                assert!(!recovery.poll(pair.now, true));
+                pair.now += Duration::from_millis(500);
+                assert!(!recovery.poll(pair.now, true, true));
                 let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
                 pair.viewer_events(events);
                 let rescue = attempt == 3;
-                assert_eq!(recovery.poll(pair.now, true), rescue);
-                assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(if rescue { 150 } else { 1000 })));
-                pair.now = pair.viewer.deadline().unwrap();
-                let retry = pair.viewer.tick(pair.now).unwrap();
-                pair.viewer_events(retry);
+                assert_eq!(recovery.poll(pair.now, true, true), rescue);
+                if rescue {
+                    assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(150)));
+                    pair.now = pair.viewer.deadline().unwrap();
+                    let retry = pair.viewer.tick(pair.now).unwrap();
+                    pair.viewer_events(retry);
+                }
+                assert_eq!(pair.viewer.interrupted_opener(), None);
                 let ready = pair.host.prepared().unwrap();
                 assert_eq!(ready.path.as_deref(), Some("udp"));
                 pair.viewer_receives(ready);
+                assert_eq!(pair.viewer.interrupted_opener(), Some(pair.now));
                 if rescue && !usable {
                     let failure = pair.viewer.udp_delivery_failed(pair.now).unwrap();
                     pair.viewer_events(failure);
                     assert_eq!(pair.viewer.frame_path(), MediaPath::Tcp);
-                    assert!(!recovery.poll(pair.now, true));
+                    assert!(!recovery.poll(pair.now, true, true));
                 } else {
                     assert_eq!(pair.encode(1 + attempt, key_frame()), "udp");
+                    assert_eq!(pair.viewer.interrupted_opener(), None);
                     pair.decode(1 + attempt);
                     assert_eq!(pair.viewer.committed_path(), Some(MediaPath::Udp));
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_host_video_failure_requires_negotiation_and_the_current_direct_stream() {
+        for (negotiated, failure, direct) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
+            let (mut pair, recovery) = playing_udp();
+            pair.viewer.relay_routing = negotiated;
+            assert!(!recovery.poll(pair.now, direct, direct));
+            let mut control = MediaControl::recover(pair.viewer.active().unwrap());
+            control.media_failure = failure.then_some(true);
+            let mut stale = control.clone();
+            stale.transport_epoch = Some(0);
+            assert!(pair.viewer.control(&stale, pair.now).unwrap().is_empty());
+            pair.viewer_receives(control.clone());
+            assert!(pair.viewer.control(&control, pair.now).unwrap().is_empty());
+            let ready = pair.host.prepared().unwrap();
+            pair.viewer_receives(ready);
+            assert_eq!(pair.viewer.interrupted_opener(), (negotiated && failure && direct).then_some(pair.now));
+        }
+    }
+
+    #[test]
+    fn stale_relay_proof_never_releases_direct_but_a_later_reply_can_rescue_video() {
+        let (mut pair, recovery) = playing_udp();
+        assert!(!recovery.poll(pair.now, true, false));
+        assert!(!recovery.request(pair.now));
+        let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+        pair.viewer_events(events);
+        for fresh in [false, false, true] {
+            let ready = pair.host.prepared().unwrap();
+            pair.viewer_receives(ready);
+            assert_eq!(pair.viewer.interrupted_opener(), Some(pair.now));
+            let rx = fragment::Receiver::new(pair.viewer.receiving_stream().unwrap());
+            pair.now += Duration::from_millis(450);
+            if fresh {
+                assert!(!recovery.poll(pair.now, true, false));
+                assert!(!pair.viewer.udp_recovery_stalled(&rx, pair.now, Duration::ZERO));
+                assert!(pair.viewer.udp_recovery_stalled(&rx, pair.now + Duration::from_millis(650), Duration::ZERO));
+                pair.now += Duration::from_millis(50);
+            }
+            assert!(!recovery.poll(pair.now, true, fresh));
+            assert!(pair.viewer.udp_recovery_stalled(&rx, pair.now, Duration::ZERO));
+            let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+            pair.viewer_events(events);
+            assert_eq!(recovery.poll(pair.now, true, fresh), fresh);
+            assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_millis(if fresh { 150 } else { 1000 })));
+            pair.now = pair.viewer.deadline().unwrap();
+            let events = pair.viewer.tick(pair.now).unwrap();
+            pair.viewer_events(events);
+        }
+        assert_eq!(pair.viewer.frame_path(), MediaPath::Udp);
     }
 
     #[test]
@@ -2952,6 +3070,33 @@ mod tests {
         pair.decode(30);
         assert_eq!(pair.committed.len(), 1);
         pair
+    }
+
+    #[test]
+    fn fast_recovery_counts_from_first_ready_and_does_not_charge_an_inflight_decode() {
+        let mut pair = fast_pair(MediaPath::Udp);
+        let recovery = crate::relay::MediaRecovery::default();
+        pair.viewer.relay_recovery = Some(recovery.clone());
+        assert!(!recovery.poll(pair.now, true, true));
+        let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+        pair.viewer_events(events);
+        let ready = pair.host.prepared().unwrap();
+        pair.now += Duration::from_millis(700);
+        assert_eq!(pair.viewer.interrupted_opener(), None);
+        let first = pair.now;
+        pair.viewer_receives(ready.clone());
+        pair.now += Duration::from_millis(200);
+        pair.viewer_receives(ready);
+        assert_eq!(pair.viewer.interrupted_opener(), Some(first));
+
+        let mut pair = fast_pair(MediaPath::Udp);
+        pair.viewer.relay_recovery = Some(recovery.clone());
+        assert!(!recovery.poll(pair.now, true, true));
+        assert_eq!(pair.encode(31, dependent_frame()), "udp");
+        assert!(!pair.viewer.playing_direct(pair.now));
+        let events = pair.viewer.udp_delivery_failed(pair.now).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(pair.viewer.deadline(), Some(pair.now + Duration::from_secs(1)));
     }
 
     #[test]

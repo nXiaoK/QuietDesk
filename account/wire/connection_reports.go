@@ -132,7 +132,11 @@ func (r ConnectionReport) Valid() bool {
 		}
 	}
 	for _, p := range r.Peers {
-		if p.AtMS > r.DurationMS || p.Reason < 1 || p.Reason > 15 || p.PeerTrace > 0x7fffffff || p.TargetsIPv6 > p.Targets || p.Targets > 1024 {
+		if p.AtMS > r.DurationMS || p.Reason < 1 || p.Reason > 16 || p.PeerTrace > 0x7fffffff || p.TargetsIPv6 > p.Targets || p.Targets > 1024 {
+			return false
+		}
+		// Only the viewer checks the relay reply window during video recovery.
+		if p.Reason == 16 && (!p.StatusOnly || r.Role != "viewer") {
 			return false
 		}
 	}

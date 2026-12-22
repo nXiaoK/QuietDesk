@@ -41,6 +41,12 @@ func TestConnectionReportBoundaries(t *testing.T) {
 	if !setup().Valid() || !setup().Final() {
 		t.Fatal("valid report rejected")
 	}
+	missing := setup()
+	missing.Role = "viewer"
+	missing.Peers[0] = PeerObservation{AtMS: 599, Reason: 16, PeerTrace: 88, StatusOnly: true}
+	if !missing.Valid() {
+		t.Fatal("missing recent relay reply status rejected")
+	}
 	for i, change := range []func(*ConnectionReport){
 		func(v *ConnectionReport) { v.Role = "root" },
 		func(v *ConnectionReport) { v.Result = "error text" },
@@ -56,6 +62,9 @@ func TestConnectionReportBoundaries(t *testing.T) {
 		func(v *ConnectionReport) { value := uint32(1001); v.Media[0].LossPermille = &value },
 		func(v *ConnectionReport) { v.Peers[0].Reason = 0 },
 		func(v *ConnectionReport) { v.Peers[0].Reason = 16 },
+		func(v *ConnectionReport) { v.Peers[0].Reason = 17 },
+		func(v *ConnectionReport) { v.Peers[0].Reason = 16; v.Peers[0].StatusOnly = true },
+		func(v *ConnectionReport) { v.Peers[0].Reason = 16; v.Role = "viewer" },
 		func(v *ConnectionReport) { v.Peers[0].TargetsIPv6 = 4 },
 		func(v *ConnectionReport) {
 			for len(v.Media) <= MaxMediaTransitions {

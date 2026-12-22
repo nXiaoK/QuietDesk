@@ -71,8 +71,8 @@ func (f p2pFallback) Summary() string {
 }
 
 type videoSummary struct {
-	FramePath, Changes     string
-	FrameAt, ProbeFailedAt *uint64
+	FramePath, Changes                          string
+	FrameAt, ProbeFailedAt, RelayReplyMissingAt *uint64
 }
 
 // Re-selecting P2P can preserve the DTLS stream without a new keyframe.
@@ -83,6 +83,9 @@ func (row connectionReportRow) VideoSummary() videoSummary {
 	for _, p := range row.Report.Peers {
 		if p.Reason == 15 && (summary.ProbeFailedAt == nil || p.AtMS > *summary.ProbeFailedAt) {
 			summary.ProbeFailedAt = &p.AtMS
+		}
+		if p.Reason == 16 && (summary.RelayReplyMissingAt == nil || p.AtMS > *summary.RelayReplyMissingAt) {
+			summary.RelayReplyMissingAt = &p.AtMS
 		}
 	}
 	last := -1
@@ -119,7 +122,7 @@ func (row connectionReportRow) VideoSummary() videoSummary {
 var mediaPhases = [...]string{"", "请求画面", "画面已切换", "放弃切换", "开始探测", "探测失败", "安排重试", "外层路径变化"}
 var mediaReasons = [...]string{"", "首次启动", "画面恢复", "重试", "独立通道关闭", "中继握手超时", "无效数据报", "", "", "", "初始探测", "恢复探测", "探测超时", "探测失败", "心跳超时", "画面恢复超时", "连续交付中断", "传输代次耗尽"}
 var mediaFailures = [...]string{"", "已取消", "对端终止", "交付失败", "等待超时", "解码失败", "不可用", "准备被拒绝"}
-var peerReasons = [...]string{"", "尚未开始", "已关闭", "等待认证", "未协商", "无候选地址", "发送失败", "未收到回复", "仅收到对端探测", "未选定路径", "未确认路径", "直连已建立", "中继质量更好", "局域网访问受限", "直连已退出", "P2P 视频大小的数据包未通过验证"}
+var peerReasons = [...]string{"", "尚未开始", "已关闭", "等待认证", "未协商", "无候选地址", "发送失败", "未收到回复", "仅收到对端探测", "未选定路径", "未确认路径", "直连已建立", "中继质量更好", "局域网访问受限", "直连已退出", "P2P 视频大小的数据包未通过验证", "恢复时近 3 秒未收到有效的中继探测应答"}
 
 func codeText(table []string, code uint8) string {
 	if int(code) >= len(table) {

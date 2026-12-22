@@ -50,6 +50,7 @@ func TestWebConnectionReports(t *testing.T) {
 		event.ReportID = fmt.Sprintf("%032x", i)
 		if i == 70 {
 			event.Result = "interrupted"
+			event.Peers = append(event.Peers, wire.PeerObservation{AtMS: 3950, Reason: 16, StatusOnly: true, PeerTrace: 770})
 			event.Reason = "network"
 		}
 		signed[wire.OKResponse](t, c, http.MethodPost, wire.ConnectionReportPath, event, http.StatusOK)
@@ -76,12 +77,18 @@ func TestWebConnectionReports(t *testing.T) {
 	if !strings.Contains(root.get(path+"?trace=770&result=interrupted&transport=videoProbeFailed", http.StatusOK).body, "共 1 条记录") {
 		t.Fatal("peer trace filter")
 	}
+	if !strings.Contains(admin.get(path+"?transport=relayReplyMissing", http.StatusOK).body, "共 1 条记录") {
+		t.Fatal("missing relay evidence filter used a different observation")
+	}
 	var id int64
 	if err := f.db.QueryRow("SELECT max(id) FROM connection_reports").Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	detail := "?id=" + strconv.FormatInt(id, 10)
 	page := admin.get(path+detail, http.StatusOK)
+	if !strings.Contains(page.body, "恢复时近 3 秒未收到有效的中继探测应答") || !strings.Contains(page.body, "3950 ms") {
+		t.Fatal("missing relay evidence in detail")
+	}
 	for _, text := range []string{"连接时间线", "直连已建立", "P2P 视频大小的数据包未通过验证", "画面恢复超时", "距心跳 45 ms", "0 ms", "导出本次 JSON", "连接入口", "设备 ID", "最后上报的视频路径", "中继 TCP", "最后确认的关键帧路径", "最近一次 P2P 视频包验证失败", "4400 ms"} {
 		if !strings.Contains(page.body, text) {
 			t.Fatal("missing detail", text)
@@ -123,6 +130,9 @@ func TestWebConnectionReports(t *testing.T) {
 	}
 	if fields := rows[1]; strings.Join(fields[40:44], ",") != "3970,画面恢复超时,45,813" {
 		t.Fatal("missing failure time or wrong event metrics")
+	}
+	if len(rows[0]) != 46 || rows[1][45] != "3950" || rows[2][45] != "" {
+		t.Fatal("unavailable relay evidence omitted or attributed to a different report")
 	}
 	var audits int
 	if err = f.db.QueryRow("SELECT count(*) FROM audit WHERE action='admin.connection-reports.export'").Scan(&audits); err != nil || audits != 4 {

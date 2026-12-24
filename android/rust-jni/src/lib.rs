@@ -43,8 +43,8 @@ use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
 use quietdesk_core::messages::{
-    DeviceIdentity, InputAction, InputKind, RemoteDesktopAction, RemoteInput, SessionEffectsState,
-    StreamSettings, VideoCodec, device_display_name,
+    DesktopActionRequest, DeviceIdentity, InputAction, InputKind, RemoteDesktopAction, RemoteInput,
+    SessionEffectsState, StreamSettings, VideoCodec, device_display_name,
 };
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval;
@@ -484,6 +484,7 @@ enum BridgeCommand {
     },
     DesktopAction {
         action: RemoteDesktopAction,
+        request_id: Option<Uuid>,
     },
     PushClipboardText {
         text: String,
@@ -1141,6 +1142,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             }
             ViewerEvent::DesktopAction(res) => json!({
                 "event": "desktopAction",
+                "requestId": res.id,
                 "powerOutcome": res.power_outcome(),
                 "error": res.error,
             }),
@@ -2534,8 +2536,12 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
         BridgeCommand::UnlockSession { password } => {
             send_one(ViewerCommand::UnlockSession(password).into())
         }
-        BridgeCommand::DesktopAction { action } => {
-            send_one(ViewerCommand::DesktopAction(action).into())
+        BridgeCommand::DesktopAction { action, request_id } => {
+            let command = match request_id {
+                Some(id) => ViewerCommand::DesktopRequest(DesktopActionRequest { id, action }),
+                None => ViewerCommand::DesktopAction(action),
+            };
+            send_one(command.into())
         }
         BridgeCommand::PushClipboardText { text } => {
             let mut guard = session.shared.lock().unwrap();

@@ -677,9 +677,10 @@ async fn system_actions_are_sent_only_when_advertised() {
         ));
         input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::RestartSystem)).unwrap();
         input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::ShutDownSystem)).unwrap();
-        input.send(ViewerCommand::DesktopAction(RemoteDesktopAction::LockScreen)).unwrap();
+        let lock = DesktopActionRequest { id: Uuid::new_v4(), action: RemoteDesktopAction::LockScreen };
+        input.send(ViewerCommand::DesktopRequest(lock.clone())).unwrap();
         let request: DesktopActionRequest = next(&mut from_viewer).await.read_json().unwrap();
-        assert_eq!(request.action, RemoteDesktopAction::LockScreen);
+        assert_eq!(request, lock);
         let response = DesktopActionResult::new(request.id, None);
         host.send(&Message::json(MessageKind::DesktopActionResult, &response).unwrap()).unwrap();
         loop {

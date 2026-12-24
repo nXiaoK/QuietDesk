@@ -2625,7 +2625,8 @@ private struct MobileInteropChecks {
             try require(try android.sendCommand(handle, ["op": "unlockSession", "password": "AndroidUnlock!"]) == 0, "unlockSession failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "nextSpace"]) == 0, "desktopAction failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "showDesktop"]) == 0, "Show Desktop failed")
-            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "lockScreen"]) == 0, "Lock Screen failed")
+            let lockID = UUID().uuidString.lowercased()
+            try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "lockScreen", "requestId": lockID]) == 0, "Lock Screen failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "shutDownSystem"]) == 0, "Shutdown command failed")
             try require(try android.sendCommand(handle, ["op": "desktopAction", "action": "restartSystem"]) == 0, "Restart command failed")
 
@@ -2633,6 +2634,7 @@ private struct MobileInteropChecks {
             var effectsConfirmed = false
             var unlockConfirmed = false
             var restartError = false
+            var lockReply = false
             try waitUntil("Android JNI confirms display 2, sessionEffects and sessionUnlock") {
                 for ev in (try? android.pollEvents(handle)) ?? [] {
                     switch ev["event"] as? String {
@@ -2646,13 +2648,14 @@ private struct MobileInteropChecks {
                     case "sessionUnlock":
                         if ev["outcome"] as? String == "unlocked" { unlockConfirmed = true }
                     case "desktopAction":
+                        if ev["requestId"] as? String == lockID { lockReply = true }
                         if ev["error"] as? String == "合成主机拒绝重启" { restartError = true }
                     default:
                         break
                     }
                 }
                 let desktopActions = host.state.get().desktopActions
-                return displaySwitched && effectsConfirmed && unlockConfirmed && restartError
+                return displaySwitched && effectsConfirmed && unlockConfirmed && restartError && lockReply
                     && desktopActions.contains(.nextSpace) && desktopActions.contains(.showDesktop) && desktopActions.contains(.lockScreen)
             }
             try require(!host.state.get().desktopActions.contains(.shutDownSystem), "Android sent unadvertised shutdown")

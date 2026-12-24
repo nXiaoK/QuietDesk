@@ -107,6 +107,9 @@
     <item type="string" name="device_connected">@string/zh_device_connected</item>
     <item type="string" name="devices">@string/zh_devices</item>
     <item type="string" name="disconnect">@string/zh_disconnect</item>
+    <string name="exit_lock_accepted">已断开。被控端已接受锁屏请求。</string>
+    <string name="exit_lock_uncertain">已断开，无法确认是否已锁屏。下次连接时会显示被控端的锁屏状态。</string>
+    <string name="exit_lock_rejected">已断开。锁屏请求未成功，下次连接时会显示被控端的锁屏状态。</string>
     <item type="string" name="disconnect_detail">@string/zh_disconnect_detail</item>
     <item type="string" name="disconnect_prompt">@string/zh_disconnect_prompt</item>
     <item type="string" name="done">@string/zh_done</item>

@@ -156,6 +156,8 @@ pub enum ViewerCommand {
     SessionEffects(SessionEffectsState),
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
+    /// A client-supplied request ID lets the UI distinguish its own reply from other pending actions.
+    DesktopRequest(DesktopActionRequest),
     Tool(SessionToolCommand),
     Terminal(TerminalFrame),
     CancelPdfPrint(Uuid),
@@ -1726,6 +1728,36 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         }
     }
 
+    fn desktop_request(&mut self, req: DesktopActionRequest) -> Result<()> {
+        let action = req.action;
+        let Some(hello) = &self.hello else { return Ok(()) };
+        if req.id.is_nil()
+            || self.tracks_tool_replies && !self.pending_desktop_actions.is_empty()
+            || self.pending_desktop_actions.len() >= MAX_PENDING_DESKTOP_ACTIONS
+            || self.pending_desktop_actions.iter().any(|(request, _)| request.id == req.id || action.is_power_action() && request.action == action)
+        {
+            return Ok(());
+        }
+        let available = !self.application.scoped() && hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
+        if !self.tracks_desktop_action_replies && !available {
+            return Ok(());
+        }
+        if self.tracks_desktop_action_replies {
+            if !available || self.paused || self.pending_pause.is_some() {
+                let error = Some("当前会话无法执行此操作".into());
+                let result = if req.action.is_power_action() {
+                    DesktopActionResult::local_power_result(req.id, DesktopPowerOutcome::Denied, error)
+                } else {
+                    DesktopActionResult::new(req.id, error)
+                };
+                self.platform.event(ViewerEvent::DesktopAction(result));
+                return Ok(());
+            }
+            self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
+        }
+        self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
+    }
+
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
             ViewerCommand::CancelPdfPrint(id) => {
@@ -1885,35 +1917,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let req = SessionUnlockRequest::new(&password)?;
                 self.peer.send(&Message::json(MessageKind::SessionUnlockRequest, &req)?)
             }
-            ViewerCommand::DesktopAction(action) => {
-                let Some(hello) = &self.hello else { return Ok(()) };
-                if self.tracks_tool_replies && !self.pending_desktop_actions.is_empty()
-                    || self.pending_desktop_actions.len() >= MAX_PENDING_DESKTOP_ACTIONS
-                    || self.pending_desktop_actions.iter().any(|(request, _)| action.is_power_action() && request.action == action)
-                {
-                    return Ok(());
-                }
-                let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                let available =
-                    !self.application.scoped() && hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
-                if !self.tracks_desktop_action_replies && !available {
-                    return Ok(());
-                }
-                if self.tracks_desktop_action_replies {
-                    if !available || self.paused || self.pending_pause.is_some() {
-                        let error = Some("当前会话无法执行此操作".into());
-                        let result = if req.action.is_power_action() {
-                            DesktopActionResult::local_power_result(req.id, DesktopPowerOutcome::Denied, error)
-                        } else {
-                            DesktopActionResult::new(req.id, error)
-                        };
-                        self.platform.event(ViewerEvent::DesktopAction(result));
-                        return Ok(());
-                    }
-                    self.pending_desktop_actions.push_back((req.clone(), Instant::now() + TOOL_REPLY_TIMEOUT));
-                }
-                self.peer.send(&Message::json(MessageKind::DesktopActionRequest, &req)?)
-            }
+            ViewerCommand::DesktopAction(action) => self.desktop_request(DesktopActionRequest { id: Uuid::new_v4(), action }),
+            ViewerCommand::DesktopRequest(request) => self.desktop_request(request),
             ViewerCommand::TalkPressed(held) => self.hold_voice(held),
             ViewerCommand::ListenToVoice(enabled) => {
                 self.listen_to_voice = enabled;

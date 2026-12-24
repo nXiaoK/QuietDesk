@@ -321,6 +321,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private String deviceMemoryKey;
     private boolean savedUnlockPending;
     private Runnable exitLockTimeout;
+    private String exitLockRequest;
     private String remoteClipboardKind = "";
     private final SessionMediaRoute mediaRoute = new SessionMediaRoute();
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -799,17 +800,19 @@ public final class SessionActivity extends Activity implements TouchInputControl
             finish();
             return;
         }
-        if (!sendDesktopAction("lockScreen")) {
-            finishWithLockReport("已断开。被控端会在断开后自行锁屏，但此连接无法确认结果；下次连接时会显示它是否处于锁屏。", false);
+        exitLockRequest = java.util.UUID.randomUUID().toString();
+        if (!sendDesktopAction("lockScreen", exitLockRequest)) {
+            finishWithLockReport(getString(R.string.exit_lock_uncertain), false);
             return;
         }
-        exitLockTimeout = () -> finishWithLockReport("已断开。未收到被控端的锁屏回执，无法确认是否已锁屏；下次连接时会显示它是否处于锁屏。", false);
+        exitLockTimeout = () -> finishWithLockReport(getString(R.string.exit_lock_uncertain), false);
         uiHandler.postDelayed(exitLockTimeout, 2000);
     }
 
     private void finishWithLockReport(String message, boolean confirmed) {
         if (exitLockTimeout != null) uiHandler.removeCallbacks(exitLockTimeout);
         exitLockTimeout = null;
+        exitLockRequest = null;
         if (confirmed) setLockUnconfirmed(false);
         Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
         finish();
@@ -2679,12 +2682,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "desktopAction": {
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        String outcome = ev.optString("powerOutcome", "");
                         if (exitLockTimeout != null) {
-                            if (err == null || err.isEmpty()) finishWithLockReport("已断开，被控端已锁屏。", true);
-                            else finishWithLockReport("已断开，但锁屏指令未成功：" + err + "。被控端仍会在断开后自行锁屏，下次连接时会显示它是否处于锁屏。", false);
+                            if (!ev.optString("requestId", "").equals(exitLockRequest)) break;
+                            if ("submitted".equals(outcome) && TextUtils.isEmpty(err)) {
+                                finishWithLockReport(getString(R.string.exit_lock_accepted), true);
+                            } else {
+                                boolean rejected = "denied".equals(outcome) || "failed".equals(outcome);
+                                finishWithLockReport(getString(rejected ? R.string.exit_lock_rejected : R.string.exit_lock_uncertain), false);
+                            }
                             break;
                         }
-                        String outcome = ev.optString("powerOutcome", "");
                         String message = switch (outcome) {
                             case "submitted" -> "远端系统已接受操作请求";
                             case "denied" -> "电源操作被拒绝";
@@ -3534,6 +3542,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private boolean sendDesktopAction(String action) {
+        return sendDesktopAction(action, null);
+    }
+
+    private boolean sendDesktopAction(String action, String requestId) {
         if (remoteApps.scoped()) return false;
         boolean supported = switch (action) {
             case "showDesktop" -> supportsShowDesktop;
@@ -3547,6 +3559,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 JSONObject cmd = new JSONObject();
                 cmd.put("op", "desktopAction");
                 cmd.put("action", action);
+                if (requestId != null) cmd.put("requestId", requestId);
                 return NativeBridge.viewerCommand(sessionHandle, cmd.toString()) == 0;
             } catch (Exception ignored) {
             }

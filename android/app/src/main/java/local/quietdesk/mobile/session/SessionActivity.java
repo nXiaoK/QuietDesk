@@ -3171,27 +3171,26 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (applications || display || security || more) {
             LinearLayout nav = SessionWidgets.card(this);
             if (applications) {
-                String nameLabel = TextUtils.ellipsize(remoteApps.name(), panelStatus.getPaint(), dp(92), TextUtils.TruncateAt.END).toString();
                 SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_window,
-                        getString(R.string.remote_apps), nameLabel, true, () -> {
+                        getString(R.string.remote_apps), remoteApps.name(), true, () -> {
                             if (!remoteApplicationsAvailable() || remoteApps.busy()) return;
                             finishOperationsClose();
                             remoteApps.show();
                             applicationChanged();
-                        }), true);
+                        }));
             }
             if (display) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_monitor, getString(R.string.panel_display), null, true,
-                    () -> openOperationsPage(OperationsPage.DISPLAY)), true);
+                    () -> openOperationsPage(OperationsPage.DISPLAY)));
             if (security) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_security, getString(R.string.panel_security), null, true,
-                    () -> openOperationsPage(OperationsPage.SECURITY)), true);
+                    () -> openOperationsPage(OperationsPage.SECURITY)));
             if (more) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_more, getString(R.string.panel_more), null, true,
-                    () -> openOperationsPage(OperationsPage.MORE)), true);
+                    () -> openOperationsPage(OperationsPage.MORE)));
             addBlock(nav);
         }
         if (system) {
             LinearLayout card = SessionWidgets.card(this);
             SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_power, getString(R.string.panel_system), null, true,
-                    () -> openOperationsPage(OperationsPage.SYSTEM)), true);
+                    () -> openOperationsPage(OperationsPage.SYSTEM)));
             addBlock(card);
         }
     }
@@ -3284,7 +3283,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 DisplayItem display = remoteDisplays.get(i);
                 LinearLayout row = radioRow("显示屏 " + (i + 1) + "（" + display.name + "）", display.id == selectedDisplayId,
                         () -> selectDisplay(display.id));
-                SessionWidgets.addRow(screens, row, true);
+                SessionWidgets.addRow(screens, row);
             }
             if (supportsLiveSettings) SessionWidgets.addRow(screens, SessionWidgets.row(this, 0, "分辨率",
                     videoWidth + " × " + videoHeight, true, () -> openOperationsPage(OperationsPage.RESOLUTION)));
@@ -3367,7 +3366,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             : "关闭笔记本内建屏幕背光，锁屏与调度中心同样防窥");
             SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "笔记本内建屏幕亮度归零", dimSubtitle,
                     effectDimBuiltIn, canToggleDim,
-                    value -> sendEffects(effectMuted, effectPrivacy, effectLockOnDisconnect, value)), true);
+                    value -> sendEffects(effectMuted, effectPrivacy, effectLockOnDisconnect, value)));
             if (supportsSessionLock) SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "断开后自动锁屏", effectLockOnDisconnect,
                     value -> sendEffects(effectMuted, effectPrivacy, value, effectDimBuiltIn)));
             addBlock(effects);

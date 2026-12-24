@@ -6,6 +6,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.RelativeSizeSpan;
@@ -79,8 +80,9 @@ final class SessionWidgets {
 
     static LinearLayout row(Context context, int resource, String title, String value, boolean chevron, Runnable action) {
         LinearLayout row = new LinearLayout(context);
+        row.setBaselineAligned(false);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(context, 20), 0, dp(context, 20), 0);
+        row.setPadding(dp(context, 20), dp(context, 8), dp(context, 20), dp(context, 8));
         row.setMinimumHeight(dp(context, 56));
         if (resource != 0) {
             row.addView(icon(context, resource, SessionPalette.LABEL),
@@ -89,11 +91,7 @@ final class SessionWidgets {
         TextView label = text(context, title, 17, SessionPalette.LABEL, false);
         LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, -2, 1);
         if (resource != 0) textParams.leftMargin = dp(context, 16);
-        row.addView(label, textParams);
-        if (value != null && !value.isEmpty()) {
-            TextView trailing = text(context, value, 14, SessionPalette.SECONDARY, false);
-            row.addView(trailing);
-        }
+        row.addView(value == null || value.isEmpty() ? label : valueLabels(context, label, value), textParams);
         if (chevron) {
             TextView arrow = text(context, "›", 24, SessionPalette.CHEVRON, false);
             arrow.setPadding(dp(context, 8), 0, 0, 0);
@@ -106,11 +104,32 @@ final class SessionWidgets {
         return row;
     }
 
-    static void addRow(LinearLayout card, View row) {
-        addRow(card, row, false);
+    private static LinearLayout valueLabels(Context context, TextView title, String value) {
+        TextView detail = text(context, value, 14, SessionPalette.SECONDARY, false);
+        boolean multiline = value.contains("\n");
+        // Decoder diagnostics contain several lines. Bound remotely supplied names as well.
+        detail.setMaxLines(multiline ? 24 : 6);
+        detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        float inlineWidth = multiline ? Float.POSITIVE_INFINITY : Layout.getDesiredWidth(title.getText(), title.getPaint()) + dp(context, 12)
+                + Layout.getDesiredWidth(value, detail.getPaint());
+        LinearLayout labels = new LinearLayout(context) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                boolean stacked = inlineWidth > MeasureSpec.getSize(widthSpec);
+                LayoutParams params = (LayoutParams) title.getLayoutParams();
+                params.width = stacked ? LayoutParams.MATCH_PARENT : 0;
+                params.weight = stacked ? 0 : 1;
+                setOrientation(stacked ? VERTICAL : HORIZONTAL);
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        labels.setGravity(Gravity.CENTER_VERTICAL);
+        labels.setBaselineAligned(false);
+        labels.addView(title);
+        labels.addView(detail, new LinearLayout.LayoutParams(-2, -2));
+        return labels;
     }
 
-    static void addRow(LinearLayout card, View row, boolean grow) {
+    static void addRow(LinearLayout card, View row) {
         Context context = card.getContext();
         if (card.getChildCount() != 0) {
             View divider = new View(context);
@@ -119,7 +138,7 @@ final class SessionWidgets {
             line.setMargins(dp(context, 18), 0, dp(context, 18), 0);
             card.addView(divider, line);
         }
-        card.addView(row, new LinearLayout.LayoutParams(-1, grow ? -2 : dp(context, 56)));
+        card.addView(row, new LinearLayout.LayoutParams(-1, -2));
     }
 
     static LinearLayout switchRow(Context context, String label, boolean checked, java.util.function.Consumer<Boolean> change) {

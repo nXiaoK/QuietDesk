@@ -55,6 +55,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::systemGestures);
             onMain(this::quickActions);
             onMain(this::operationsSheet);
+            onMain(this::sessionValues);
             onMain(this::virtualMouse);
             onMain(this::virtualCursor);
             onMain(this::pointerButtons);
@@ -467,6 +468,30 @@ public final class AndroidCollaborationChecks extends Instrumentation {
                         && !TouchInputController.systemSwipe(edges, 2400, 1080, 460, 1040, 90, -1)
                         && !TouchInputController.systemSwipe(edges, 2400, 1080, 460, 1040, 0, 60),
                 "letterbox, dock, parallel movement and outward movement keep their normal input");
+    }
+
+    private void sessionValues() {
+        Context context = getTargetContext();
+        android.widget.LinearLayout card = SessionWidgets.card(context);
+        var row = SessionWidgets.row(context, 0, "Device", "A named desktop with a long window title", false, null);
+        SessionWidgets.addRow(card, row);
+        var decoder = SessionWidgets.row(context, 0, "Decoder", "codec\nlatency\ninput\noutput\nresets", false, null);
+        SessionWidgets.addRow(card, decoder);
+        var labels = (android.widget.LinearLayout) row.getChildAt(0);
+        for (int dp : new int[] {240, 1000, 240}) {
+            int width = SessionWidgets.dp(context, dp);
+            card.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY), 0);
+            card.layout(0, 0, width, card.getMeasuredHeight());
+            var title = labels.getChildAt(0);
+            var value = labels.getChildAt(1);
+            require(title.getWidth() > 0 && value.getWidth() > 0 && value.getBottom() <= labels.getHeight()
+                    && row.getHeight() >= SessionWidgets.dp(context, 56), "session details fit their row");
+            require(dp == 240 ? title.getBottom() <= value.getTop() : title.getRight() <= value.getLeft(),
+                    "stack long session details and restore inline layout when space returns");
+            var summary = (android.widget.TextView) ((android.widget.LinearLayout) decoder.getChildAt(0)).getChildAt(1);
+            require(summary.getLineCount() >= 5 && summary.getLayout().getEllipsisCount(summary.getLineCount() - 1) == 0,
+                    "the last decoder diagnostic remains readable");
+        }
     }
 
     private void operationsSheet() {

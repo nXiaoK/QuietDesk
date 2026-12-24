@@ -6,8 +6,12 @@ import SwiftUI
 struct SessionPanelPresentation: ViewModifier {
     let landscape: Bool
     let closing: Bool
+    let blocked: Bool
+    let dismiss: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appeared = false
+    @State private var settled = false
+    private var interactive: Bool { settled && !closing && !blocked }
 
     func body(content: Content) -> some View {
         GeometryReader { geometry in
@@ -15,6 +19,9 @@ struct SessionPanelPresentation: ViewModifier {
             let width = landscape ? min(size.width, 390, max(320, size.width * 0.4)) : size.width
             let height = landscape ? size.height : min(size.height, max(320, size.height * 0.4))
             let hidden = !appeared || closing
+            Color.clear.contentShape(Rectangle())
+                .onTapGesture(perform: dismiss)
+                .accessibilityHidden(true)
             content
                 .frame(width: width, height: height)
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: landscape ? 16 : 0,
@@ -25,8 +32,19 @@ struct SessionPanelPresentation: ViewModifier {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .trailing : .bottom)
                 .clipped()
         }
-        .onAppear {
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) { appeared = true }
+        // Do not expose moving targets. A touch aimed at Exit can otherwise
+        // land on Rotate as the buttons slide under the finger.
+        .allowsHitTesting(interactive)
+        .accessibilityElement(children: interactive ? .contain : .ignore)
+        .accessibilityHidden(!interactive)
+        .onChange(of: closing, initial: true) { _, closing in
+            settled = false
+            if closing { appeared = false; return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20), completionCriteria: .removed) {
+                appeared = true
+            } completion: {
+                settled = appeared
+            }
         }
     }
 }

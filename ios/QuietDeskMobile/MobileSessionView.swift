@@ -499,8 +499,6 @@ struct MobileSessionContainerView: View {
                     ProgressView(QuietDeskText.text("正在切换画面…")).tint(.white).foregroundStyle(.white)
                 }
                 if operationsVisible {
-                    Color.clear.contentShape(Rectangle())
-                        .onTapGesture { dismissOperations() }
                     MobileOperationsPanel(
                         session: session,
                         showVirtualMouse: $showVirtualMouse,
@@ -522,10 +520,10 @@ struct MobileSessionContainerView: View {
                         onMessage: { showMessage($0, seconds: 5) },
                         onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
                     )
-                    .modifier(SessionPanelPresentation(landscape: landscape, closing: operationsClosing))
+                    .modifier(SessionPanelPresentation(landscape: landscape, closing: operationsClosing,
+                                                       blocked: disconnectConfirmation || leavingSession,
+                                                       dismiss: dismissOperations))
                     .opacity(disconnectConfirmation || leavingSession ? 0 : 1)
-                    .allowsHitTesting(!operationsClosing && !disconnectConfirmation && !leavingSession)
-                    .accessibilityHidden(operationsClosing || disconnectConfirmation || leavingSession)
                     .transition(.identity)
                 }
             }

@@ -48,7 +48,6 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ScrollView;
 import android.widget.LinearLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.RadioButton;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -334,15 +333,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean operationsVisible;
     private boolean operationsClosing;
     private final java.util.EnumMap<OperationsPage, Integer> operationOffsets = new java.util.EnumMap<>(OperationsPage.class);
-    private int quickActionOffset;
+    private int quickActionColumn;
     private int panelRevision;
     private enum OperationsPage {
-        ROOT("", null), DISPLAY("显示", ROOT), RESOLUTION("分辨率", DISPLAY),
-        SECURITY("安全", ROOT), MORE("更多", ROOT), SYSTEM("系统快捷操作", ROOT), CONNECTION("连接详情", ROOT);
+        ROOT(0, null), DISPLAY(R.string.panel_display, ROOT), RESOLUTION(R.string.panel_resolution, DISPLAY),
+        SECURITY(R.string.panel_security, ROOT), MORE(R.string.panel_more, ROOT), SYSTEM(R.string.panel_system, ROOT),
+        CONNECTION(R.string.connection_details, ROOT), GAME(R.string.panel_game, ROOT);
 
-        final String title;
+        final int title;
         final OperationsPage parent;
-        OperationsPage(String title, OperationsPage parent) {
+        OperationsPage(int title, OperationsPage parent) {
             this.title = title;
             this.parent = parent;
         }
@@ -2892,7 +2892,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             operationsVisible = true;
             operationsPage = OperationsPage.ROOT;
             operationOffsets.clear();
-            quickActionOffset = 0;
+            quickActionColumn = 0;
             operationsDismissLayer.setVisibility(View.VISIBLE);
             operationsPanel.setVisibility(View.VISIBLE);
             operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
@@ -2943,6 +2943,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void refreshOperationsPage(boolean preserveScroll) {
         if (!operationsVisible || operationsClosing) return;
+        if (operationsPage == OperationsPage.GAME && !canInjectControl()) {
+            operationsPage = OperationsPage.ROOT;
+            preserveScroll = false;
+        }
         int revision = ++panelRevision;
         int position = preserveScroll ? operationsScroll.getScrollY() : operationOffsets.getOrDefault(operationsPage, 0);
         operationsContent.removeAllViews();
@@ -2958,7 +2962,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             back.setContentDescription(getString(R.string.return_action));
             back.setOnClickListener(v -> backOperationsPage());
             operationsHeader.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            TextView title = SessionWidgets.text(this, operationsPage.title, 18, SessionPalette.LABEL, false);
+            TextView title = SessionWidgets.text(this, getString(operationsPage.title), 18, SessionPalette.LABEL, false);
             title.setGravity(Gravity.CENTER);
             operationsHeader.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
             operationsHeader.addView(new View(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
@@ -2969,6 +2973,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 case MORE -> buildMorePage();
                 case SYSTEM -> buildSystemPage();
                 case CONNECTION -> buildConnectionPage();
+                case GAME -> buildGamePage();
                 default -> {}
             }
         }
@@ -3010,69 +3015,35 @@ public final class SessionActivity extends Activity implements TouchInputControl
         operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, -2));
         updatePanelStatus();
 
-        if (remoteApplicationsAvailable()) {
-            LinearLayout chooser = SessionWidgets.card(this);
-            String applicationName = TextUtils.ellipsize(remoteApps.name(), panelStatus.getPaint(), dp(92), TextUtils.TruncateAt.END).toString();
-            SessionWidgets.addRow(chooser, SessionWidgets.row(this, R.drawable.qd_session_window,
-                    getString(R.string.remote_apps), applicationName, true, () -> {
-                        if (!remoteApplicationsAvailable() || remoteApps.busy()) return;
-                        finishOperationsClose();
-                        remoteApps.show();
-                        applicationChanged();
-                    }));
-            addBlock(chooser);
-        }
-        addSection(getString(R.string.panel_quick_actions));
-        HorizontalScrollView tileScroll = new HorizontalScrollView(this) {
-            private float downX, downY;
-            private boolean deciding;
-            @Override public boolean dispatchTouchEvent(MotionEvent event) {
-                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                    downX = event.getX();
-                    downY = event.getY();
-                    deciding = true;
-                    requestDisallowInterceptTouchEvent(true);
-                } else if (deciding && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
-                    float dx = Math.abs(event.getX() - downX), dy = Math.abs(event.getY() - downY);
-                    if (Math.max(dx, dy) > android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop()) {
-                        deciding = false;
-                        requestDisallowInterceptTouchEvent(dx >= dy);
-                    }
-                }
-                return super.dispatchTouchEvent(event);
-            }
-        };
+        boolean control = canInjectControl();
         int revision = panelRevision;
-        tileScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
-            if (revision == panelRevision) quickActionOffset = x;
+        QuickActionStrip tiles = new QuickActionStrip(this, quickActionColumn, column -> {
+            if (revision == panelRevision) quickActionColumn = column;
         });
-        tileScroll.post(() -> {
-            if (revision == panelRevision) tileScroll.scrollTo(quickActionOffset, 0);
-        });
-        tileScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout tiles = new LinearLayout(this);
-        addTile(tiles, getString(R.string.end_remote), R.drawable.qd_session_exit, false, this::requestDisconnect);
-        addTile(tiles, getString(R.string.panel_rotate), R.drawable.qd_session_rotate, false, this::rotateSession);
-        addTile(tiles, "小窗", R.drawable.qd_session_window, false, this::watchInWindow);
+        tiles.add(getString(R.string.panel_exit), R.drawable.qd_session_exit, false, this::requestDisconnect);
+        tiles.add(getString(R.string.panel_rotate), R.drawable.qd_session_rotate, false, this::rotateSession);
+        if (supportsRemoteAudio) tiles.add(getString(R.string.panel_audio), R.drawable.qd_session_audio,
+                sessionAudio.wantsSystem(), this::toggleRemoteAudio);
+        if (hostCanControl) tiles.add(getString(R.string.view_only_label), R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
+        tiles.add(getString(R.string.panel_compact), R.drawable.qd_session_window, false, this::watchInWindow);
+        tiles.add(getString(R.string.panel_fullscreen), R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
+        if (control) tiles.add(getString(R.string.panel_game), R.drawable.qd_session_game, gameKeysEnabled,
+                () -> openOperationsPage(OperationsPage.GAME));
         if (collaboration.canDraw()) {
-            addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
+            tiles.add(getString(R.string.panel_annotate), R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
                 boolean enabled = !collaboration.isDrawing();
                 collaboration.setDrawing(enabled);
                 syncGameKeys();
                 if (enabled) closeOperations(); else refreshOperationsPage(true);
             });
-            if (collaboration.isDrawing()) addTile(tiles, "清除标注", R.drawable.qd_session_tools, false, collaboration::clearInk);
+            if (collaboration.isDrawing()) tiles.add(getString(R.string.panel_clear_ink),
+                    R.drawable.qd_session_tools, false, collaboration::clearInk);
         }
-        if (supportsRemoteAudio) addTile(tiles, "系统声音", R.drawable.qd_session_audio, sessionAudio.wantsSystem(), this::toggleRemoteAudio);
-        if (voiceAllowed("talkToViewer")) addTile(tiles, "接收语音", R.drawable.qd_session_audio, sessionAudio.isListening(), this::togglePeerVoice);
-        if (hostCanControl) addTile(tiles, getString(R.string.view_only_label), R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
-        addTile(tiles, getString(R.string.panel_fullscreen), R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
-        tileScroll.addView(tiles);
-        LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, -2);
-        stripParams.rightMargin = -dp(19);
-        operationsContent.addView(tileScroll, stripParams);
+        if (voiceAllowed("talkToViewer")) tiles.add(getString(R.string.panel_listen),
+                R.drawable.qd_session_audio, sessionAudio.isListening(), this::togglePeerVoice);
+        addBlock(tiles);
 
-        boolean control = canInjectControl();
+        boolean applications = remoteApplicationsAvailable();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = !viewOnly && (supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control);
         boolean more = "macos".equals(hostPlatform) || supportsRecording || supportsChat || receivedFiles != null
@@ -3080,20 +3051,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 || touchController.getZoomScale() > 1.02f;
         boolean system = !remoteApps.scoped() && control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control) {
-            addSection(getString(R.string.panel_input_mode));
-            LinearLayout game = SessionWidgets.card(this);
-            game.addView(SessionWidgets.switchRow(this, "游戏触屏键位", gameKeysEnabled, enabled -> {
-                gameKeysEnabled = enabled;
-                sendCommandJson("{\"op\":\"releaseInput\"}");
-                clearAllStickyModifiers();
-                if (enabled) {
-                    collaboration.setDrawing(false);
-                    closeOperations();
-                }
-                syncGameKeys();
-            }));
-            game.addView(SessionWidgets.row(this, 0, "预览与编辑键位", null, true, this::showGameKeyProfile));
             LinearLayout card = SessionWidgets.card(this);
+            card.setContentDescription(getString(R.string.panel_input_mode));
             boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
             LinearLayout virtual = SessionWidgets.switchRow(this, getString(R.string.panel_virtual_mouse),
                     showVirtualMouse, checked -> {
@@ -3124,33 +3083,50 @@ public final class SessionActivity extends Activity implements TouchInputControl
             card.addView(virtual);
             card.addView(pointer);
             addBlock(card);
-            addBlock(game);
         }
-        if (display || security || more || system) addSection(getString(R.string.panel_session_settings));
-        if (display || security || more) {
+        if (applications || display || security || more || system) addSection(getString(R.string.panel_session_settings));
+        if (applications || display || security || more) {
             LinearLayout nav = SessionWidgets.card(this);
+            if (applications) {
+                String nameLabel = TextUtils.ellipsize(remoteApps.name(), panelStatus.getPaint(), dp(92), TextUtils.TruncateAt.END).toString();
+                SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_window,
+                        getString(R.string.remote_apps), nameLabel, true, () -> {
+                            if (!remoteApplicationsAvailable() || remoteApps.busy()) return;
+                            finishOperationsClose();
+                            remoteApps.show();
+                            applicationChanged();
+                        }), true);
+            }
             if (display) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_monitor, getString(R.string.panel_display), null, true,
-                    () -> openOperationsPage(OperationsPage.DISPLAY)));
+                    () -> openOperationsPage(OperationsPage.DISPLAY)), true);
             if (security) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_security, getString(R.string.panel_security), null, true,
-                    () -> openOperationsPage(OperationsPage.SECURITY)));
+                    () -> openOperationsPage(OperationsPage.SECURITY)), true);
             if (more) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_more, getString(R.string.panel_more), null, true,
-                    () -> openOperationsPage(OperationsPage.MORE)));
+                    () -> openOperationsPage(OperationsPage.MORE)), true);
             addBlock(nav);
         }
         if (system) {
             LinearLayout card = SessionWidgets.card(this);
-            SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_power, "系统快捷操作", null, true,
-                    () -> openOperationsPage(OperationsPage.SYSTEM)));
+            SessionWidgets.addRow(card, SessionWidgets.row(this, R.drawable.qd_session_power, getString(R.string.panel_system), null, true,
+                    () -> openOperationsPage(OperationsPage.SYSTEM)), true);
             addBlock(card);
         }
     }
 
-    private void addTile(LinearLayout tiles, String label, int icon, boolean selected, Runnable action) {
-        LinearLayout tile = SessionWidgets.tile(this, label, icon, selected, action);
-        tile.setMinimumHeight(dp(72));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(80), -2);
-        if (tiles.getChildCount() != 0) lp.leftMargin = dp(9);
-        tiles.addView(tile, lp);
+    private void buildGamePage() {
+        LinearLayout game = SessionWidgets.card(this);
+        game.addView(SessionWidgets.switchRow(this, getString(R.string.panel_game), gameKeysEnabled, enabled -> {
+            gameKeysEnabled = enabled;
+            sendCommandJson("{\"op\":\"releaseInput\"}");
+            clearAllStickyModifiers();
+            if (enabled) {
+                collaboration.setDrawing(false);
+                closeOperations();
+            }
+            syncGameKeys();
+        }));
+        game.addView(SessionWidgets.row(this, 0, getString(R.string.panel_edit_keys), null, true, this::showGameKeyProfile));
+        addBlock(game);
     }
 
     private void buildDisplayPage() {

@@ -239,6 +239,8 @@ final class SessionWidgets {
     static LinearLayout tile(Context context, String label, int resource, boolean selected, Runnable action) {
         LinearLayout tile = column(context);
         tile.setGravity(Gravity.CENTER);
+        tile.setMinimumHeight(dp(context, 72));
+        tile.setPadding(dp(context, 4), dp(context, 6), dp(context, 4), dp(context, 6));
         tile.setSelected(selected);
         tile.setFocusable(true);
         tile.setContentDescription(label);

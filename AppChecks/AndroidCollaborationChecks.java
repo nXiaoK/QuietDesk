@@ -52,6 +52,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
+            onMain(this::quickActions);
             onMain(this::virtualMouse);
             onMain(this::virtualCursor);
             onMain(this::pointerButtons);
@@ -423,6 +424,43 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         float scale = view.getResources().getDisplayMetrics().density;
         MotionEvent event = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
         try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
+    }
+
+    private void quickActions() {
+        for (int[] scenario : new int[][] {
+                // Width in dp, font percentage, actions, requested first, visible, clamped first.
+                {292, 100, 7, 0, 4, 0}, {363, 100, 7, 6, 4, 3}, {246, 100, 7, 2, 3, 2},
+                {360, 120, 7, 1, 3, 1}, {360, 160, 7, 4, 2, 4}, {320, 200, 7, 3, 1, 3},
+                {320, 100, 3, 1, 3, 0}}) {
+            android.content.res.Configuration config = new android.content.res.Configuration();
+            config.fontScale = scenario[1] / 100f;
+            Context context = getTargetContext().createConfigurationContext(config);
+            int[] first = {-1}, clicks = {0};
+            QuickActionStrip strip = new QuickActionStrip(context, scenario[3], index -> first[0] = index);
+            new FrameLayout(context).addView(strip);
+            int width = SessionWidgets.dp(context, scenario[0]);
+            for (int i = 0; i < scenario[2]; i++) strip.add(context.getString(R.string.panel_game),
+                    R.drawable.qd_session_game, i == 0, () -> clicks[0]++);
+            strip.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY), 0);
+            strip.layout(0, 0, width, strip.getMeasuredHeight());
+            android.widget.LinearLayout tiles = (android.widget.LinearLayout) strip.getChildAt(0);
+            int start = first[0], end = start + scenario[4] - 1;
+            require(start == scenario[5] && tiles.getChildAt(start).getLeft() == strip.getScrollX()
+                    && tiles.getChildAt(end).getRight() == strip.getScrollX() + width, "quick actions show whole columns");
+            require((strip.getPaddingBottom() > 0) == (scenario[2] > scenario[4]), "show indicator only for overflow");
+            require(tiles.getChildAt(0).isSelected() && tiles.getChildAt(start).getHeight() >= SessionWidgets.dp(context, 72),
+                    "quick actions maintain state and touch targets");
+            tiles.getChildAt(start).performClick();
+            require(clicks[0] == 1, "activate a single quick action");
+            if (scenario[0] == 292) {
+                mouseSample(strip, MotionEvent.ACTION_DOWN, 252, 36);
+                mouseSample(strip, MotionEvent.ACTION_MOVE, 215, 36);
+                mouseSample(strip, MotionEvent.ACTION_MOVE, 110, 36);
+                mouseSample(strip, MotionEvent.ACTION_CANCEL, 110, 36);
+                require(strip.getScrollX() > 0 && first[0] > 0 && clicks[0] == 1,
+                        "a sideways drag starting on an action scrolls without activating it");
+            }
+        }
     }
 
     private void modeSelector() {

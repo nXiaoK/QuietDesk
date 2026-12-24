@@ -23,6 +23,16 @@
     <string name="panel_virtual_mouse">Virtual mouse</string>
     <string name="panel_mouse_buttons">Mouse buttons</string>
     <string name="panel_rotate">Rotate</string>
+    <string name="panel_exit">End session</string>
+    <string name="panel_audio">Audio</string>
+    <string name="panel_compact">Mini view</string>
+    <string name="panel_game">Game keys</string>
+    <string name="panel_edit_keys">Preview and edit keys</string>
+    <string name="panel_annotate">Annotate</string>
+    <string name="panel_clear_ink">Clear ink</string>
+    <string name="panel_listen">Listen</string>
+    <string name="panel_resolution">Resolution</string>
+    <string name="panel_system">System actions</string>
     <string name="panel_fullscreen">Full screen</string>
     <string name="reset_zoom">Reset zoom</string>
     <string name="panel_display">Display</string>

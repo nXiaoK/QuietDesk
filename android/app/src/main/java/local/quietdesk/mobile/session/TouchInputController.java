@@ -159,8 +159,9 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     public void updateHostPosition(double x, double y) {
-        if (touchMode == MODE_DIRECT_TOUCH && !touchActive && !directMouseExpanded) {
+        if (touchMode == MODE_DIRECT_TOUCH && !touchActive && mouseButtonsMask == 0) {
             cursorView.setCursorPosition(x, y);
+            if (directMouseExpanded) applyZoomTransform();
         }
     }
 
@@ -619,6 +620,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         zoomContainer.setScaleY(zoomScale);
         zoomContainer.setTranslationX(panOffsetX);
         zoomContainer.setTranslationY(panOffsetY);
+        cursorView.setVirtualZoom(directMouseExpanded ? zoomScale : 0);
         if (directMouseExpanded) callback.onVirtualMouseProjection(cursorStagePoint());
     }
 

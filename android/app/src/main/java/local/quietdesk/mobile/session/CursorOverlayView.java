@@ -16,6 +16,7 @@ import android.view.View;
  */
 public final class CursorOverlayView extends View {
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final Paint virtualBitmapPaint = new Paint(bitmapPaint);
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path fallbackArrow = new Path();
@@ -32,10 +33,17 @@ public final class CursorOverlayView extends View {
     private int remoteHeight = 1080;
     private boolean cursorVisible = true;
     private boolean movingHandle;
+    private float virtualZoom;
     private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     void setMovingHandle(boolean active) {
         movingHandle = active;
+        invalidate();
+    }
+
+    void setVirtualZoom(float zoom) {
+        if (virtualZoom == zoom) return;
+        virtualZoom = zoom;
         invalidate();
     }
 
@@ -46,6 +54,7 @@ public final class CursorOverlayView extends View {
         setFocusable(false);
 
         float density = context.getResources().getDisplayMetrics().density;
+        virtualBitmapPaint.setShadowLayer(1.2f * density, 0, 0, 0xE6FFFFFF);
         fallbackArrow.moveTo(0, 0);
         fallbackArrow.lineTo(0, 18f * density);
         fallbackArrow.lineTo(4.8f * density, 14.2f * density);
@@ -60,10 +69,12 @@ public final class CursorOverlayView extends View {
 
         strokePaint.setStyle(Paint.Style.STROKE);
         strokePaint.setColor(Color.BLACK);
+        strokePaint.setStrokeJoin(Paint.Join.ROUND);
         strokePaint.setStrokeWidth(Math.max(1.5f, 1.1f * density));
     }
 
     public void setCursorPosition(double nx, double ny) {
+        if (!Double.isFinite(nx) || !Double.isFinite(ny)) return;
         this.normX = Math.max(0.0, Math.min(1.0, nx));
         this.normY = Math.max(0.0, Math.min(1.0, ny));
         invalidate();
@@ -91,10 +102,12 @@ public final class CursorOverlayView extends View {
     }
 
     public void updateShape(byte[] pngBytes, double logicalW, double logicalH, double hotX, double hotY) {
-        if (pngBytes != null && pngBytes.length > 0) {
+        if (pngBytes != null && pngBytes.length > 0 && pngBytes.length <= 256 * 1024
+                && logicalW >= .5 && logicalW <= 256 && logicalH >= .5 && logicalH <= 256
+                && hotX >= 0 && hotX <= logicalW && hotY >= 0 && hotY <= logicalH) {
             this.cursorBitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
-            this.logicalWidth = Math.max(1.0, logicalW);
-            this.logicalHeight = Math.max(1.0, logicalH);
+            this.logicalWidth = logicalW;
+            this.logicalHeight = logicalH;
             this.hotSpotX = hotX;
             this.hotSpotY = hotY;
         } else {
@@ -111,6 +124,12 @@ public final class CursorOverlayView extends View {
         }
         float px = (float) (normX * getWidth());
         float py = (float) (normY * getHeight());
+        // Cancel only the enclosing desktop's scale, pivoting on the exact input
+        // location. Host bitmap, fallback arrow and move handle stay aligned.
+        if (virtualZoom > 0) {
+            canvas.save();
+            canvas.scale(1 / virtualZoom, 1 / virtualZoom, px, py);
+        }
 
         if (movingHandle) {
             float unit = getResources().getDisplayMetrics().density;
@@ -128,15 +147,21 @@ public final class CursorOverlayView extends View {
             }
             canvas.restore();
         } else if (cursorBitmap != null && !cursorBitmap.isRecycled()) {
-            float scaleX = (float) getWidth() / remoteWidth;
-            float scaleY = (float) getHeight() / remoteHeight;
-            float scale = Math.max(0.65f, Math.min(2.2f, Math.min(scaleX, scaleY)));
+            float scale;
+            if (virtualZoom > 0) {
+                float longest = (float) Math.max(logicalWidth, logicalHeight);
+                scale = getResources().getDisplayMetrics().density * Math.min(42, Math.max(28, longest)) / longest;
+            } else {
+                float scaleX = (float) getWidth() / remoteWidth;
+                float scaleY = (float) getHeight() / remoteHeight;
+                scale = Math.max(0.65f, Math.min(2.2f, Math.min(scaleX, scaleY)));
+            }
             float drawW = (float) logicalWidth * scale;
             float drawH = (float) logicalHeight * scale;
             float hx = (float) hotSpotX * scale;
             float hy = (float) hotSpotY * scale;
             dstRect.set(px - hx, py - hy, px - hx + drawW, py - hy + drawH);
-            canvas.drawBitmap(cursorBitmap, null, dstRect, bitmapPaint);
+            canvas.drawBitmap(cursorBitmap, null, dstRect, virtualZoom > 0 ? virtualBitmapPaint : bitmapPaint);
         } else {
             canvas.save();
             canvas.translate(px, py);
@@ -144,5 +169,6 @@ public final class CursorOverlayView extends View {
             canvas.drawPath(fallbackArrow, strokePaint);
             canvas.restore();
         }
+        if (virtualZoom > 0) canvas.restore();
     }
 }

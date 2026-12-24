@@ -2474,18 +2474,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "cursor": {
                         long seq = ev.optLong("imageSeq", 0L);
                         if (seq != lastCursorImageSeq) {
-                            lastCursorImageSeq = seq;
-                            byte[] png = ev.optBoolean("hasImage", false)
-                                    ? NativeBridge.viewerGetCursorPng(sessionHandle)
-                                    : null;
-                            cursorView.updateShape(
-                                    png,
-                                    ev.optDouble("logicalWidth", 16.0),
-                                    ev.optDouble("logicalHeight", 24.0),
-                                    ev.optDouble("hotSpotX", 0.0),
-                                    ev.optDouble("hotSpotY", 0.0));
+                            boolean hasImage = ev.optBoolean("hasImage", false);
+                            byte[] png = hasImage ? NativeBridge.viewerGetCursorPng(sessionHandle, seq) : null;
+                            // A newer shape may already be queued. Never combine its PNG with this hotspot.
+                            if (!hasImage || png != null) {
+                                lastCursorImageSeq = seq;
+                                cursorView.updateShape(png,
+                                        ev.optDouble("logicalWidth", 16.0), ev.optDouble("logicalHeight", 24.0),
+                                        ev.optDouble("hotSpotX", 0.0), ev.optDouble("hotSpotY", 0.0));
+                            }
                         }
-                        if (ev.optBoolean("inDisplay", false)) {
+                        if (ev.optBoolean("positionChanged", true) && ev.optBoolean("inDisplay", false)
+                                && !virtualMouse.interacting()) {
                             touchController.updateHostPosition(ev.optDouble("x", 0.5), ev.optDouble("y", 0.5));
                         }
                         break;
@@ -3926,6 +3926,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         hideSoftKeyboard();
         touchController.releasePointerCaptureIfHeld();
         cursorView.setCursorVisible(false);
+        lastCursorImageSeq = -1;
+        cursorView.updateShape(null, 0, 0, 0, 0);
         if (sessionAudio != null) sessionAudio.suspend();
         updateSessionChrome();
     }

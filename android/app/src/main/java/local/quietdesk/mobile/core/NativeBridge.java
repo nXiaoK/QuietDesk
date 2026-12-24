@@ -64,7 +64,7 @@ public final class NativeBridge {
 
     public static native boolean viewerFinishVideoFrame(long handle, long tag, boolean decoded, boolean downgrade);
 
-    public static native byte[] viewerGetCursorPng(long handle);
+    public static native byte[] viewerGetCursorPng(long handle, long imageSeq);
 
     public static native float[] viewerPopAudioPcm(long handle);
 

@@ -53,6 +53,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
             onMain(this::virtualMouse);
+            onMain(this::virtualCursor);
             onMain(this::pointerButtons);
             onMain(this::deviceRoutes);
             onMain(this::mediaRoutes);
@@ -385,6 +386,38 @@ public final class AndroidCollaborationChecks extends Instrumentation {
                 && VirtualMouseGeometry.pressure(pressure, -1, 300, 300) == 0, "edge requires a push and reverses immediately");
     }
 
+    private void virtualCursor() {
+        Context context = getTargetContext();
+        CursorOverlayView cursor = new CursorOverlayView(context);
+        cursor.layout(0, 0, 600, 600);
+        cursor.setCursorPosition(.5, .5);
+        var pixels = android.graphics.Bitmap.createBitmap(12, 24, android.graphics.Bitmap.Config.ARGB_8888);
+        pixels.eraseColor(android.graphics.Color.RED);
+        var png = new java.io.ByteArrayOutputStream();
+        pixels.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+        var target = android.graphics.Bitmap.createBitmap(600, 600, android.graphics.Bitmap.Config.ARGB_8888);
+        for (int height : new int[]{12, 36, 180}) {
+            cursor.updateShape(png.toByteArray(), height / 2., height, height / 4., height * .75);
+            for (float zoom : new float[]{1, 2, 5}) {
+                cursor.setVirtualZoom(zoom);
+                target.eraseColor(0);
+                var canvas = new android.graphics.Canvas(target);
+                canvas.scale(zoom, zoom, 300, 300);
+                cursor.draw(canvas);
+                int size = SessionWidgets.dp(context, Math.min(42, Math.max(28, height)));
+                require(target.getPixel(300, 300 - size / 2) == android.graphics.Color.RED
+                        && target.getPixel(300, 300 - size * 3 / 4 - 2) != android.graphics.Color.RED
+                        && target.getPixel(300, 300 + size / 4 + 2) != android.graphics.Color.RED
+                        && target.getPixel(300 + size / 4 - 2, 300) == android.graphics.Color.RED,
+                        "cursor size and asymmetric hotspot at zoom " + zoom);
+            }
+        }
+        cursor.updateShape(png.toByteArray(), 10, 20, 21, 0);
+        target.eraseColor(0);
+        cursor.draw(new android.graphics.Canvas(target));
+        require(target.getPixel(300, 300) != android.graphics.Color.RED, "invalid hotspot uses the fallback arrow");
+    }
+
     private void mouseSample(android.view.View view, int action, float x, float y) {
         long now = SystemClock.uptimeMillis();
         float scale = view.getResources().getDisplayMetrics().density;
@@ -478,6 +511,11 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         require(!controller.movePointerToStagePoint(corner[0] + 10, corner[1] + 10, true), "stop at the remote edge");
         require(controller.movePointerToStagePoint(corner[0] - 1, corner[1] - 1, false)
                 && cursor.getNormX() < 1 && cursor.getNormY() < 1, "immediate reverse at a remote corner");
+        controller.updateHostPosition(.2, .3);
+        controller.setMouseButtonDown(0, true);
+        controller.updateHostPosition(.8, .8);
+        require(cursor.getNormX() == .2 && cursor.getNormY() == .3, "remote motion follows only while idle");
+        controller.setMouseButtonDown(0, false);
         controller.setDirectMouseExpanded(false);
         require(zoom.getTranslationX() == 0 && zoom.getTranslationY() == 0, "closing recenters the fitted desktop");
         inject = false;

@@ -38,7 +38,7 @@ use quietdesk_core::collaboration::{Effect, Point, Surface, SurfaceAction};
 use quietdesk_core::connection_report::{
     Control as ReportControl, Entry as ReportEntry, Reason as ReportReason, Role as ReportRole,
 };
-use quietdesk_core::cursor::CursorImage;
+use quietdesk_core::cursor::{CursorImage, CursorPosition, CursorPresentationState};
 use quietdesk_core::invitation::ConnectionInvitation;
 use quietdesk_core::keymap::{self, mac};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId, window};
@@ -185,6 +185,7 @@ struct ViewerSharedState {
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
     cursor_image: Option<Arc<CursorImage>>,
     cursor_image_seq: u64,
+    cursor_position: Option<CursorPosition>,
     permissions: Option<SessionPermissionSnapshot>,
     clipboard_tx: Option<mpsc::Sender<ClipInput>>,
     local_clip_token: u64,
@@ -197,6 +198,45 @@ struct ViewerSharedState {
 }
 
 impl ViewerSharedState {
+    fn cursor_event(&mut self, cursor: &CursorPresentationState) -> Value {
+        let image_changed = match (&self.cursor_image, &cursor.image) {
+            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (None, None) => false,
+            _ => true,
+        };
+        if image_changed {
+            self.cursor_image.clone_from(&cursor.image);
+            self.cursor_image_seq = self.cursor_image_seq.wrapping_add(1);
+        }
+        // Shape and binding updates also carry the last position. Replaying it
+        // would pull the local cursor back during a click or after a drag.
+        let moved = cursor.position != self.cursor_position;
+        self.cursor_position = cursor.position;
+        let pos = cursor.position.as_ref();
+        let img = cursor.image.as_ref();
+        json!({
+            "event": "cursor",
+            "enabled": cursor.enabled,
+            "positionChanged": moved,
+            "inDisplay": pos.map(|p| p.inside_display).unwrap_or(false),
+            "x": pos.map(|p| p.x).unwrap_or(0.5),
+            "y": pos.map(|p| p.y).unwrap_or(0.5),
+            "hasImage": img.is_some(),
+            "imageSeq": self.cursor_image_seq,
+            "logicalWidth": img.map(|i| i.logical_width).unwrap_or(16.0),
+            "logicalHeight": img.map(|i| i.logical_height).unwrap_or(24.0),
+            "hotSpotX": img.map(|i| i.hot_spot_x).unwrap_or(0.0),
+            "hotSpotY": img.map(|i| i.hot_spot_y).unwrap_or(0.0),
+        })
+    }
+
+    fn cursor_png(&self, expected_seq: Option<u64>) -> Option<Vec<u8>> {
+        if expected_seq.is_some_and(|seq| seq != self.cursor_image_seq) {
+            return None;
+        }
+        self.cursor_image.as_ref().map(|img| img.png.clone())
+    }
+
     // Count complete encoded picture payloads once at delivery, before any decoder retries.
     // One state survives transport changes and automatic reconnections for the same viewer.
     fn received_picture(&mut self, packet: &VideoPacket) {
@@ -1060,31 +1100,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             }),
             ViewerEvent::Cursor(cursor) => {
                 let mut guard = self.shared.shared.lock().unwrap();
-                let image_changed = match (&guard.cursor_image, &cursor.image) {
-                    (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
-                    (None, None) => false,
-                    _ => true,
-                };
-                if image_changed {
-                    guard.cursor_image = cursor.image.clone();
-                    guard.cursor_image_seq = guard.cursor_image_seq.wrapping_add(1);
-                }
-                let image_seq = guard.cursor_image_seq;
-                let pos = cursor.position.as_ref();
-                let img = cursor.image.as_ref();
-                let ev = json!({
-                    "event": "cursor",
-                    "enabled": cursor.enabled,
-                    "inDisplay": pos.map(|p| p.inside_display).unwrap_or(false),
-                    "x": pos.map(|p| p.x).unwrap_or(0.5),
-                    "y": pos.map(|p| p.y).unwrap_or(0.5),
-                    "hasImage": img.is_some(),
-                    "imageSeq": image_seq,
-                    "logicalWidth": img.map(|i| i.logical_width).unwrap_or(16.0),
-                    "logicalHeight": img.map(|i| i.logical_height).unwrap_or(24.0),
-                    "hotSpotX": img.map(|i| i.hot_spot_x).unwrap_or(0.0),
-                    "hotSpotY": img.map(|i| i.hot_spot_y).unwrap_or(0.0),
-                });
+                let ev = guard.cursor_event(&cursor);
                 if guard.events.len() >= 512 {
                     guard.events.pop_front();
                 }
@@ -2661,10 +2677,10 @@ fn stage_viewer_clipboard_png_internal(handle: u64, png_bytes: Vec<u8>) -> i32 {
     }
 }
 
-fn get_viewer_cursor_png_internal(handle: u64) -> Option<Vec<u8>> {
+fn get_viewer_cursor_png_internal(handle: u64, expected_seq: Option<u64>) -> Option<Vec<u8>> {
     let session = VIEWERS.lock().unwrap().get(&handle).cloned()?;
     let guard = session.shared.lock().unwrap();
-    guard.cursor_image.as_ref().map(|img| img.png.clone())
+    guard.cursor_png(expected_seq)
 }
 
 fn poll_viewer_events_internal(handle: u64, max_events: usize) -> String {
@@ -2854,7 +2870,7 @@ pub unsafe extern "C" fn qd_mobile_viewer_cursor_png(
     out_buf: *mut u8,
     buf_cap: usize,
 ) -> isize {
-    let Some(png) = get_viewer_cursor_png_internal(handle) else {
+    let Some(png) = get_viewer_cursor_png_internal(handle, None) else {
         return 0;
     };
     if !out_buf.is_null() && buf_cap >= png.len() {
@@ -3264,8 +3280,9 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
     env: *mut JNIEnv,
     _class: jclass,
     handle: jlong,
+    image_seq: jlong,
 ) -> jbyteArray {
-    let Some(png) = get_viewer_cursor_png_internal(handle as u64) else {
+    let Some(png) = get_viewer_cursor_png_internal(handle as u64, Some(image_seq as u64)) else {
         return std::ptr::null_mut();
     };
     unsafe { make_jbyte_array(env, &png) }
@@ -3580,6 +3597,48 @@ pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_hostStop(
 #[cfg(test)]
 mod video_queue_tests {
     use super::*;
+
+    #[test]
+    fn cursor_image_matches_its_hotspot_and_does_not_replay_old_motion() {
+        let mut bridge = ViewerSharedState::default();
+        let mut cursor = CursorPresentationState::default();
+        let mut position = CursorPosition {
+            cursor_id: Uuid::new_v4(),
+            epoch: 1,
+            sequence: 1,
+            inside_display: true,
+            x: 0.25,
+            y: 0.75,
+        };
+        cursor.position = Some(position);
+        cursor.image = Some(Arc::new(
+            CursorImage::from_rgba(1, 1, 1.0, 1.0, 0.0, 0.0, &[0, 0, 0, 255]).unwrap(),
+        ));
+        let first = bridge.cursor_event(&cursor);
+        assert_eq!(first["positionChanged"], true);
+        let seq = first["imageSeq"].as_u64().unwrap();
+        assert!(bridge.cursor_png(Some(seq)).is_some());
+        cursor.image = Some(Arc::new(
+            CursorImage::from_rgba(1, 1, 1.0, 1.0, 0.5, 0.5, &[255; 4]).unwrap(),
+        ));
+        let shape = bridge.cursor_event(&cursor);
+        assert_eq!(shape["positionChanged"], false);
+        assert_eq!(shape["hotSpotX"], 0.5);
+        assert!(bridge.cursor_png(Some(seq)).is_none());
+        assert_eq!(
+            bridge.cursor_png(shape["imageSeq"].as_u64()),
+            bridge.cursor_png(None)
+        );
+        position.sequence += 1;
+        position.x = 0.75;
+        cursor.position = Some(position);
+        let moved = bridge.cursor_event(&cursor);
+        assert_eq!(moved["positionChanged"], true);
+        assert_eq!(moved["imageSeq"], shape["imageSeq"]);
+        cursor.image = None;
+        assert_eq!(bridge.cursor_event(&cursor)["hasImage"], false);
+        assert!(bridge.cursor_png(None).is_none());
+    }
 
     fn frame(receipt: DecodeReceipt) -> QueuedFrame {
         QueuedFrame {

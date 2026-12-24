@@ -326,6 +326,8 @@ final class VirtualMouseView extends View {
         edgeTime = 0;
     }
 
+    boolean interacting() { return moving || wheelPressed; }
+
     void cancel() {
         actions.resetClicks();
         release();

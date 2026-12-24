@@ -1,6 +1,7 @@
 package local.quietdesk.mobile.session;
 
 import android.content.Context;
+import android.graphics.Insets;
 import android.os.SystemClock;
 import android.view.GestureDetector;
 import android.view.HapticFeedbackConstants;
@@ -47,6 +48,8 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     private final Callback callback;
     private final GestureDetector singleFingerDetector;
     private final int touchSlop;
+    private Insets systemGestures = Insets.NONE;
+    private final int[] stageOrigin = new int[2];
 
     private enum MultiTouch { PENDING, ZOOM, PAN, SCROLL }
     private static final float MIN_ZOOM = 1.0f;
@@ -271,6 +274,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
 
     public void cancelInteractions() {
         mouseClicks.reset();
+        suppressSingleFinger = true;
         cancelTapRecognition();
         finishMultiTouch(true);
         finishSingleFingerScroll(true);
@@ -365,11 +369,33 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         }
     }
 
+    void setSystemGestures(Insets insets) { systemGestures = insets; }
+
+    // Gesture insets are window-relative. A cutout, dock or keyboard may already sit between
+    // the stage and the physical edge. Only an inward swipe competes with system navigation.
+    static boolean systemSwipe(Insets edges, int width, int height, float x, float y, float dx, float dy) {
+        if (Math.abs(dx) > Math.abs(dy)) {
+            return dx > 0 ? x < edges.left : x >= width - edges.right;
+        }
+        return dy > 0 ? y < edges.top : y >= height - edges.bottom;
+    }
+
     private void moveSingleFinger(MotionEvent event) {
         float x = event.getX();
         float y = event.getY();
-        if (!moved && !longPressDragging && Math.hypot(x - downX, y - downY) < touchSlop) {
-            return;
+        if (!moved && !longPressDragging) {
+            if (Math.hypot(x - downX, y - downY) < touchSlop) return;
+            if (mouseButtonsMask == 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
+                    && !systemGestures.equals(Insets.NONE)) {
+                View window = stageView.getRootView();
+                stageView.getLocationInWindow(stageOrigin);
+                if (systemSwipe(systemGestures, window.getWidth(), window.getHeight(),
+                        downX + stageOrigin[0], downY + stageOrigin[1], x - downX, y - downY)) {
+                    cancelTapRecognition();
+                    suppressSingleFinger = true;
+                    return;
+                }
+            }
         }
         moved = true;
         float dx = (x - lastTouchX) / zoomScale;

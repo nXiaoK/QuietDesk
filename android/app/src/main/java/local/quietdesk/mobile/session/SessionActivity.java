@@ -791,6 +791,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 bottom = Math.max(bottom, ime.bottom);
             }
+            Insets gestures = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    ? insets.getInsetsIgnoringVisibility(WindowInsets.Type.systemGestures())
+                    : insets.getSystemGestureInsets();
+            touchController.setSystemGestures(gestures);
+            // Keep bottom controls above the home gesture without shrinking the landscape video.
+            int home = gestures.left > 0 || gestures.right > 0 ? Math.max(0, gestures.bottom - bottom) : 0;
+            boolean portrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+            dockBox.setPadding(0, 0, 0, portrait ? home : 0);
+            keyboardPanel.setPadding(0, 0, 0, home);
             view.setPadding(left, top, right, bottom);
             return insets;
         });
@@ -1133,7 +1142,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 Configuration configuration = getResources().getConfiguration();
                 if (configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                    int heightLimit = dp(Math.max(72, configuration.screenHeightDp * 70 / 100 - 46));
+                    int heightLimit = Math.max(dp(72), dp(configuration.screenHeightDp * 70 / 100 - 46) - keyboardPanel.getPaddingBottom());
                     int size = View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED
                             ? heightLimit : Math.min(View.MeasureSpec.getSize(heightMeasureSpec), heightLimit);
                     heightMeasureSpec = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.AT_MOST);

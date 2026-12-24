@@ -52,6 +52,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
+            onMain(this::systemGestures);
             onMain(this::quickActions);
             onMain(this::operationsSheet);
             onMain(this::virtualMouse);
@@ -425,6 +426,21 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         float scale = view.getResources().getDisplayMetrics().density;
         MotionEvent event = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
         try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
+    }
+
+    private void systemGestures() {
+        var edges = android.graphics.Insets.of(78, 74, 78, 84);
+        require(TouchInputController.systemSwipe(edges, 2400, 1080, 510, 1075, -3, -62)
+                        && TouchInputController.systemSwipe(edges, 2400, 1080, 12, 612, 80, 7)
+                        && TouchInputController.systemSwipe(edges, 2400, 1080, 2398, 560, -81, 6)
+                        && TouchInputController.systemSwipe(edges, 2400, 1080, 660, 15, 2, 67),
+                "swiping in from the system gesture areas stays local");
+        require(!TouchInputController.systemSwipe(edges, 2400, 1080, 133, 500, 62, 0)
+                        && !TouchInputController.systemSwipe(edges, 2400, 1080, 2220, 500, -62, 0)
+                        && !TouchInputController.systemSwipe(edges, 2400, 1080, 460, 995, 0, -50)
+                        && !TouchInputController.systemSwipe(edges, 2400, 1080, 460, 1040, 90, -1)
+                        && !TouchInputController.systemSwipe(edges, 2400, 1080, 460, 1040, 0, 60),
+                "letterbox, dock, parallel movement and outward movement keep their normal input");
     }
 
     private void operationsSheet() {

@@ -320,6 +320,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private SessionEffectsMemory effectsMemory;
     private String deviceMemoryKey;
     private boolean savedUnlockPending;
+    private AlertDialog disconnectDialog;
+    private boolean exitRequested;
     private Runnable exitLockTimeout;
     private String exitLockRequest;
     private String remoteClipboardKind = "";
@@ -401,7 +403,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
-            if (!polling || sessionHandle == 0) {
+            if (!polling || sessionHandle == 0 || isFinishing()) {
                 return;
             }
             pollEventsOnce();
@@ -606,6 +608,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         configureSessionInsets(root);
 
         setContentView(root);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleSessionBack);
+        }
         updateSessionChrome();
     }
 
@@ -795,16 +801,24 @@ public final class SessionActivity extends Activity implements TouchInputControl
      * itself after the connection is gone, so the lock is asked for and acknowledged before leaving.
      */
     private void finishReportingLock() {
-        if (exitLockTimeout != null) return;
-        if (!connected || !supportsSessionLock || !effectLockOnDisconnect) {
+        if (exitRequested || isFinishing()) return;
+        boolean lock = connected && supportsSessionLock && effectLockOnDisconnect;
+        exitLockRequest = lock ? java.util.UUID.randomUUID().toString() : null;
+        boolean sent = lock && sendDesktopAction("lockScreen", exitLockRequest);
+        exitRequested = true;
+        clearRotationRequest();
+        if (!lock) {
             finish();
             return;
         }
-        exitLockRequest = java.util.UUID.randomUUID().toString();
-        if (!sendDesktopAction("lockScreen", exitLockRequest)) {
+        if (!sent) {
             finishWithLockReport(getString(R.string.exit_lock_uncertain), false);
             return;
         }
+        disconnectDialog.setCancelable(false);
+        disconnectDialog.setMessage(getString(R.string.exit_lock_waiting));
+        disconnectDialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(false);
+        disconnectDialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
         exitLockTimeout = () -> finishWithLockReport(getString(R.string.exit_lock_uncertain), false);
         uiHandler.postDelayed(exitLockTimeout, 2000);
     }
@@ -826,16 +840,25 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void requestDisconnect() {
+        if (exitRequested || isFinishing() || disconnectDialog != null) return;
         if (!connected) {
             finish();
             return;
         }
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.disconnect_prompt))
                 .setMessage(getString(R.string.disconnect_detail, currentHostName()))
                 .setNegativeButton(getString(R.string.cancel), null)
-                .setPositiveButton(getString(R.string.disconnect), (dialog, which) -> finishReportingLock())
-                .show();
+                .setPositiveButton(getString(R.string.disconnect), null)
+                .create();
+        disconnectDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            if (disconnectDialog == dialog) disconnectDialog = null;
+            if (!exitRequested && !isFinishing() && !isDestroyed() && !isInPictureInPictureMode()) enterImmersiveFullscreen();
+        });
+        dialog.show();
+        // Keep the confirmation window above the desktop until the activity actually leaves.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> finishReportingLock());
     }
 
     private void buildVoiceControl() {
@@ -1841,7 +1864,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             if (event.getAction() == KeyEvent.ACTION_UP) sessionAudio.stopTalking();
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_VOLUME_UP
                 || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
                 || keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
             return super.dispatchKeyEvent(event);
@@ -2012,6 +2035,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public void onBackPressed() {
+        handleSessionBack();
+    }
+
+    private void handleSessionBack() {
+        if (exitRequested || isFinishing() || operationsClosing) return;
         if (localWindow()) {
             restoreDesktop();
         } else if (keyboardPanelVisible) {
@@ -2021,9 +2049,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             backOperationsPage();
         } else if (operationsVisible) {
             closeOperations();
-        } else {
-            super.onBackPressed();
-        }
+        } else if (connected && pictureReady) {
+            requestDisconnect();
+        } else finish();
     }
 
     private void showSecurePasswordDialog() {
@@ -2078,7 +2106,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private boolean mayLaunchApplication() {
-        return connected && (pictureReady || remoteApps.needsSelection()) && !localWindow()
+        return !exitRequested && connected && (pictureReady || remoteApps.needsSelection()) && !localWindow()
                 && hostCanControl && allows("input") && !viewOnly;
     }
 
@@ -2293,6 +2321,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        if (disconnectDialog != null) disconnectDialog.dismiss();
         remoteApps.reset();
         terminalPanel.close();
         if (systemPicture != null) systemPicture.close();
@@ -2386,6 +2415,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     continue;
                 }
                 String kind = ev.optString("event", "");
+                if (isFinishing()) return;
+                if (exitRequested) {
+                    // A final lock receipt may still be pending. Never start a new UI flow during this wait.
+                    if (exitLockTimeout == null) return;
+                    if ("reconnecting".equals(kind) || "retryConnecting".equals(kind)
+                            || "retryDeferred".equals(kind) || "ended".equals(kind)) {
+                        finishWithLockReport(getString(R.string.exit_lock_uncertain), false);
+                        return;
+                    }
+                    if (!"desktopAction".equals(kind)) continue;
+                }
                 switch (kind) {
                     case "pictureBytes": {
                         receivedPictureBytes = Math.max(receivedPictureBytes, ev.optLong("bytes"));
@@ -3950,6 +3990,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        if (disconnectDialog != null && !exitRequested) disconnectDialog.dismiss();
         remoteApps.reset();
         applicationCover.setVisibility(View.GONE);
         terminalPanel.close();
@@ -4014,6 +4055,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void showOverlay(String title, String message, String retryLabel,
                              Runnable retry, String returnLabel) {
+        if (exitRequested || isFinishing()) return;
         connectionProgress.setVisibility(View.GONE);
         overlayTitle.setText(title);
         overlayMessage.setText(message == null ? "" : message);

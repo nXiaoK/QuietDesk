@@ -108,6 +108,7 @@
     <string name="devices">Devices</string>
     <string name="disconnect">Disconnect</string>
     <string name="exit_lock_accepted">Disconnected. The remote device accepted the lock request.</string>
+    <string name="exit_lock_waiting">Disconnecting… Waiting for the remote device to acknowledge the lock request.</string>
     <string name="exit_lock_uncertain">Disconnected. Locking could not be confirmed. Check the lock status when you reconnect.</string>
     <string name="exit_lock_rejected">Disconnected. The lock request failed. Check the lock status when you reconnect.</string>
     <string name="disconnect_detail">This ends the remote session with %1$s.</string>

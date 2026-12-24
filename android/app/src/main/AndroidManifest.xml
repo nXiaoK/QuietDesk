@@ -80,6 +80,7 @@
 
         <activity
             android:name="local.quietdesk.mobile.session.SessionActivity"
+            android:enableOnBackInvokedCallback="true"
             android:supportsPictureInPicture="true"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"

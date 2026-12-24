@@ -1002,6 +1002,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             @Override public void button(int button, boolean down) {
                 touchController.setMouseButtonDown(button, down);
             }
+            @Override public void resetClicks() { touchController.resetMouseClicks(); }
             @Override public void wheel(int x, int y) { touchController.rollMouseWheel(x, y); }
             @Override public void handle(boolean active) { cursorView.setMovingHandle(active); }
             @Override public void close() {

@@ -18,6 +18,7 @@ final class VirtualMouseView extends View {
         float[] clamp(float x, float y);
         void move(float x, float y, boolean dragging);
         void button(int button, boolean down);
+        void resetClicks();
         void wheel(int horizontal, int vertical);
         void handle(boolean active);
         void close();
@@ -36,7 +37,7 @@ final class VirtualMouseView extends View {
     private float downRawY;
     private float tipX, tipY, startX, startY;
     private boolean positioned;
-    private boolean touchingHandle, handleMoved;
+    private boolean touchingHandle, dragged;
     private final AccessibilityNodeProvider accessibility = new AccessibilityNodeProvider() {
         @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
             if (id == View.NO_ID) {
@@ -279,6 +280,11 @@ final class VirtualMouseView extends View {
     }
 
     void cancel() {
+        actions.resetClicks();
+        release();
+    }
+
+    private void release() {
         wheelPressed = wheelMoved = false;
         thumbX = thumbY = 0;
         wheelX = wheelY = 0;
@@ -287,7 +293,7 @@ final class VirtualMouseView extends View {
         pressed = -1;
         moving = false;
         if (touchingHandle) actions.handle(false);
-        touchingHandle = handleMoved = false;
+        touchingHandle = dragged = false;
         invalidate();
     }
 
@@ -337,9 +343,9 @@ final class VirtualMouseView extends View {
                     updateWheel(event.getRawX() - downRawX, event.getRawY() - downRawY);
                 } else if (moving) {
                     float dx = event.getRawX() - downRawX, dy = event.getRawY() - downRawY;
-                    if (touchingHandle) {
-                        if (!handleMoved && Math.hypot(dx, dy) <= dp(5)) return true;
-                        handleMoved = true;
+                    if (!dragged && (touchingHandle || pressed >= 0)) {
+                        if (Math.hypot(dx, dy) <= dp(5)) return true;
+                        dragged = true;
                     }
                     moveTip(startX + dx, startY + dy, true);
                 }
@@ -348,12 +354,12 @@ final class VirtualMouseView extends View {
                 if (wheelPressed && !wheelMoved
                         && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
                     actions.wheel(0, tapLines);
-                } else if (touchingHandle && !handleMoved
+                } else if (touchingHandle && !dragged
                         && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
                     actions.button(2, true);
                     actions.button(2, false);
                 }
-                cancel();
+                release();
                 return true;
             case MotionEvent.ACTION_CANCEL:
                 cancel();

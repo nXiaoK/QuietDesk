@@ -74,7 +74,30 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     private long multiDownTimeMs;
     private boolean longPressDragging;
     private int mouseButtonsMask;
+    private final int[] heldClicks = {1, 1, 1};
+    private final MouseClicks mouseClicks = new MouseClicks();
     private boolean pointerCaptured;
+
+    // Compare positions in remote pixels so zoom, letterboxing and display density don't
+    // change which clicks belong together. Each press has one matching release.
+    static final class MouseClicks {
+        private int button = -1, count;
+        private double x, y;
+        private long time;
+
+        int press(int next, double px, double py, long now) {
+            boolean repeats = next == button && now >= time && now - time <= ViewConfiguration.getDoubleTapTimeout()
+                    && Math.hypot(px - x, py - y) <= 12;
+            count = repeats ? Math.min(3, count + 1) : 1;
+            button = next;
+            x = px;
+            y = py;
+            time = now;
+            return count;
+        }
+
+        void reset() { button = -1; }
+    }
 
     public TouchInputController(Context context, View stageView, View zoomContainer, CursorOverlayView cursorView, Callback callback) {
         this.stageView = stageView;
@@ -139,9 +162,16 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
 
     public void clickMouseButton(int button) {
         if (callback.canInjectControl()) {
-            sendClick(button, 1);
+            sendClick(button, registerClick(button));
         }
     }
+
+    private int registerClick(int button) {
+        return mouseClicks.press(button, cursorView.getNormX() * callback.remoteWidth(),
+                cursorView.getNormY() * callback.remoteHeight(), SystemClock.uptimeMillis());
+    }
+
+    void resetMouseClicks() { mouseClicks.reset(); }
 
     public void movePointerToStagePoint(float x, float y, boolean dragging) {
         if (callback.canInjectControl()) {
@@ -177,7 +207,8 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
             case 2 -> MotionEvent.BUTTON_TERTIARY;
             default -> 0;
         };
-        if (callback.canInjectControl()) {
+        if (mask != 0 && callback.canInjectControl()) {
+            if (down && (mouseButtonsMask & mask) == 0) heldClicks[button] = registerClick(button);
             syncMouseButtons(down ? mouseButtonsMask | mask : mouseButtonsMask & ~mask);
         }
     }
@@ -238,6 +269,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     public void cancelInteractions() {
+        mouseClicks.reset();
         cancelTapRecognition();
         finishMultiTouch(true);
         finishSingleFingerScroll(true);
@@ -260,6 +292,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     public boolean onTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) mouseClicks.reset();
         if (isMouseSource(event)) {
             return handleMouseTouchOrButton(event);
         }
@@ -547,14 +580,19 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         int changed = buttons ^ mouseButtonsMask;
         mouseButtonsMask = buttons;
         if ((changed & MotionEvent.BUTTON_PRIMARY) != 0) {
-            sendButton((buttons & MotionEvent.BUTTON_PRIMARY) != 0, 0, 1);
+            sendMouseButton((buttons & MotionEvent.BUTTON_PRIMARY) != 0, 0);
         }
         if ((changed & MotionEvent.BUTTON_SECONDARY) != 0) {
-            sendButton((buttons & MotionEvent.BUTTON_SECONDARY) != 0, 1, 1);
+            sendMouseButton((buttons & MotionEvent.BUTTON_SECONDARY) != 0, 1);
         }
         if ((changed & MotionEvent.BUTTON_TERTIARY) != 0) {
-            sendButton((buttons & MotionEvent.BUTTON_TERTIARY) != 0, 2, 1);
+            sendMouseButton((buttons & MotionEvent.BUTTON_TERTIARY) != 0, 2);
         }
+    }
+
+    private void sendMouseButton(boolean down, int button) {
+        sendButton(down, button, heldClicks[button]);
+        if (!down) heldClicks[button] = 1;
     }
 
     private static boolean isMouseSource(MotionEvent event) {
@@ -598,6 +636,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     private void sendPointerMotion(boolean dragging, double pointerDx, double pointerDy, boolean relative) {
+        mouseClicks.reset();
         long handle = callback.sessionHandle();
         if (handle == 0) {
             return;
@@ -668,6 +707,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     private void sendWheelScroll(double dx, double dy, double lineDx, double lineDy) {
+        mouseClicks.reset();
         long handle = callback.sessionHandle();
         if (handle == 0) {
             return;

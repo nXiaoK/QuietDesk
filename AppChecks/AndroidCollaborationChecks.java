@@ -317,6 +317,13 @@ public final class AndroidCollaborationChecks extends Instrumentation {
 
     private void virtualMouse() {
         Context context = getTargetContext();
+        var clicks = new TouchInputController.MouseClicks();
+        require(clicks.press(0, 607, 865, 0) == 1 && clicks.press(0, 607, 866, 120) == 2
+                && clicks.press(0, 608, 866, 240) == 3, "consecutive clicks at one remote target");
+        require(clicks.press(1, 608, 866, 280) == 1 && clicks.press(1, 630, 866, 320) == 1
+                && clicks.press(1, 630, 866, 3000) == 1, "different button, location and time");
+        clicks.reset();
+        require(clicks.press(1, 630, 866, 3030) == 1, "cancellation ends click sequence");
         ArrayList<String> events = new ArrayList<>();
         FrameLayout parent = new FrameLayout(context);
         parent.layout(0, 0, 1400, 1100);
@@ -324,6 +331,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             public float[] clamp(float x, float y) { return new float[] {x, y}; }
             public void move(float x, float y, boolean dragging) { events.add(dragging ? "drag" : "move"); }
             public void button(int button, boolean down) { events.add(button + (down ? "+" : "-")); }
+            public void resetClicks() { clicks.reset(); }
             public void wheel(int x, int y) { events.add(x + "," + y); }
             public void handle(boolean active) { events.add(active ? "handle" : "restore"); }
             public void close() { events.add("close"); }
@@ -335,6 +343,11 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         mouse.layout(500, 140, 500 + SessionWidgets.dp(context, 110), 140 + SessionWidgets.dp(context, 170));
         mouse.project(new float[] {330, 215});
         require(events.equals(List.of("move")), "rotation projects locally without moving the remote pointer");
+        events.clear();
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 22, 90);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 25, 92);
+        mouseSample(mouse, MotionEvent.ACTION_UP, 22, 90);
+        require(events.equals(List.of("0+", "0-")), "finger jitter did not drag the left button");
         events.clear();
         mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 116);
         mouseSample(mouse, MotionEvent.ACTION_UP, 55, 116);

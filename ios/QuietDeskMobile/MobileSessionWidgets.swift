@@ -72,6 +72,49 @@ struct SessionDivider: View {
     }
 }
 
+struct SessionQuickActions: View {
+    let actions: [SessionTile]
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var leading: String?
+    private let spacing: CGFloat = 8
+
+    private var columns: Int {
+        if typeSize >= .accessibility3 { return 1 }
+        if typeSize.isAccessibilitySize { return 2 }
+        return typeSize >= .xxLarge ? 3 : 4
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            ScrollView(.horizontal) {
+                HStack(spacing: spacing) {
+                    ForEach(actions, id: \.title) { tile in
+                        tile.containerRelativeFrame(.horizontal, count: columns, span: 1, spacing: spacing)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.viewAligned)
+            .scrollPosition(id: $leading, anchor: .leading)
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            if actions.count > columns {
+                let index = min(actions.count - columns, actions.firstIndex { $0.title == leading } ?? 0)
+                let unit = CGFloat(48) / CGFloat(actions.count)
+                Capsule().fill(MobilePalette.Session.pageDotOff).frame(width: 48, height: 3)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(MobilePalette.Session.pageDotOn)
+                            .frame(width: unit * CGFloat(columns))
+                            .offset(x: unit * CGFloat(index))
+                    }
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(QuietDeskText.text("快捷操作"))
+    }
+}
+
 struct SessionTile: View {
     @ScaledMetric(relativeTo: .footnote) private var labelSize: CGFloat = 12
     let title: String
@@ -82,14 +125,14 @@ struct SessionTile: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 21)).accessibilityHidden(true)
+                Image(systemName: symbol).font(.system(size: 21)).frame(height: 24).accessibilityHidden(true)
                 Text(QuietDeskText.text(title)).font(.system(size: labelSize))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(8)
-            .frame(width: max(72, labelSize * 5))
-            .frame(minHeight: 70)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: max(68, labelSize * 2.5 + 42))
             .background(selected ? MobilePalette.Session.accent : MobilePalette.Session.card,
                         in: RoundedRectangle(cornerRadius: 12))
         }

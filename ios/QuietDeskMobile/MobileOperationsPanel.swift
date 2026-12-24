@@ -2,6 +2,35 @@
 import QuietDeskCore
 import SwiftUI
 
+/// Measure only the available desktop, excluding the toolbar and keyboard accessories.
+struct SessionPanelPresentation: ViewModifier {
+    let landscape: Bool
+    let closing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let width = landscape ? min(size.width, 390, max(320, size.width * 0.4)) : size.width
+            let height = landscape ? size.height : min(size.height, max(320, size.height * 0.4))
+            let hidden = !appeared || closing
+            content
+                .frame(width: width, height: height)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 16, bottomLeadingRadius: landscape ? 16 : 0,
+                                                  topTrailingRadius: landscape ? 0 : 16))
+                .offset(x: hidden && landscape && !reduceMotion ? width : 0,
+                        y: hidden && !landscape && !reduceMotion ? height : 0)
+                .opacity(hidden ? 0 : 1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: landscape ? .trailing : .bottom)
+                .clipped()
+        }
+        .onAppear {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) { appeared = true }
+        }
+    }
+}
+
 struct MobileOperationsPanel: View {
     private enum Page: String {
         case root, display = "显示", resolution = "分辨率", security = "安全", more = "更多"
@@ -62,7 +91,7 @@ struct MobileOperationsPanel: View {
         (!session.viewOnly && session.supportsSessionEffects) || hasUnlockRow || session.effectiveCanControl
     }
     private var status: String {
-        var result = session.mediaPathLabel
+        var result = QuietDeskText.text(session.mediaPathLabel)
         if let rtt = session.roundTripMilliseconds { result += " · \(String(format: "%.0f ms", rtt))" }
         if !session.effectiveCanControl { result += " · " + QuietDeskText.text("仅观看") }
         return result
@@ -108,14 +137,16 @@ struct MobileOperationsPanel: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 14)
+                .padding(.top, page == .root ? 10 : 2)
+                .padding(.bottom, 16)
                 .frame(maxWidth: 560)
                 .frame(maxWidth: .infinity)
             }
             .id(page)
         }
         .onChange(of: page) { _, next in pageHeadingFocused = next != .root }
-        .background(MobilePalette.Session.panel)
+        .background(.black.opacity(0.25))
+        .background(.regularMaterial)
         .contentShape(Rectangle())
         .onChange(of: session.sessionTools.allows(.chat)) { _, allowed in
             if !allowed { chatDraft = "" }
@@ -173,67 +204,75 @@ struct MobileOperationsPanel: View {
 
     private var usage: String {
         let bytes = Int64(clamping: session.mailbox.receivedPictureBytes)
-        let amount = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
-        return "本次接收画面 \(amount)" + (session.sessionEffects.privacy ? " · 隐私黑屏已开启" : "")
+        let formatter = ByteCountFormatter()
+        formatter.allowsNonnumericFormatting = false
+        let amount = formatter.string(fromByteCount: bytes)
+        let received = QuietDeskText.format("本次接收画面 %@", amount)
+        return session.sessionEffects.privacy ? received + " · " + QuietDeskText.text("隐私黑屏已开启") : received
     }
 
-    private var root: some View {
-        VStack(alignment: .leading, spacing: 10) {
+    private var connectionSummary: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let traffic = usage
             Button { page = .details } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     Image(systemName: "display").font(.system(size: 18)).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title).font(.system(size: detailSize, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-                        Text(status).font(.system(size: statusSize)).foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            Text(usage).font(.system(size: statusSize)).monospacedDigit()
-                                .foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(.system(size: headingSize, weight: .semibold)).lineLimit(2)
+                        ViewThatFits(in: .horizontal) {
+                            Text(status + " · " + traffic).fixedSize()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(status)
+                                Text(traffic)
+                            }
                         }
+                        .monospacedDigit().font(.system(size: statusSize))
+                        .foregroundStyle(MobilePalette.Session.secondary)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(MobilePalette.Session.chevron).accessibilityHidden(true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .foregroundStyle(MobilePalette.Session.chevron).accessibilityHidden(true)
                 }
                 .frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
-            .accessibilityValue(status + "，" + usage)
+            .accessibilityValue(status + "，" + traffic)
             .accessibilityIdentifier("连接详情")
-            if session.remoteApplications.available {
-                SessionCard {
-                    SessionRow(title: "远程应用", value: session.remoteApplications.selection?.name ?? "", chevron: true,
-                               action: onApplications)
-                        .disabled(session.remoteApplications.busy)
-                }
-            }
-            section("快捷操作")
-            ScrollView(.horizontal) {
-                HStack(spacing: 9) {
-                    SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect)
-                    SessionTile(title: "旋转屏幕", symbol: "rotate.right", action: onRotate)
-                    SessionTile(title: "小窗", symbol: "pip.enter", action: onCompact)
-                    if session.effectiveCanControl {
-                        SessionTile(title: "游戏触屏键位", symbol: "gamecontroller", action: onGameKeys)
-                    }
-                    if session.supportsRemoteAudio {
-                        SessionTile(title: "声音", symbol: "speaker.wave.2.fill",
-                                    selected: session.remoteAudioEnabled || session.remoteAudioPending) {
-                            session.setRemoteAudioEnabled(!(session.remoteAudioEnabled || session.remoteAudioPending))
-                        }
-                    }
-                    if session.canControl {
-                        SessionTile(title: "仅观看", symbol: "eye", selected: session.viewOnly) {
-                            session.viewOnly.toggle()
-                        }
-                    }
-                    SessionTile(title: "全屏", symbol: "arrow.up.left.and.arrow.down.right", action: onFullscreen)
-                }
-                .padding(.trailing, 14)
-            }
-            .scrollIndicators(.hidden)
-            .padding(.trailing, -14)
+        }
+    }
+
+    private var quickActions: [SessionTile] {
+        var actions = [
+            SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect),
+            SessionTile(title: "旋转屏幕", symbol: "rotate.right", action: onRotate)
+        ]
+        if session.supportsRemoteAudio {
+            let enabled = session.remoteAudioEnabled || session.remoteAudioPending
+            actions.append(SessionTile(title: "声音", symbol: enabled ? "speaker.wave.2.fill" : "speaker.slash",
+                                       selected: enabled) {
+                session.setRemoteAudioEnabled(!(session.remoteAudioEnabled || session.remoteAudioPending))
+            })
+        }
+        if session.canControl {
+            actions.append(SessionTile(title: "仅观看", symbol: "eye", selected: session.viewOnly) {
+                session.viewOnly.toggle()
+            })
+        }
+        actions.append(SessionTile(title: "小窗", symbol: "pip.enter", action: onCompact))
+        actions.append(SessionTile(title: "全屏", symbol: "arrow.up.left.and.arrow.down.right", action: onFullscreen))
+        if session.effectiveCanControl {
+            actions.append(SessionTile(title: "游戏触屏键位", symbol: "gamecontroller", action: onGameKeys))
+        }
+        return actions
+    }
+
+    private var root: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            connectionSummary
+            SessionQuickActions(actions: quickActions)
             if session.effectiveCanControl {
-                section("输入方式")
                 SessionCard {
                     SessionSegments(labels: ["屏幕触控", "鼠标指针"], selected: session.touchMode == .directTouch ? 0 : 1) {
                         session.touchMode = $0 == 0 ? .directTouch : .trackpad
@@ -245,9 +284,18 @@ struct MobileOperationsPanel: View {
                         SessionSwitchRow(title: "显示鼠标按键", value: $showPointerButtons)
                     }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(QuietDeskText.text("输入方式"))
             }
             section("会话设置")
             SessionCard {
+                if session.remoteApplications.available {
+                    SessionRow(title: "远程应用", symbol: "macwindow.on.rectangle",
+                               value: session.remoteApplications.selection?.name ?? "", chevron: true,
+                               action: onApplications)
+                        .disabled(session.remoteApplications.busy)
+                    SessionDivider()
+                }
                 if let current = session.switchablePlatformNode {
                     SessionRow(title: "切换线路", symbol: "arrow.triangle.swap", value: current, chevron: true) { page = .relay }
                     SessionDivider()

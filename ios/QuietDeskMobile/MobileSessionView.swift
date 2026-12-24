@@ -88,7 +88,7 @@ struct MobileSessionContainerView: View {
                                       disconnect: { disconnectConfirmation = true })
                         .transition(.opacity)
                 }
-                desktop(size: rect.size)
+                desktop
                     .allowsHitTesting(!compact && !resizingWindow)
                     .accessibilityHidden(compact)
                     .overlay {
@@ -118,12 +118,12 @@ struct MobileSessionContainerView: View {
         .tint(MobilePalette.Session.accent)
     }
 
-    private func desktop(size: CGSize) -> some View {
+    private var desktop: some View {
         let showToolbar = showsToolbar
         let side = landscape && showToolbar
         let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         return layout {
-            stageWithKeyboard(window: size)
+            stageWithKeyboard
             if showToolbar {
                 if side { landscapeToolbar }
                 else { portraitToolbar }
@@ -463,7 +463,7 @@ struct MobileSessionContainerView: View {
         session.releaseAllInputs()
     }
 
-    private func stageWithKeyboard(window: CGSize) -> some View {
+    private var stageWithKeyboard: some View {
         let mouseActive = virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil &&
             !gameKeysActive && session.touchMode == .directTouch && session.collaboration.mode == .mouse &&
             session.effectiveCanControl
@@ -518,13 +518,10 @@ struct MobileSessionContainerView: View {
                         onMessage: { showMessage($0, seconds: 5) },
                         onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
                     )
-                    .frame(width: landscape ? min(max(0, window.width - 76), 390, max(290, window.width * 0.34)) : nil,
-                           height: landscape ? nil : min(max(0, window.height - 70), max(300, window.height * 0.36)))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: landscape ? .trailing : .bottom)
-                    .opacity(operationsClosing || disconnectConfirmation || leavingSession ? 0 : 1)
-                    .allowsHitTesting(!operationsClosing)
-                    .accessibilityHidden(operationsClosing)
+                    .modifier(SessionPanelPresentation(landscape: landscape, closing: operationsClosing))
+                    .opacity(disconnectConfirmation || leavingSession ? 0 : 1)
+                    .allowsHitTesting(!operationsClosing && !disconnectConfirmation && !leavingSession)
+                    .accessibilityHidden(operationsClosing || disconnectConfirmation || leavingSession)
                     .transition(.identity)
                 }
             }
@@ -618,7 +615,7 @@ struct MobileSessionContainerView: View {
                         .allowsHitTesting(false)
                 }
                 Spacer(minLength: 0)
-                stageStatus
+                if !operationsVisible { stageStatus }
             }
             if let notice = visibleNotice {
                 Group {
@@ -858,7 +855,7 @@ struct MobileSessionContainerView: View {
         guard operationsVisible, !operationsClosing else { return }
         operationsRevision &+= 1
         let revision = operationsRevision
-        // Keep the input shield in place until the final frame, including interrupted fades.
+        // Keep the input shield in place until the final frame, including interrupted transitions.
         withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18), completionCriteria: .removed) {
             operationsClosing = true
         } completion: {

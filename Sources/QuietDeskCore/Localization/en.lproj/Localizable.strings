@@ -138,6 +138,12 @@
 "从邀请填入" = "Fill from invitation";
 "会话授权" = "Session permissions";
 "会话设置" = "Session settings";
+"小窗" = "Mini window";
+"游戏触屏键位" = "Game controls";
+"TLS 控制通道兼容流" = "TLS compatibility stream";
+"本次接收画面 %@" = "Video received %@";
+"隐私黑屏已开启" = "Privacy screen on";
+"画面用量" = "Video data";
 "快捷操作" = "Quick actions";
 "输入方式" = "Input mode";
 "置顶全屏工具条" = "Pin full-screen toolbar";

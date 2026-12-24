@@ -530,6 +530,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         stageLayout.setFocusableInTouchMode(true);
 
         zoomContainer = new FrameLayout(this);
+        // Let the cursor extend into the letterbox when its hotspot is on the last pixel.
+        zoomContainer.setClipChildren(false);
         stageLayout.addView(zoomContainer, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
@@ -993,11 +995,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         });
         stageLayout.addView(pointerControls, new FrameLayout.LayoutParams(-1, -1));
         virtualMouse = new VirtualMouseView(this, new VirtualMouseView.Actions() {
-            @Override public float[] clamp(float x, float y) {
-                return touchController.clampStagePoint(x, y);
-            }
-            @Override public void move(float x, float y, boolean dragging) {
-                touchController.movePointerToStagePoint(x, y, dragging);
+            @Override public boolean move(float x, float y, boolean dragging) {
+                return !operationsVisible && touchController.movePointerToStagePoint(x, y, dragging);
             }
             @Override public void button(int button, boolean down) {
                 touchController.setMouseButtonDown(button, down);
@@ -1011,10 +1010,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 updateMouseControls();
             }
         });
-        FrameLayout.LayoutParams mouseParams = new FrameLayout.LayoutParams(dp(110), dp(170), Gravity.END | Gravity.CENTER_VERTICAL);
-        mouseParams.rightMargin = dp(8);
-        mouseParams.bottomMargin = dp(24);
-        stageLayout.addView(virtualMouse, mouseParams);
+        stageLayout.addView(virtualMouse, new FrameLayout.LayoutParams(
+                dp(VirtualMouseGeometry.BODY_WIDTH + VirtualMouseGeometry.CLOSE_WIDTH),
+                dp(VirtualMouseGeometry.BODY_HEIGHT + VirtualMouseGeometry.WHEEL_SPACE), Gravity.TOP | Gravity.LEFT));
 
         draggingLabel = SessionWidgets.text(this, "拖动", 16, SessionPalette.LABEL, true);
         draggingLabel.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -1030,15 +1028,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void updateMouseControls() {
         boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
         boolean directExpanded = direct && showVirtualMouse && expandedVirtualMouse;
-        boolean show = hudExpanded && canInjectControl() && !operationsVisible && !keyboardPanelVisible
+        boolean available = hudExpanded && canInjectControl() && !keyboardPanelVisible
                 && !gameKeysEnabled && !collaboration.isDrawing();
+        boolean show = available && !operationsVisible;
         if (!show && directExpanded) virtualMouse.cancel();
-        boolean reveal = show && directExpanded && virtualMouse.getVisibility() != View.VISIBLE;
-        virtualMouse.setVisibility(show && directExpanded ? View.VISIBLE : View.GONE);
-        if (reveal) virtualMouse.post(this::updateStageProjection);
+        virtualMouse.setEnabled(show && directExpanded);
+        virtualMouse.setImportantForAccessibility(show && directExpanded ? View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                : View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        virtualMouse.setVisibility(available && directExpanded ? View.VISIBLE : View.GONE);
         pointerControls.setMode(direct, showVirtualMouse);
         pointerControls.setVisibility(show && (direct ? showVirtualMouse && !directExpanded : showPointerButtons) ? View.VISIBLE : View.GONE);
-        touchController.setDirectMouseExpanded(show && directExpanded);
+        touchController.setDirectMouseExpanded(available && directExpanded);
     }
 
     private void buildKeyboardPanel(LinearLayout root) {
@@ -3954,9 +3954,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void updateStageProjection() {
         touchController.onStageLayoutChanged();
-        if (expandedVirtualMouse && virtualMouse.getVisibility() == View.VISIBLE) {
-            virtualMouse.project(touchController.cursorStagePoint());
-        }
+    }
+
+    @Override public void onVirtualMouseProjection(float[] tip) {
+        virtualMouse.project(tip);
     }
 
     private void showOverlay(String title, String message, String retryLabel,

@@ -7,6 +7,7 @@ import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -15,8 +16,7 @@ import android.view.accessibility.AccessibilityNodeProvider;
 
 final class VirtualMouseView extends View {
     interface Actions {
-        float[] clamp(float x, float y);
-        void move(float x, float y, boolean dragging);
+        boolean move(float x, float y, boolean dragging);
         void button(int button, boolean down);
         void resetClicks();
         void wheel(int horizontal, int vertical);
@@ -35,7 +35,9 @@ final class VirtualMouseView extends View {
     private boolean moving;
     private float downRawX;
     private float downRawY;
-    private float tipX, tipY, startX, startY;
+    private float tipX, tipY, lastRawX, lastRawY;
+    private float pushX, pushY;
+    private long edgeTime;
     private boolean positioned;
     private boolean touchingHandle, dragged;
     private final AccessibilityNodeProvider accessibility = new AccessibilityNodeProvider() {
@@ -48,7 +50,7 @@ final class VirtualMouseView extends View {
             }
             if (id < 1 || id > 8) return null;
             String[] labels = {"", "虚拟鼠标左键", "虚拟鼠标右键", "虚拟鼠标中键", "滚轮向上", "滚轮向下", "收起虚拟鼠标", "滚轮向左", "滚轮向右"};
-            int w = getWidth(), top = SessionWidgets.dp(getContext(), 48), h = getHeight() - top;
+            int w = bodyWidth(), top = dp(VirtualMouseGeometry.WHEEL_SPACE), h = getHeight() - top;
             Rect rect = switch (id) {
                 case 1 -> new Rect(0, top, w / 2, top + Math.round(h * .56f));
                 case 2 -> new Rect(w / 2, top, w, top + Math.round(h * .56f));
@@ -57,7 +59,7 @@ final class VirtualMouseView extends View {
                 case 5 -> new Rect(w * 3 / 8, top + h * 20 / 100, w * 5 / 8, top + h * 34 / 100);
                 case 7 -> new Rect(0, top, w * 3 / 8, top + h / 3);
                 case 8 -> new Rect(w * 5 / 8, top, w, top + h / 3);
-                default -> new Rect(w - SessionWidgets.dp(getContext(), 48), 0, w, top);
+                default -> closeBounds();
             };
             AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
             node.setSource(VirtualMouseView.this, id);
@@ -71,14 +73,14 @@ final class VirtualMouseView extends View {
             rect.offset(location[0], location[1]);
             node.setBoundsInScreen(rect);
             node.setVisibleToUser(isShown());
-            node.setEnabled(true);
+            node.setEnabled(isEnabled());
             node.setClickable(true);
             node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
             return node;
         }
 
         @Override public boolean performAction(int id, int action, Bundle arguments) {
-            if (action != AccessibilityNodeInfo.ACTION_CLICK || id < 1 || id > 8) return false;
+            if (!isEnabled() || !isShown() || action != AccessibilityNodeInfo.ACTION_CLICK || id < 1 || id > 8) return false;
             if (id <= 3) {
                 int button = id == 1 ? 0 : id == 2 ? 1 : 2;
                 actions.button(button, true);
@@ -101,6 +103,27 @@ final class VirtualMouseView extends View {
             }
         }
     };
+    private final Runnable edgeMotion = new Runnable() {
+        @Override public void run() {
+            long now = SystemClock.uptimeMillis();
+            // Android can deliver the first animation callback in the same frame as
+            // ACTION_MOVE. A zero-duration step says nothing about the remote edge.
+            if (now == edgeTime) {
+                postOnAnimation(this);
+                return;
+            }
+            float seconds = Math.min(40, now - edgeTime) / 1000f;
+            edgeTime = 0;
+            if (!moving || !isEnabled() || !isShown()) return;
+            float density = getResources().getDisplayMetrics().density;
+            float dx = VirtualMouseGeometry.speed(pushX, density) * seconds;
+            float dy = VirtualMouseGeometry.speed(pushY, density) * seconds;
+            if ((dx != 0 || dy != 0) && actions.move(tipX + dx, tipY + dy, pressed >= 0)) {
+                edgeTime = now;
+                postOnAnimation(this);
+            }
+        }
+    };
 
     VirtualMouseView(Context context, Actions actions) {
         super(context);
@@ -115,18 +138,19 @@ final class VirtualMouseView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        float top = SessionWidgets.dp(getContext(), 48);
-        float w = getWidth(), h = getHeight() - top;
+        float top = dp(VirtualMouseGeometry.WHEEL_SPACE);
+        float w = bodyWidth(), h = getHeight() - top;
         if (wheelPressed) {
-            drawWheel(canvas, w / 2, top + h * .20f);
+            drawWheel(canvas, w / 2, Math.max(top + h * .20f, dp(55) - getY()));
             return;
         }
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(SessionPalette.LABEL);
         paint.setTextSize(SessionWidgets.dp(getContext(), 22));
         paint.setTextAlign(Paint.Align.CENTER);
-        float closeX = w - SessionWidgets.dp(getContext(), 14), closeY = top - SessionWidgets.dp(getContext(), 14);
-        paint.setColor(SessionPalette.POINTER_DISC);
+        Rect close = closeBounds();
+        float closeX = close.exactCenterX(), closeY = close.exactCenterY();
+        paint.setColor(SessionPalette.TOAST);
         canvas.drawCircle(closeX, closeY, SessionWidgets.dp(getContext(), 12), paint);
         paint.setColor(SessionPalette.LABEL);
         canvas.drawText("×", closeX, closeY - (paint.ascent() + paint.descent()) / 2, paint);
@@ -240,43 +264,66 @@ final class VirtualMouseView extends View {
 
     private int dp(int value) { return SessionWidgets.dp(getContext(), value); }
 
+    private int bodyWidth() { return dp(VirtualMouseGeometry.BODY_WIDTH); }
+
+    private Rect closeBounds() {
+        int top = dp(VirtualMouseGeometry.WHEEL_SPACE - VirtualMouseGeometry.GAP_Y);
+        return new Rect(bodyWidth(), top, getWidth(), top + dp(VirtualMouseGeometry.CLOSE_WIDTH));
+    }
+
+    private VirtualMouseGeometry area(ViewGroup parent) {
+        return new VirtualMouseGeometry(parent.getWidth(), parent.getHeight(), getResources().getDisplayMetrics().density);
+    }
+
     @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
         positionPointer();
     }
 
     void positionPointer() {
-        if (getVisibility() != VISIBLE || positioned || getWidth() == 0 || getHeight() == 0) return;
-        moveTip(getX() - dp(24), getY() + dp(48), true);
+        if (getVisibility() != VISIBLE || !isEnabled() || positioned || getWidth() == 0 || getHeight() == 0
+                || !(getParent() instanceof ViewGroup parent) || parent.getWidth() < 2 || parent.getHeight() < 2) return;
+        positioned = true;
+        VirtualMouseGeometry limits = area(parent);
+        actions.move(limits.right, limits.bottom * .5f, false);
     }
 
     void project(float[] point) {
-        if (positioned && getVisibility() == VISIBLE) moveTip(point[0], point[1], false);
+        if (getVisibility() != VISIBLE || !(getParent() instanceof ViewGroup parent)) return;
+        VirtualMouseGeometry limits = area(parent);
+        tipX = Math.min(limits.right, Math.max(0, point[0]));
+        tipY = Math.min(limits.bottom, Math.max(0, point[1]));
+        setX(tipX + dp(VirtualMouseGeometry.GAP_X));
+        setY(tipY + dp(VirtualMouseGeometry.GAP_Y) - dp(VirtualMouseGeometry.WHEEL_SPACE));
     }
 
-    private void moveTip(float requestedX, float requestedY, boolean send) {
+    private void advance(float rawX, float rawY) {
         if (!(getParent() instanceof ViewGroup parent)) return;
-        int width = parent.getWidth(), height = parent.getHeight();
-        if (width <= 1 || height <= 1) return;
-        float[] point = actions.clamp(Math.max(0, Math.min(width - 1, requestedX)),
-                Math.max(0, Math.min(height - 1, requestedY)));
-        positioned = true;
-        tipX = point[0];
-        tipY = point[1];
-        float gap = dp(24), bodyHeight = getHeight() - dp(48);
-        float right = Math.max(0, width - getWidth() - dp(8));
-        float bottom = Math.max(0, height - bodyHeight - dp(8)), top = Math.min(dp(32), bottom);
-        float room = right - tipX;
-        float left = Math.min(right, tipX + gap);
-        float y = Math.min(bottom, Math.max(top, tipY));
-        if (room < gap) {
-            if (tipY + gap <= bottom) y = Math.max(top, tipY + gap - Math.max(0, room));
-            else if (tipX >= getWidth() + gap) left = tipX - getWidth() - gap;
-            else if (tipY >= bodyHeight + top) y = Math.max(top, tipY - bodyHeight - gap);
+        if (!dragged && (touchingHandle || pressed >= 0)) {
+            if (Math.hypot(rawX - downRawX, rawY - downRawY) <= dp(5)) return;
+            dragged = true;
         }
-        setX(Math.max(0, Math.min(right, left)));
-        setY(Math.max(0, Math.min(bottom, y)) - dp(48));
-        if (send) actions.move(tipX, tipY, pressed >= 0);
+        // Incremental screen deltas remain valid while the view itself is moving and
+        // reverse immediately even after a long push against a desktop boundary.
+        float dx = rawX - lastRawX, dy = rawY - lastRawY;
+        if (dx == 0 && dy == 0) return;
+        lastRawX = rawX;
+        lastRawY = rawY;
+        VirtualMouseGeometry limits = area(parent);
+        pushX = VirtualMouseGeometry.pressure(pushX, dx, tipX, limits.right);
+        pushY = VirtualMouseGeometry.pressure(pushY, dy, tipY, limits.bottom);
+        actions.move(tipX + dx, tipY + dy, pressed >= 0);
+        if (Math.max(Math.abs(pushX), Math.abs(pushY)) <= dp(5)) {
+            stopEdgeMotion();
+        } else if (edgeTime == 0) {
+            edgeTime = SystemClock.uptimeMillis();
+            postOnAnimation(edgeMotion);
+        }
+    }
+
+    private void stopEdgeMotion() {
+        removeCallbacks(edgeMotion);
+        edgeTime = 0;
     }
 
     void cancel() {
@@ -285,6 +332,8 @@ final class VirtualMouseView extends View {
     }
 
     private void release() {
+        stopEdgeMotion();
+        pushX = pushY = 0;
         wheelPressed = wheelMoved = false;
         thumbX = thumbY = 0;
         wheelX = wheelY = 0;
@@ -308,18 +357,18 @@ final class VirtualMouseView extends View {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
-        float top = SessionWidgets.dp(getContext(), 48);
+        if (!isEnabled()) return false;
+        float top = dp(VirtualMouseGeometry.WHEEL_SPACE);
         float x = event.getX(), y = event.getY() - top;
-        float w = getWidth(), h = getHeight() - top, divider = h * .56f;
+        float w = bodyWidth(), h = getHeight() - top, divider = h * .56f;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
-                if (y < 0 && x <= w - SessionWidgets.dp(getContext(), 48)) return false;
-                downRawX = event.getRawX();
-                downRawY = event.getRawY();
-                startX = tipX;
-                startY = tipY;
-                if (x > w - SessionWidgets.dp(getContext(), 48) && y < 0) {
+                downRawX = lastRawX = event.getRawX();
+                downRawY = lastRawY = event.getRawY();
+                if (closeBounds().contains((int) x, (int) event.getY())) {
                     actions.close();
+                } else if (x >= w || y < 0) {
+                    return false;
                 } else if (Math.abs(x - w / 2) < w * .12f && y > h * .06f && y < h * .34f) {
                     wheelPressed = true;
                     tapLines = y < h * .20f ? 3 : -3;
@@ -342,15 +391,11 @@ final class VirtualMouseView extends View {
                 if (wheelPressed) {
                     updateWheel(event.getRawX() - downRawX, event.getRawY() - downRawY);
                 } else if (moving) {
-                    float dx = event.getRawX() - downRawX, dy = event.getRawY() - downRawY;
-                    if (!dragged && (touchingHandle || pressed >= 0)) {
-                        if (Math.hypot(dx, dy) <= dp(5)) return true;
-                        dragged = true;
-                    }
-                    moveTip(startX + dx, startY + dy, true);
+                    advance(event.getRawX(), event.getRawY());
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                if (moving) advance(event.getRawX(), event.getRawY());
                 if (wheelPressed && !wheelMoved
                         && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
                     actions.wheel(0, tapLines);

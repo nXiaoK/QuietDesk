@@ -36,6 +36,8 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
 
         void onZoomChanged(float scale);
 
+        default void onVirtualMouseProjection(float[] tip) {}
+
         void onDragChanged(boolean dragging);
     }
 
@@ -145,7 +147,9 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     public void setDirectMouseExpanded(boolean expanded) {
+        boolean changed = directMouseExpanded != expanded;
         directMouseExpanded = expanded;
+        if (changed) applyZoomTransform();
         updateCursorVisibility();
     }
 
@@ -173,18 +177,14 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
 
     void resetMouseClicks() { mouseClicks.reset(); }
 
-    public void movePointerToStagePoint(float x, float y, boolean dragging) {
-        if (callback.canInjectControl()) {
-            placeCursor(x, y, false);
-            sendPointerMotion(dragging, 0, 0, false);
-        }
-    }
-
-    float[] clampStagePoint(float x, float y) {
-        double[] position = viewToNormalized(x, y);
-        float nx = (float) Math.max(0, Math.min(1, position[0]));
-        float ny = (float) Math.max(0, Math.min(1, position[1]));
-        return stagePoint(nx, ny);
+    boolean movePointerToStagePoint(float x, float y, boolean dragging) {
+        if (!callback.canInjectControl() || !directMouseExpanded || touchMode != MODE_DIRECT_TOUCH
+                || cursorView.getWidth() < 2 || cursorView.getHeight() < 2) return false;
+        double oldX = cursorView.getNormX(), oldY = cursorView.getNormY();
+        placeCursor(x, y, false);
+        if (Math.abs(cursorView.getNormX() - oldX) < 1e-7 && Math.abs(cursorView.getNormY() - oldY) < 1e-7) return false;
+        sendPointerMotion(dragging, 0, 0, false);
+        return true;
     }
 
     float[] cursorStagePoint() {
@@ -519,8 +519,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         updateCursorVisibility();
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_HOVER_MOVE) {
-            double[] norm = viewToNormalized(event.getX(), event.getY());
-            cursorView.setCursorPosition(norm[0], norm[1]);
+            placeCursor(event.getX(), event.getY(), false);
             sendPointerMotion(false, 0, 0, false);
             return true;
         } else if (action == MotionEvent.ACTION_SCROLL) {
@@ -542,8 +541,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
             stageView.requestPointerCapture();
             pointerCaptured = true;
         }
-        double[] norm = viewToNormalized(event.getX(), event.getY());
-        cursorView.setCursorPosition(norm[0], norm[1]);
+        placeCursor(event.getX(), event.getY(), false);
 
         int buttons = event.getButtonState();
         syncMouseButtons(buttons);
@@ -571,6 +569,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
             double nx = cursorView.getNormX() + dx / Math.max(320.0, callback.remoteWidth());
             double ny = cursorView.getNormY() + dy / Math.max(240.0, callback.remoteHeight());
             cursorView.setCursorPosition(nx, ny);
+            if (directMouseExpanded) applyZoomTransform();
             sendPointerMotion(mouseButtonsMask != 0, dx, dy, callback.supportsRelativeMouse());
         }
         return true;
@@ -602,14 +601,25 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     private void applyZoomTransform() {
-        float maxPanX = Math.max(0f, (cursorView.getWidth() * zoomScale - stageView.getWidth()) * 0.5f);
-        float maxPanY = Math.max(0f, (cursorView.getHeight() * zoomScale - stageView.getHeight()) * 0.5f);
-        panOffsetX = Math.max(-maxPanX, Math.min(maxPanX, panOffsetX));
-        panOffsetY = Math.max(-maxPanY, Math.min(maxPanY, panOffsetY));
+        int width = stageView.getWidth(), height = stageView.getHeight();
+        float videoWidth = cursorView.getWidth() * zoomScale, videoHeight = cursorView.getHeight() * zoomScale;
+        if (directMouseExpanded) {
+            VirtualMouseGeometry area = new VirtualMouseGeometry(width, height, stageView.getResources().getDisplayMetrics().density);
+            float left = (cursorView.getLeft() - width * .5f) * zoomScale + width * .5f;
+            float top = (cursorView.getTop() - height * .5f) * zoomScale + height * .5f;
+            panOffsetX = VirtualMouseGeometry.reveal(panOffsetX, left, videoWidth, area.right, cursorView.getNormX());
+            panOffsetY = VirtualMouseGeometry.reveal(panOffsetY, top, videoHeight, area.bottom, cursorView.getNormY());
+        } else {
+            float maxPanX = Math.max(0f, (videoWidth - width) * .5f);
+            float maxPanY = Math.max(0f, (videoHeight - height) * .5f);
+            panOffsetX = Math.max(-maxPanX, Math.min(maxPanX, panOffsetX));
+            panOffsetY = Math.max(-maxPanY, Math.min(maxPanY, panOffsetY));
+        }
         zoomContainer.setScaleX(zoomScale);
         zoomContainer.setScaleY(zoomScale);
         zoomContainer.setTranslationX(panOffsetX);
         zoomContainer.setTranslationY(panOffsetY);
+        if (directMouseExpanded) callback.onVirtualMouseProjection(cursorStagePoint());
     }
 
     double[] viewToNormalized(float viewX, float viewY) {
@@ -632,6 +642,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
             return false;
         }
         cursorView.setCursorPosition(position[0], position[1]);
+        if (directMouseExpanded) applyZoomTransform();
         return true;
     }
 

@@ -328,8 +328,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         FrameLayout parent = new FrameLayout(context);
         parent.layout(0, 0, 1400, 1100);
         VirtualMouseView mouse = new VirtualMouseView(context, new VirtualMouseView.Actions() {
-            public float[] clamp(float x, float y) { return new float[] {x, y}; }
-            public void move(float x, float y, boolean dragging) { events.add(dragging ? "drag" : "move"); }
+            public boolean move(float x, float y, boolean dragging) { events.add(dragging ? "drag" : "move"); return true; }
             public void button(int button, boolean down) { events.add(button + (down ? "+" : "-")); }
             public void resetClicks() { clicks.reset(); }
             public void wheel(int x, int y) { events.add(x + "," + y); }
@@ -337,10 +336,10 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             public void close() { events.add("close"); }
         });
         parent.addView(mouse);
-        mouse.layout(200, 120, 200 + SessionWidgets.dp(context, 110), 120 + SessionWidgets.dp(context, 170));
+        mouse.layout(0, 0, SessionWidgets.dp(context, 154), SessionWidgets.dp(context, 170));
         mouse.positionPointer();
         mouse.project(new float[] {420, 314});
-        mouse.layout(500, 140, 500 + SessionWidgets.dp(context, 110), 140 + SessionWidgets.dp(context, 170));
+        mouse.layout(0, 0, SessionWidgets.dp(context, 154), SessionWidgets.dp(context, 170));
         mouse.project(new float[] {330, 215});
         require(events.equals(List.of("move")), "rotation projects locally without moving the remote pointer");
         events.clear();
@@ -376,8 +375,14 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         mouseSample(mouse, MotionEvent.ACTION_CANCEL, 1200, 1400);
         mouse.cancel();
         require(events.equals(List.of("1+", "drag", "1-")), "cancel releases exactly one right drag");
+        mouse.project(new float[]{1400, 1100});
         require(mouse.getX() >= 0 && mouse.getX() + mouse.getWidth() <= parent.getWidth() &&
                 mouse.getY() + mouse.getHeight() <= parent.getHeight(), "shell remains reachable at bottom right");
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 132, 64);
+        require(events.get(events.size() - 1).equals("close"), "close target outside the right button");
+        float pressure = VirtualMouseGeometry.pressure(0, 8, 300, 300);
+        require(VirtualMouseGeometry.speed(4, 1) == 0 && VirtualMouseGeometry.speed(pressure, 1) > 0
+                && VirtualMouseGeometry.pressure(pressure, -1, 300, 300) == 0, "edge requires a push and reverses immediately");
     }
 
     private void mouseSample(android.view.View view, int action, float x, float y) {
@@ -462,6 +467,20 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         controller.onStageLayoutChanged();
         float[] landscape = controller.cursorStagePoint();
         require(landscape[0] == 400 && landscape[1] == 600, "landscape projection preserves normalized cursor");
+        inject = true;
+        controller.setDirectMouseExpanded(true);
+        controller.movePointerToStagePoint(1650, 820, false);
+        var limits = new VirtualMouseGeometry(1600, 800, context.getResources().getDisplayMetrics().density);
+        float[] corner = controller.cursorStagePoint();
+        double[] normalized = controller.viewToNormalized(corner[0], corner[1]);
+        require(Math.abs(corner[0] - limits.right) < .01 && Math.abs(corner[1] - limits.bottom) < .01
+                && normalized[0] == 1 && normalized[1] == 1, "bottom right keeps buttons and accurate inverse projection");
+        require(!controller.movePointerToStagePoint(corner[0] + 10, corner[1] + 10, true), "stop at the remote edge");
+        require(controller.movePointerToStagePoint(corner[0] - 1, corner[1] - 1, false)
+                && cursor.getNormX() < 1 && cursor.getNormY() < 1, "immediate reverse at a remote corner");
+        controller.setDirectMouseExpanded(false);
+        require(zoom.getTranslationX() == 0 && zoom.getTranslationY() == 0, "closing recenters the fitted desktop");
+        inject = false;
         stage.layout(0, 0, 1000, 1000);
         cursor.layout(0, 250, 1000, 750);
         controller.onStageLayoutChanged();

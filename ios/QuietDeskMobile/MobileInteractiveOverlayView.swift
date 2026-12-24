@@ -80,6 +80,67 @@ final class MobileStageMapping: ObservableObject {
     }
 }
 
+/// The hot spot, including a nonzero hot spot in a remote PNG, is the fixed
+/// point of both the cursor transform and the enclosing desktop zoom.
+final class MobileCursorOverlay: UIImageView {
+    private let fallbackCursorLayer = CAShapeLayer()
+    private var lastPNG: Data?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        contentMode = .scaleToFill
+        let path = UIBezierPath()
+        path.move(to: CGPoint(x: 0, y: 0))
+        path.addLine(to: CGPoint(x: 0, y: 18))
+        path.addLine(to: CGPoint(x: 4.8, y: 14.2))
+        path.addLine(to: CGPoint(x: 8.2, y: 21.0))
+        path.addLine(to: CGPoint(x: 10.6, y: 19.8))
+        path.addLine(to: CGPoint(x: 7.2, y: 13.0))
+        path.addLine(to: CGPoint(x: 13.0, y: 13.0))
+        path.close()
+        fallbackCursorLayer.path = path.cgPath
+        fallbackCursorLayer.fillColor = UIColor.white.cgColor
+        fallbackCursorLayer.strokeColor = UIColor.black.cgColor
+        fallbackCursorLayer.lineWidth = 1.2
+        fallbackCursorLayer.lineJoin = .round
+        layer.addSublayer(fallbackCursorLayer)
+        layer.shadowColor = UIColor.white.cgColor
+        layer.shadowOffset = .zero
+        layer.shadowRadius = 1.2
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func display(_ cursor: CursorImage?, at point: CGPoint, scale: CGFloat, virtualZoom: CGFloat?) {
+        if lastPNG != cursor?.png {
+            lastPNG = cursor?.png
+            image = lastPNG.flatMap { UIImage(data: $0) }
+            fallbackCursorLayer.isHidden = image != nil
+        }
+        let factor: CGFloat
+        if let cursor, image != nil {
+            let width = CGFloat(cursor.logicalWidth), height = CGFloat(cursor.logicalHeight)
+            bounds = CGRect(x: 0, y: 0, width: width, height: height)
+            layer.anchorPoint = CGPoint(x: cursor.hotSpotX / width, y: cursor.hotSpotY / height)
+            if let virtualZoom {
+                // Keep small host cursors legible and oversized ones clear of the mouse buttons.
+                let longest = max(width, height)
+                factor = min(42, max(28, longest)) / longest / virtualZoom
+            } else {
+                factor = scale
+            }
+        } else {
+            bounds = CGRect(x: 0, y: 0, width: 16, height: 24)
+            layer.anchorPoint = .zero
+            factor = 1 / (virtualZoom ?? 1)
+        }
+        layer.shadowOpacity = virtualZoom != nil && image != nil ? 0.9 : 0
+        transform = CGAffineTransform(scaleX: factor, y: factor)
+        center = point
+    }
+}
+
 final class MobileStageViewController: UIViewController, UITextFieldDelegate, UIGestureRecognizerDelegate {
     private static let sentinel = "\u{200B}"
 
@@ -108,10 +169,9 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     func setFloatingAllowed(_ allowed: Bool) { videoView.picture.setAllowed(allowed) }
     func prepareForDismissal() { videoView.stopPresentationUpdates() }
-    private let cursorImageView = UIImageView()
+    private let cursorImageView = MobileCursorOverlay(frame: .zero)
     private let handleCursor = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"))
     private var movingHandle = false
-    private let fallbackCursorLayer = CAShapeLayer()
     private let hiddenInput = MobileRemoteImeField()
     private let draggingLabel = UILabel()
 
@@ -136,7 +196,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     private var stageVisible = false
     private var keyboardRequested = false
     private var imeFlushTask: Task<Void, Never>?
-    private var lastCursorPngCount: Int = -1
     private var hardwareMouse = MobileHardwareMouseState()
     private var gcObservers: [NSObjectProtocol] = []
 
@@ -201,9 +260,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         pencil.delegate = collaborationSurface
         collaborationSurface.addInteraction(pencil)
 
-        setupFallbackCursor()
-        cursorImageView.contentMode = .scaleToFill
-        cursorImageView.isUserInteractionEnabled = false
         zoomContainer.addSubview(cursorImageView)
         handleCursor.isUserInteractionEnabled = false
         handleCursor.contentMode = .scaleAspectFit
@@ -231,7 +287,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
             collaborationSurface.frame = view.bounds
         }
         layoutVideoAspectFit()
-        updateCursorOverlayPosition()
         reportOrientation()
     }
 
@@ -277,8 +332,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         self.virtualMouseExpanded = virtualMouseExpanded
         syncInputGate()
         layoutVideoAspectFit()
-        updateCursorOverlayImage()
-        updateCursorOverlayPosition()
     }
 
     private func syncInputGate() {
@@ -386,42 +439,13 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         if animated {
             UIView.animate(withDuration: 0.18) {
                 self.zoomContainer.transform = transform
+                self.updateCursorOverlayPosition()
             }
         } else {
             zoomContainer.transform = transform
+            updateCursorOverlayPosition()
         }
         onMouseProjection?(mouseTip)
-    }
-
-    private func setupFallbackCursor() {
-        let path = UIBezierPath()
-        path.move(to: CGPoint(x: 0, y: 0))
-        path.addLine(to: CGPoint(x: 0, y: 18))
-        path.addLine(to: CGPoint(x: 4.8, y: 14.2))
-        path.addLine(to: CGPoint(x: 8.2, y: 21.0))
-        path.addLine(to: CGPoint(x: 10.6, y: 19.8))
-        path.addLine(to: CGPoint(x: 7.2, y: 13.0))
-        path.addLine(to: CGPoint(x: 13.0, y: 13.0))
-        path.close()
-        fallbackCursorLayer.path = path.cgPath
-        fallbackCursorLayer.fillColor = UIColor.white.cgColor
-        fallbackCursorLayer.strokeColor = UIColor.black.cgColor
-        fallbackCursorLayer.lineWidth = 1.2
-        cursorImageView.layer.addSublayer(fallbackCursorLayer)
-    }
-
-    private func updateCursorOverlayImage() {
-        if let img = session.cursorImage {
-            if img.png.count != lastCursorPngCount {
-                lastCursorPngCount = img.png.count
-                cursorImageView.image = UIImage(data: img.png)
-            }
-            fallbackCursorLayer.isHidden = cursorImageView.image != nil
-        } else {
-            lastCursorPngCount = -1
-            cursorImageView.image = nil
-            fallbackCursorLayer.isHidden = false
-        }
     }
 
     func setMovingHandle(_ active: Bool) {
@@ -450,15 +474,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
             handleCursor.frame = CGRect(x: center.x - 11, y: center.y - 11, width: 22, height: 22)
         }
 
-        if let img = session.cursorImage, cursorImageView.image != nil {
-            let w = CGFloat(img.logicalWidth) * cursorScale
-            let h = CGFloat(img.logicalHeight) * cursorScale
-            let hx = CGFloat(img.hotSpotX) * cursorScale
-            let hy = CGFloat(img.hotSpotY) * cursorScale
-            cursorImageView.frame = CGRect(x: px - hx, y: py - hy, width: w, height: h)
-        } else {
-            cursorImageView.frame = CGRect(x: px, y: py, width: 16, height: 24)
-        }
+        cursorImageView.display(session.cursorImage, at: CGPoint(x: px, y: py), scale: cursorScale,
+                                virtualZoom: virtualMouseExpanded ? currentZoomScale : nil)
     }
 
     func normalizedPoint(for locationInView: CGPoint, clamp: Bool = false) -> (Double, Double)? {
@@ -498,7 +515,6 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
               abs(x - session.localCursorX) > 1e-9 || abs(y - session.localCursorY) > 1e-9 else { return false }
         session.moveDirectTouch(normX: x, normY: y, dragging: dragging)
         applyZoomTransform(animated: false)
-        updateCursorOverlayPosition()
         return true
     }
 

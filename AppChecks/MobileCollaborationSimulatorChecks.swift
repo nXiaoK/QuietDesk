@@ -298,7 +298,46 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         }
     }
 
+    private func verifyCursorOverlay() throws {
+        let overlay = MobileCursorOverlay(frame: .zero)
+        let tip = CGPoint(x: 120, y: 100)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 24), format: format)
+        func png(_ color: UIColor) -> Data {
+            renderer.pngData { context in
+                color.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 16, height: 24))
+            }
+        }
+        var red = png(.red), blue = png(.blue)
+        let length = max(red.count, blue.count)
+        red.append(Data(count: length - red.count))
+        blue.append(Data(count: length - blue.count))
+        func cursor(_ data: Data) throws -> CursorImage {
+            try CursorImage(png: data, pixelWidth: 16, pixelHeight: 24, logicalWidth: 16, logicalHeight: 24,
+                            hotSpotX: 4, hotSpotY: 6)
+        }
+        let first = try cursor(red)
+        overlay.display(first, at: tip, scale: 0.65, virtualZoom: 1)
+        guard let original = overlay.image else { throw Failure("missing cursor") }
+        for zoom: CGFloat in [1, 2, 5] {
+            overlay.display(first, at: tip, scale: 0.65, virtualZoom: zoom)
+            let frame = overlay.frame
+            try require(overlay.image === original && abs(frame.height * zoom - 28) < 0.01 &&
+                        abs(frame.minX + frame.width / 4 - tip.x) < 0.01 &&
+                        abs(frame.minY + frame.height / 4 - tip.y) < 0.01, "zoom displaced the cursor hot spot")
+        }
+        overlay.display(try cursor(blue), at: tip, scale: 0.65, virtualZoom: nil)
+        try require(overlay.image != nil && overlay.image !== original && abs(overlay.frame.width - 16 * 0.65) < 0.01,
+                    "equal-length cursor change missed or trackpad scale changed")
+        overlay.display(nil, at: tip, scale: 0.65, virtualZoom: 5)
+        try require(overlay.image == nil && abs(overlay.frame.height * 5 - 24) < 0.01 &&
+                    abs(overlay.frame.minX - tip.x) < 0.01, "fallback cursor scaled with the desktop")
+    }
+
     private func verifyVirtualMouse(_ stage: MobileStageViewController) async throws {
+        try verifyCursorOverlay()
         stage.syncSessionState(virtualMouseExpanded: true, surfaceBlocked: false, gameKeysActive: false)
         let size = stage.view.bounds.size
         let target = CGPoint(x: size.width, y: size.height)

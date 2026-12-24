@@ -298,6 +298,32 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         }
     }
 
+    private func verifyVirtualMouse(_ stage: MobileStageViewController) async throws {
+        stage.syncSessionState(virtualMouseExpanded: true, surfaceBlocked: false, gameKeysActive: false)
+        let size = stage.view.bounds.size
+        let target = CGPoint(x: size.width, y: size.height)
+        let before = inputs.count
+        try require(stage.moveVirtualPointer(to: target, dragging: false), "virtual mouse failed to reach lower right")
+        try await until("virtual mouse move") { self.inputs.count == before + 1 }
+        try require(inputs.last?.kind == .move && inputs.last?.x == 1 && inputs.last?.y == 1, "host received a clipped point")
+        guard let tip = stage.mouseTip, let mapped = stage.normalizedPoint(for: tip, clamp: true) else {
+            throw Failure("missing virtual mouse projection")
+        }
+        let limits = MobileMouseGeometry.tipBounds(in: size)
+        try require(tip.x <= limits.maxX + 0.01 && tip.y <= limits.maxY + 0.01 &&
+                    mapped.0 > 0.9999 && mapped.1 > 0.9999, "pointer moved away from the host point")
+        try require(!stage.moveVirtualPointer(to: target, dragging: false), "repeated a clamped move")
+        stage.syncSessionState(virtualMouseExpanded: true, surfaceBlocked: true, gameKeysActive: false)
+        try require(!stage.moveVirtualPointer(to: .zero, dragging: false), "modal accepted pointer input")
+        stage.syncSessionState(virtualMouseExpanded: true, surfaceBlocked: false, gameKeysActive: false)
+        try require(stage.mouseTip == tip, "menu changed virtual mouse placement")
+        stage.syncSessionState(virtualMouseExpanded: false, surfaceBlocked: false, gameKeysActive: false)
+        let restored = stage.stagePoint(x: 1, y: 1)
+        try await Task.sleep(for: .milliseconds(60))
+        try require(stage.mouseTip == nil && restored.x >= tip.x && restored.y >= tip.y &&
+                    inputs.count == before + 1, "collapse changed the remote pointer or lost the viewport")
+    }
+
     private func verifyInputRoutes(viewer: MobileViewerSession, stage: MobileStageViewController?) async throws {
         try require(MobileGameKeyProfile.defaults.codes == [0x0D, 0, 1, 2, 0x7B, 0x7C], "default game profile")
         try require(MobileGameKeyProfile("z q s d j l")?.labels == ["Z", "Q", "S", "D", "J", "L"], "alternate game profile")
@@ -317,6 +343,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                     keys.map(\.kind) == [.keyDown, .keyDown, .keyUp, .keyUp], "short and long game key edges")
 
         if let stage {
+            try await verifyVirtualMouse(stage)
             stage.setKeyboardPresented(true)
             guard let field = stage.view.subviews.compactMap({ $0 as? UITextField }).first else {
                 throw Failure("missing native composition field")

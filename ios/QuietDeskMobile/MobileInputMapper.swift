@@ -36,7 +36,16 @@ struct MobileWheelPosition: Equatable {
 
 struct MobileMouseGeometry {
     static let shell = CGSize(width: 110, height: 122)
-    static let gap: CGFloat = 24
+    static let gap: CGFloat = 14
+    static let verticalGap: CGFloat = 8
+    private static let closeInset: CGFloat = 36
+
+    // In stage points, independent of the remote resolution and zoom. Reserve space
+    // for the whole mouse and the close button to the right of the hot spot.
+    static func tipBounds(in size: CGSize) -> CGRect {
+        CGRect(x: 0, y: 0, width: max(0, size.width - shell.width - gap - closeInset),
+               height: max(0, size.height - shell.height - verticalGap - 8))
+    }
 
     static func bounded(_ point: CGPoint, in size: CGSize) -> CGPoint {
         CGPoint(x: min(max(0, size.width - 1), max(0, point.x)),
@@ -44,23 +53,66 @@ struct MobileMouseGeometry {
     }
 
     static func corner(for tip: CGPoint, in size: CGSize) -> CGPoint {
-        let right = max(0, size.width - shell.width - 8)
-        let bottom = max(0, size.height - shell.height - 8)
-        let top = min(32, bottom)
-        let room = right - tip.x
-        var x = min(right, tip.x + gap)
-        var y = min(bottom, max(top, tip.y))
-        // Let the tip travel to each edge independently of the shell and close target.
-        if room < gap {
-            if tip.y + gap <= bottom {
-                y = max(top, tip.y + gap - max(0, room))
-            } else if tip.x >= shell.width + gap {
-                x = tip.x - shell.width - gap
-            } else if tip.y >= shell.height + top {
-                y = max(top, tip.y - shell.height - gap)
-            }
+        let bounds = tipBounds(in: size)
+        return CGPoint(x: min(bounds.maxX, max(0, tip.x)) + gap,
+                       y: min(bounds.maxY, max(0, tip.y)) + verticalGap)
+    }
+
+    static func closeCenter(for corner: CGPoint, in size: CGSize) -> CGPoint {
+        CGPoint(x: min(size.width - 22, corner.x + shell.width + 14),
+                y: max(22, corner.y + 12))
+    }
+
+    /// Keep the current pan until the hot spot reaches a working edge. At that
+    /// point move the video underneath it. Letterbox space is used first.
+    static func pan(_ proposed: CGPoint, in stage: CGSize, video: CGSize,
+                    revealing point: CGPoint?) -> CGPoint {
+        let area = point == nil ? CGRect(origin: .zero, size: stage) : tipBounds(in: stage)
+        func axis(_ value: CGFloat, _ size: CGFloat, _ length: CGFloat,
+                  _ limit: CGFloat, _ normalized: CGFloat?) -> CGFloat {
+            let start = (size - length) * 0.5
+            let lower = min(0, limit - start - length)
+            let upper = max(0, -start)
+            let pan = min(upper, max(lower, value))
+            guard let normalized else { return pan }
+            let location = start + normalized * length
+            return min(limit - location, max(-location, pan))
         }
-        return CGPoint(x: max(0, min(right, x)), y: max(0, min(bottom, y)))
+        return CGPoint(x: axis(proposed.x, stage.width, video.width, area.width, point?.x),
+                       y: axis(proposed.y, stage.height, video.height, area.height, point?.y))
+    }
+}
+
+/// Drag deltas are incremental so that reversing at a remote edge takes effect
+/// immediately, even if the finger has travelled well past that edge.
+struct MobileMouseDrag {
+    private var previous = CGSize.zero
+    private var pressure = CGSize.zero
+
+    mutating func advance(to translation: CGSize, tip: CGPoint, in size: CGSize) -> CGSize {
+        let delta = CGSize(width: translation.width - previous.width, height: translation.height - previous.height)
+        previous = translation
+        let limits = MobileMouseGeometry.tipBounds(in: size)
+        func push(_ old: CGFloat, _ step: CGFloat, _ position: CGFloat, _ limit: CGFloat) -> CGFloat {
+            if step == 0 { return old }
+            if position + step > limit { return max(0, old) + position + step - limit }
+            if position + step < 0 { return min(0, old) + position + step }
+            return 0
+        }
+        pressure.width = push(pressure.width, delta.width, tip.x, limits.maxX)
+        pressure.height = push(pressure.height, delta.height, tip.y, limits.maxY)
+        return delta
+    }
+
+    // A hold at the edge must not move on its own until the user pushes past it.
+    var edgeVelocity: CGSize {
+        func speed(_ push: CGFloat) -> CGFloat {
+            // Very little finger travel remains at the bottom of a phone.
+            guard abs(push) > 5 else { return 0 }
+            let magnitude = min(540, 200 + (abs(push) - 5) * 20)
+            return push < 0 ? -magnitude : magnitude
+        }
+        return CGSize(width: speed(pressure.width), height: speed(pressure.height))
     }
 }
 

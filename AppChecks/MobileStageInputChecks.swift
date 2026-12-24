@@ -24,17 +24,7 @@ enum MobileStageInputChecks {
         precondition(MobileWheelPosition(CGSize(width: 100, height: 0)).delta == CGSize(width: -60, height: 0))
         precondition(MobileWheelPosition(CGSize(width: -4, height: -24)).delta == CGSize(width: 0, height: 36))
         precondition(MobileWheelPosition(CGSize(width: 12, height: 24)).delta == CGSize(width: 0, height: -36))
-        for size in [CGSize(width: 375, height: 750), CGSize(width: 730, height: 320)] {
-            for x in [-30.0, 100, size.width + 32] {
-                for y in [-30.0, 110, size.height + 80] {
-                    let tip = MobileMouseGeometry.bounded(CGPoint(x: x, y: y), in: size)
-                    let frame = CGRect(origin: MobileMouseGeometry.corner(for: tip, in: size),
-                                       size: MobileMouseGeometry.shell)
-                    precondition(CGRect(origin: .zero, size: size).contains(frame) && !frame.contains(tip))
-                    precondition(frame.minY >= 32 && frame.maxX <= size.width - 8)
-                }
-            }
-        }
+        checkVirtualMouse()
         var mouse = MobileHardwareMouseState()
         precondition(!mouse.acceptsInput(gate(), locked: false))
         mouse.hovering = true
@@ -66,5 +56,58 @@ enum MobileStageInputChecks {
             precondition(mouse.button(button, pressed: true) && mouse.button(button, pressed: false))
         }
         print("PASS: synthetic iPad stage focus, modal blocking, capture confirmation and mouse release")
+    }
+
+    private static func checkVirtualMouse() {
+        let landscape = CGSize(width: 760, height: 420)
+        let portrait = CGSize(width: 375, height: 750)
+        for stage in [portrait, landscape, CGSize(width: 500, height: 280), CGSize(width: 1024, height: 768)] {
+            let bounds = CGRect(origin: .zero, size: stage)
+            let area = MobileMouseGeometry.tipBounds(in: stage)
+            for aspect: CGFloat in [16.0 / 9, 4.0 / 3, 9.0 / 16, 32.0 / 9] {
+                for zoom: CGFloat in [1, 2, 5] {
+                    let width = min(stage.width, stage.height * aspect) * zoom
+                    let video = CGSize(width: width, height: width / aspect)
+                    var pan = CGPoint.zero
+                    for x: CGFloat in [0, 0.5, 1, 0.97, 0.01, 0] {
+                        for y: CGFloat in [0, 0.5, 1, 0.94, 0.03, 0] {
+                            let unit = CGPoint(x: x, y: y)
+                            pan = MobileMouseGeometry.pan(pan, in: stage, video: video, revealing: unit)
+                            let tip = CGPoint(x: stage.width / 2 + (x - 0.5) * video.width + pan.x,
+                                              y: stage.height / 2 + (y - 0.5) * video.height + pan.y)
+                            let origin = MobileMouseGeometry.corner(for: tip, in: stage)
+                            let frame = CGRect(origin: origin, size: MobileMouseGeometry.shell)
+                            let close = MobileMouseGeometry.closeCenter(for: origin, in: stage)
+                            precondition(area.insetBy(dx: -0.01, dy: -0.01).contains(tip))
+                            precondition(bounds.contains(frame) && !frame.contains(tip))
+                            precondition(abs(frame.minX - tip.x - MobileMouseGeometry.gap) < 0.01)
+                            precondition(abs(frame.minY - tip.y - MobileMouseGeometry.verticalGap) < 0.01)
+                            precondition(bounds.contains(CGRect(x: close.x - 22, y: close.y - 22, width: 44, height: 44)))
+                            precondition(close.x > frame.maxX)
+                            let repeated = MobileMouseGeometry.pan(pan, in: stage, video: video, revealing: unit)
+                            precondition(repeated == pan, "layout drifted without pointer input")
+                        }
+                    }
+                }
+            }
+        }
+        let dock = CGPoint(x: 0.5, y: 1)
+        let raised = MobileMouseGeometry.pan(.zero, in: landscape, video: landscape, revealing: dock)
+        precondition(raised == CGPoint(x: 0, y: -138))
+        precondition(MobileMouseGeometry.pan(raised, in: landscape, video: landscape, revealing: nil) == .zero)
+        precondition(MobileMouseGeometry.pan(.zero, in: portrait, video: CGSize(width: 375, height: 210),
+                                            revealing: dock) == .zero, "portrait letterbox should absorb the shell")
+        var drag = MobileMouseDrag()
+        let edge = MobileMouseGeometry.tipBounds(in: landscape)
+        let corner = CGPoint(x: edge.maxX, y: edge.maxY)
+        _ = drag.advance(to: CGSize(width: 1, height: 4), tip: corner, in: landscape)
+        precondition(drag.edgeVelocity == .zero)
+        _ = drag.advance(to: CGSize(width: 1, height: 6), tip: corner, in: landscape)
+        precondition(drag.edgeVelocity.height * 0.65 > -raised.y, "a short push must be enough to reach the Dock")
+        _ = drag.advance(to: CGSize(width: 1, height: 80), tip: corner, in: landscape)
+        precondition(drag.edgeVelocity == CGSize(width: 0, height: 540))
+        let reverse = drag.advance(to: CGSize(width: 1, height: 79), tip: corner, in: landscape)
+        precondition(reverse.height == -1 && drag.edgeVelocity == .zero)
+        print("PASS: virtual mouse bounds, Dock clearance, zoom, letterboxing, edge hold and reversal")
     }
 }

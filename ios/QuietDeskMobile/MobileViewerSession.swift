@@ -149,8 +149,9 @@ public final class MobileViewerSession: ObservableObject {
     // M-WP3 interactive input, cursor & peripheral state
     @Published public var touchMode: MobileTouchMode = .directTouch {
         didSet {
-            if touchMode != oldValue, let button = isDraggingButton {
-                setMouseDown(false, button: button)
+            if touchMode != oldValue {
+                drivingVirtualMouse = false
+                if let button = isDraggingButton { setMouseDown(false, button: button) }
             }
         }
     }
@@ -183,6 +184,8 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var cursorImage: CursorImage?
     @Published public private(set) var localCursorX: Double = 0.5
     @Published public private(set) var localCursorY: Double = 0.5
+    // An earlier host echo must not replace the origin of the next local drag delta.
+    var drivingVirtualMouse = false
     @Published public private(set) var supportsTypeText: Bool = false
     @Published private var hostSupportsRelativeMouse = false
     public var supportsRelativeMouse: Bool { hostSupportsRelativeMouse && !remoteApplications.scoped }
@@ -689,6 +692,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func releaseAllInputs() {
+        drivingVirtualMouse = false
         textTransmission.cancel()
         collaboration.releaseContact()
         stickyModifiers.clearAll()
@@ -2624,7 +2628,8 @@ public final class MobileViewerSession: ObservableObject {
     private func syncPublishedCursorState(fromRemoteMove: Bool) {
         cursorEnabled = cursorState.enabled
         cursorImage = cursorState.image
-        if fromRemoteMove, touchMode == .directTouch, let pos = cursorState.position, pos.insideDisplay {
+        if fromRemoteMove, touchMode == .directTouch, !drivingVirtualMouse,
+           let pos = cursorState.position, pos.insideDisplay {
             localCursorX = pos.x
             localCursorY = pos.y
         }

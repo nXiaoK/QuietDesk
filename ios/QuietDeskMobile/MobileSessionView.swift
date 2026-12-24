@@ -464,12 +464,15 @@ struct MobileSessionContainerView: View {
     }
 
     private func stageWithKeyboard(window: CGSize) -> some View {
-        VStack(spacing: 0) {
+        let mouseActive = virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil &&
+            !gameKeysActive && session.touchMode == .directTouch && session.collaboration.mode == .mouse &&
+            session.effectiveCanControl
+        return VStack(spacing: 0) {
             ZStack {
                 MobileInteractiveStageRepresentable(
                     session: session,
                     mapping: mapping,
-                    virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil && !gameKeysActive,
+                    virtualMouseExpanded: mouseActive,
                     gameKeysActive: gameKeysActive,
                     surfaceBlocked: surfaceBlocked,
                     keyboardPresented: $keyboardPresented,
@@ -478,10 +481,12 @@ struct MobileSessionContainerView: View {
                 )
                 .allowsHitTesting(!surfaceBlocked)
                 if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl &&
-                    !surfaceBlocked && !controlsHidden && keyboardMode == nil &&
+                    (!surfaceBlocked || (mouseActive && operationsVisible)) && !controlsHidden && keyboardMode == nil &&
                     (session.touchMode == .directTouch || showPointerButtons) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
-                                      expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
+                                      expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse, blocked: surfaceBlocked)
+                        .allowsHitTesting(!surfaceBlocked)
+                        .accessibilityHidden(surfaceBlocked)
                 }
                 if session.remoteApplications.needsSelection { Color.black }
                 if !leavingSession { connectionStatus }

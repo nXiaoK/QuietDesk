@@ -7,12 +7,36 @@ struct MobilePointerAids: View {
     let landscape: Bool
     @Binding var expanded: Bool
     let virtualMouse: Bool
+    let blocked: Bool
+    @AppStorage("mobile.virtualMouse.anchorX") private var anchorX = 1.0
+    @AppStorage("mobile.virtualMouse.anchorY") private var anchorY = 0.5
+    @AppStorage("mobile.virtualMouse.tipX") private var savedX: Double = -1
+    @AppStorage("mobile.virtualMouse.tipY") private var savedY: Double = -1
+
+    private func expand(in size: CGSize) {
+        guard !blocked, let controller = mapping.controller else { return }
+        let bounds = MobileMouseGeometry.tipBounds(in: size)
+        let initial: CGPoint
+        if savedX >= 0 && savedY >= 0 {
+            initial = CGPoint(x: size.width * savedX, y: size.height * savedY)
+        } else {
+            initial = CGPoint(x: bounds.maxX * anchorX, y: bounds.maxY * anchorY)
+        }
+        // Only an explicit expansion places the pointer. Rebuilding this view
+        // after a menu, keyboard or background transition must never move it.
+        controller.moveVirtualPointer(to: MobileMouseGeometry.bounded(initial, in: size), dragging: false)
+        expanded = true
+    }
 
     var body: some View {
         GeometryReader { geometry in
             let wheelY = geometry.size.height * (landscape ? 0.50 : 0.62)
             if session.touchMode == .directTouch && virtualMouse && expanded {
-                MobileVirtualMouse(session: session, mapping: mapping, size: geometry.size) {
+                MobileVirtualMouse(session: session, mapping: mapping, size: geometry.size, blocked: blocked) { point in
+                    guard geometry.size.width > 1, geometry.size.height > 1 else { return }
+                    savedX = min(1, max(0, point.x / geometry.size.width))
+                    savedY = min(1, max(0, point.y / geometry.size.height))
+                } close: {
                     expanded = false
                 }
             } else {
@@ -27,7 +51,7 @@ struct MobilePointerAids: View {
                     MobilePointerWheel(session: session)
                         .position(x: geometry.size.width - 25, y: wheelY)
                 } else if virtualMouse {
-                    Button { expanded = true } label: {
+                    Button { expand(in: geometry.size) } label: {
                         Image(systemName: "computermouse.fill").font(.system(size: 20))
                             .frame(width: 34, height: 34)
                             .background(MobilePalette.Session.launcher, in: Circle())
@@ -71,20 +95,18 @@ struct MobilePointerGlyph: View {
 
 private struct MobileVirtualMouse: View {
     let session: MobileViewerSession
-    let mapping: MobileStageMapping
+    @ObservedObject var mapping: MobileStageMapping
     let size: CGSize
+    let blocked: Bool
+    let savePosition: (CGPoint) -> Void
     let close: () -> Void
-    @AppStorage("mobile.virtualMouse.anchorX") private var anchorX = 1.0
-    @AppStorage("mobile.virtualMouse.anchorY") private var anchorY = 0.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dragOrigin: CGPoint?
-    @State private var tip: CGPoint?
+    @State private var motion: MobileMouseDrag?
+    @State private var edgeTask: Task<Void, Never>?
     @State private var touchingHandle = false
     @State private var handleMoved = false
     @State private var interrupted = false
     @State private var wheelStartY: CGFloat = 0
-    @AppStorage("mobile.virtualMouse.tipX") private var savedX: Double = -1
-    @AppStorage("mobile.virtualMouse.tipY") private var savedY: Double = -1
     @State private var movingBody = false
     @State private var button: Int?
     @State private var wheelPressed = false
@@ -95,32 +117,14 @@ private struct MobileVirtualMouse: View {
     private let width = MobileMouseGeometry.shell.width
     private let height = MobileMouseGeometry.shell.height
 
-    private var initialTip: CGPoint {
-        if savedX >= 0 && savedY >= 0 {
-            return CGPoint(x: size.width * savedX, y: size.height * savedY)
-        }
-        return CGPoint(x: 8 + max(0, size.width - width - 16) * anchorX - MobileMouseGeometry.gap,
-                       y: 8 + max(0, size.height - height - 16) * anchorY)
-    }
-
     private var corner: CGPoint {
-        MobileMouseGeometry.corner(for: tip ?? initialTip, in: size)
-    }
-
-    private func positionPointer(_ point: CGPoint, dragging: Bool) {
-        tip = mapping.move(MobileMouseGeometry.bounded(point, in: size), dragging: dragging)
-    }
-
-    private func savePosition() {
-        guard let tip, size.width > 1, size.height > 1 else { return }
-        savedX = min(1, max(0, tip.x / size.width))
-        savedY = min(1, max(0, tip.y / size.height))
+        MobileMouseGeometry.corner(for: mapping.mouseTip ?? .zero, in: size)
     }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             mouse
-                .offset(y: wheelPressed ? -31 : 0)
+                .offset(y: wheelPressed ? -min(31, corner.y) : 0)
                 .frame(width: width, height: height)
                 .scaleEffect(!reduceMotion && (movingBody || button != nil) ? 1.015 : 1)
                 .shadow(color: .black.opacity(movingBody ? 0.45 : 0.18), radius: movingBody ? 10 : 3, y: movingBody ? 5 : 1)
@@ -147,19 +151,13 @@ private struct MobileVirtualMouse: View {
             .accessibilityLabel("收起虚拟鼠标")
             .opacity(wheelPressed ? 0 : 1)
             .allowsHitTesting(!wheelPressed)
-            .position(x: min(size.width - 22, corner.x + width + 4),
-                      y: max(22, corner.y - 10))
+            .position(MobileMouseGeometry.closeCenter(for: corner, in: size))
         }
         .coordinateSpace(name: "virtualMouseStage")
-        .onAppear { positionPointer(initialTip, dragging: false) }
-        .onChange(of: size) { _, _ in
-            interrupted = touching
-            release()
-            // Reproject the actual remote point. Layout alone must not send a pointer move.
-            let point = mapping.controller?.stagePoint(x: session.localCursorX, y: session.localCursorY) ?? initialTip
-            tip = MobileMouseGeometry.bounded(point, in: size)
-            savePosition()
-        }
+        .opacity(mapping.mouseTip == nil ? 0 : 1)
+        .allowsHitTesting(!blocked && mapping.mouseTip != nil)
+        .onChange(of: size) { _, _ in interrupt() }
+        .onChange(of: blocked) { _, blocked in if blocked { interrupt() } }
         .onChange(of: touching) { _, active in
             if !active { release(); interrupted = false }
         }
@@ -249,10 +247,11 @@ private struct MobileVirtualMouse: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .named("virtualMouseStage"))
             .updating($touching) { _, active, _ in active = true }
             .onChanged { value in
-                guard !interrupted else { return }
-                if dragOrigin == nil {
-                    if let tip { positionPointer(tip, dragging: false) }
-                    dragOrigin = tip ?? initialTip
+                guard !interrupted, !blocked, let tip = mapping.controller?.mouseTip else { return }
+                if motion != nil && !session.drivingVirtualMouse { interrupt(); return }
+                if motion == nil {
+                    motion = MobileMouseDrag()
+                    session.drivingVirtualMouse = true
                     let x = value.startLocation.x - corner.x
                     let y = value.startLocation.y - corner.y
                     if abs(x - width / 2) < 16 && y < 43 {
@@ -283,24 +282,53 @@ private struct MobileVirtualMouse: View {
                     if next.delta != .zero && wheelTask == nil { beginWheel() }
                     return
                 }
-                guard let origin = dragOrigin else { return }
                 if touchingHandle {
                     guard handleMoved || hypot(value.translation.width, value.translation.height) > 5 else { return }
                     handleMoved = true
                 }
-                positionPointer(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height),
-                                dragging: button != nil)
+                if let delta = motion?.advance(to: value.translation, tip: tip, in: size) {
+                    mapping.move(by: delta, dragging: button != nil)
+                    updateEdgeMotion()
+                }
             }
             .onEnded { value in
+                guard !interrupted, !blocked, motion != nil, session.drivingVirtualMouse else { release(); return }
                 let isTap = hypot(value.translation.width, value.translation.height) <= 5
                 if wheelPressed && !leftTapRegion && isTap {
                     session.sendScroll(deltaX: 0, deltaY: wheelStartY < 22 ? 48 : -48)
                 } else if touchingHandle && !handleMoved && isTap {
                     session.click(button: 2)
+                } else if !wheelPressed, !isTap, let tip = mapping.controller?.mouseTip,
+                          let delta = motion?.advance(to: value.translation, tip: tip, in: size) {
+                    mapping.move(by: delta, dragging: button != nil)
                 }
-                savePosition()
+                if let point = mapping.controller?.restingMouseTip { savePosition(point) }
                 release()
             }
+    }
+
+    private func updateEdgeMotion() {
+        guard let motion, motion.edgeVelocity != .zero else {
+            edgeTask?.cancel()
+            edgeTask = nil
+            return
+        }
+        guard edgeTask == nil else { return }
+        edgeTask = Task { @MainActor in
+            var last = CACurrentMediaTime()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+                guard !Task.isCancelled, session.drivingVirtualMouse, let velocity = self.motion?.edgeVelocity else { return }
+                let now = CACurrentMediaTime()
+                let dt = min(0.04, now - last)
+                last = now
+                let step = CGSize(width: velocity.width * dt, height: velocity.height * dt)
+                if !mapping.move(by: step, dragging: button != nil) {
+                    edgeTask = nil
+                    return
+                }
+            }
+        }
     }
 
     private func beginWheel() {
@@ -308,7 +336,7 @@ private struct MobileVirtualMouse: View {
         wheelTask = Task { @MainActor in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-                guard !Task.isCancelled, wheelPressed, session.effectiveCanControl else { return }
+                guard !Task.isCancelled, wheelPressed, session.drivingVirtualMouse, session.effectiveCanControl else { return }
                 sendWheel()
             }
         }
@@ -319,12 +347,20 @@ private struct MobileVirtualMouse: View {
         session.sendScroll(deltaX: Double(wheel.delta.width), deltaY: Double(wheel.delta.height))
     }
 
+    private func interrupt() {
+        interrupted = touching
+        release()
+    }
+
     private func release() {
+        edgeTask?.cancel()
+        edgeTask = nil
         wheelTask?.cancel()
         wheelTask = nil
-        if let button { session.setMouseDown(false, button: button) }
+        if let button, session.drivingVirtualMouse { session.setMouseDown(false, button: button) }
         button = nil
-        dragOrigin = nil
+        motion = nil
+        session.drivingVirtualMouse = false
         if touchingHandle { mapping.controller?.setMovingHandle(false) }
         touchingHandle = false
         handleMoved = false

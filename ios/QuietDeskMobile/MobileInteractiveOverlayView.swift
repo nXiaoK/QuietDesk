@@ -21,6 +21,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> MobileStageViewController {
         let vc = MobileStageViewController(session: session)
         mapping.controller = vc
+        vc.onMouseProjection = { [weak mapping] point in mapping?.project(point) }
         vc.onZoomChanged = { scale in
             if abs(zoomScale - scale) > 0.01 {
                 zoomScale = scale
@@ -54,9 +55,28 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
 @MainActor
 final class MobileStageMapping: ObservableObject {
     weak var controller: MobileStageViewController?
+    @Published private(set) var mouseTip: CGPoint?
+    private var pendingTip: CGPoint?
 
-    func move(_ point: CGPoint, dragging: Bool) -> CGPoint {
-        controller?.moveVirtualPointer(to: point, dragging: dragging) ?? point
+    // UIKit also reprojects on rotation, zoom and incoming cursor updates. Avoid
+    // publishing from inside a SwiftUI layout pass or applying an outdated layout.
+    func project(_ point: CGPoint?) {
+        guard pendingTip != point else { return }
+        pendingTip = point
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pendingTip == point, self.mouseTip != point else { return }
+            self.mouseTip = point
+        }
+    }
+
+    @discardableResult
+    func move(by delta: CGSize, dragging: Bool) -> Bool {
+        guard delta != .zero, let controller, let tip = controller.mouseTip else { return false }
+        let target = CGPoint(x: tip.x + delta.width, y: tip.y + delta.height)
+        guard controller.moveVirtualPointer(to: target, dragging: dragging) else { return false }
+        // A gesture can update the shell in the same transaction as the cursor.
+        if mouseTip != controller.mouseTip { mouseTip = controller.mouseTip }
+        return true
     }
 }
 
@@ -71,6 +91,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     var onZoomChanged: ((CGFloat) -> Void)?
     var onKeyboardVisibilityChanged: ((Bool) -> Void)?
     var onOrientationChanged: ((Bool) -> Void)?
+    var onMouseProjection: ((CGPoint?) -> Void)?
 
     private lazy var collaborationSurface = MobileCollaborationSurface(
         collaboration: session.collaboration,
@@ -356,10 +377,9 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     private func applyZoomTransform(animated: Bool) {
         let content = videoView.frame
-        let maxPanX = max(0, (content.width * currentZoomScale - view.bounds.width) * 0.5)
-        let maxPanY = max(0, (content.height * currentZoomScale - view.bounds.height) * 0.5)
-        panOffset.x = min(maxPanX, max(-maxPanX, panOffset.x))
-        panOffset.y = min(maxPanY, max(-maxPanY, panOffset.y))
+        let scaled = CGSize(width: content.width * currentZoomScale, height: content.height * currentZoomScale)
+        let cursor = virtualMouseExpanded ? CGPoint(x: session.localCursorX, y: session.localCursorY) : nil
+        panOffset = MobileMouseGeometry.pan(panOffset, in: view.bounds.size, video: scaled, revealing: cursor)
 
         let transform = CGAffineTransform(translationX: panOffset.x, y: panOffset.y)
             .scaledBy(x: currentZoomScale, y: currentZoomScale)
@@ -370,6 +390,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         } else {
             zoomContainer.transform = transform
         }
+        onMouseProjection?(mouseTip)
     }
 
     private func setupFallbackCursor() {
@@ -456,11 +477,29 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         return zoomContainer.convert(local, to: view)
     }
 
-    func moveVirtualPointer(to point: CGPoint, dragging: Bool) -> CGPoint {
-        guard let (x, y) = normalizedPoint(for: point, clamp: true) else { return point }
+    var mouseTip: CGPoint? {
+        guard virtualMouseExpanded, videoView.bounds.width > 1, videoView.bounds.height > 1 else { return nil }
+        return stagePoint(x: session.localCursorX, y: session.localCursorY)
+    }
+
+    // The saved launcher position is relative to the stage with the mouse closed.
+    var restingMouseTip: CGPoint? {
+        guard let tip = mouseTip else { return nil }
+        let scaled = CGSize(width: videoView.bounds.width * currentZoomScale,
+                            height: videoView.bounds.height * currentZoomScale)
+        let resting = MobileMouseGeometry.pan(panOffset, in: view.bounds.size, video: scaled, revealing: nil)
+        return CGPoint(x: tip.x + resting.x - panOffset.x, y: tip.y + resting.y - panOffset.y)
+    }
+
+    @discardableResult
+    func moveVirtualPointer(to point: CGPoint, dragging: Bool) -> Bool {
+        guard inputGate.forwardsMouse, session.touchMode == .directTouch,
+              let (x, y) = normalizedPoint(for: point, clamp: true),
+              abs(x - session.localCursorX) > 1e-9 || abs(y - session.localCursorY) > 1e-9 else { return false }
         session.moveDirectTouch(normX: x, normY: y, dragging: dragging)
+        applyZoomTransform(animated: false)
         updateCursorOverlayPosition()
-        return stagePoint(x: x, y: y)
+        return true
     }
 
     private func reportOrientation() {

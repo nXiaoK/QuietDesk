@@ -42,6 +42,9 @@ struct MobileSessionContainerView: View {
     @State private var applicationSheet = false
     @State private var unattendedPIN = ""
     @State private var orientationMessage: String?
+    @State private var rotationRequestedFrom: UIInterfaceOrientation?
+    @State private var returnOrientation: UIInterfaceOrientation?
+    @State private var restoreOrientation: (() -> Void)?
     @State private var disconnectConfirmation = false
     @State private var exitLayout: (compact: Bool, toolbar: Bool)?
     @State private var restartConfirmation = false
@@ -150,12 +153,27 @@ struct MobileSessionContainerView: View {
     }
 
     private func closeSession() {
+        leaveSession(onClose)
+    }
+
+    private func leaveSession(_ action: () -> Void) {
         guard !leavingSession else { return }
         // Keep the same viewport as the cover slides away. Disconnect immediately,
         // without presenting the transport's final .ended state as a failure.
         exitLayout = (compact, showsToolbar)
         mapping.controller?.prepareForDismissal()
-        onClose()
+        if let scene = mapping.controller?.viewIfLoaded?.window?.windowScene, let returnOrientation {
+            // Let UIKit finish dismissing the cover before rotating its presenter.
+            restoreOrientation = { [weak scene] in
+                guard let scene, scene.activationState == .foregroundActive,
+                      scene.effectiveGeometry.interfaceOrientation.isLandscape != returnOrientation.isLandscape
+                else { return }
+                let mask: UIInterfaceOrientationMask = returnOrientation == .landscapeLeft ? .landscapeLeft
+                    : returnOrientation == .landscapeRight ? .landscapeRight : .portrait
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+            }
+        }
+        action()
     }
 
     private var sessionDialogs: some View {
@@ -253,7 +271,21 @@ struct MobileSessionContainerView: View {
         .onChange(of: gameKeysActive) { _, active in
             if !active { releaseGameKeys() }
         }
-        .onChange(of: landscape) { _, _ in releaseGameKeys() }
+        .onChange(of: landscape) { _, isLandscape in
+            releaseGameKeys()
+            guard !leavingSession else { return }
+            // Only undo a successful in-session rotation on iPhone. Physical rotation,
+            // iPad window changes and a second tap back to the original axis win.
+            if let from = rotationRequestedFrom, from.isLandscape != isLandscape {
+                rotationRequestedFrom = nil
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    returnOrientation = returnOrientation == nil ? from : nil
+                }
+                operationsVisible = false
+            } else {
+                returnOrientation = nil
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIWindow.didResignKeyNotification)) { note in
             if let window = note.object as? UIWindow, window === mapping.controller?.viewIfLoaded?.window {
                 releaseGameKeys()
@@ -306,6 +338,8 @@ struct MobileSessionContainerView: View {
             if let error, !error.isEmpty { showMessage(error, seconds: 5) }
         }
         .onDisappear {
+            restoreOrientation?()
+            restoreOrientation = nil
             releaseGameKeys()
             notices = SessionNotices()
             screenshot = nil
@@ -722,14 +756,22 @@ struct MobileSessionContainerView: View {
     }
 
     private func rotateSession() {
+        guard rotationRequestedFrom == nil else { return }
         guard let scene = mapping.controller?.viewIfLoaded?.window?.windowScene,
-              scene.activationState == .foregroundActive else {
+              scene.activationState == .foregroundActive,
+              scene.effectiveGeometry.interfaceOrientation != .unknown else {
             orientationMessage = "当前窗口无法切换方向。"
             return
         }
-        let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .portrait : .landscape
+        let from = scene.effectiveGeometry.interfaceOrientation
+        rotationRequestedFrom = from
+        let target: UIInterfaceOrientationMask = from.isLandscape ? .portrait : .landscape
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in
-            Task { @MainActor in orientationMessage = "当前窗口无法切换方向。" }
+            Task { @MainActor in
+                guard rotationRequestedFrom == from, !leavingSession else { return }
+                rotationRequestedFrom = nil
+                orientationMessage = "当前窗口无法切换方向。"
+            }
         }
     }
 
@@ -912,7 +954,7 @@ struct MobileSessionContainerView: View {
                     HStack(spacing: 8) {
                         Button(QuietDeskText.text("返回列表"), role: .cancel, action: closeSession)
                             .buttonStyle(SessionStatusButtonStyle(primary: false))
-                        Button(QuietDeskText.text("输入验证码"), action: onEnterIDCode)
+                        Button(QuietDeskText.text("输入验证码")) { leaveSession(onEnterIDCode) }
                             .buttonStyle(SessionStatusButtonStyle(primary: true))
                     }
                 } else {

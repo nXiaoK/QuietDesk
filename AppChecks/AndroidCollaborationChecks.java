@@ -53,6 +53,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
             onMain(this::quickActions);
+            onMain(this::operationsSheet);
             onMain(this::virtualMouse);
             onMain(this::virtualCursor);
             onMain(this::pointerButtons);
@@ -424,6 +425,42 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         float scale = view.getResources().getDisplayMetrics().density;
         MotionEvent event = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
         try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
+    }
+
+    private void operationsSheet() {
+        Context context = getTargetContext();
+        FrameLayout stage = new FrameLayout(context);
+        OperationsSheet sheet = new OperationsSheet(context);
+        stage.addView(sheet);
+        int[] clicks = {0};
+        android.view.View button = new android.view.View(context);
+        button.setOnClickListener(v -> clicks[0]++);
+        sheet.addView(button, new android.widget.LinearLayout.LayoutParams(-1, -1));
+        require(sheet.getVisibility() == android.view.View.GONE, "sheet starts hidden");
+        for (int[] size : new int[][] {{855, 360, 342, 360}, {1400, 740, 390, 740}, {400, 900, 400, 360},
+                {820, 1200, 560, 480}, {280, 240, 280, 240}, {210, 280, 210, 280}}) {
+            boolean landscape = size[0] > size[1];
+            sheet.position(landscape);
+            sheet.show();
+            int width = SessionWidgets.dp(context, size[0]), height = SessionWidgets.dp(context, size[1]);
+            stage.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY));
+            stage.layout(0, 0, width, height);
+            require(Math.abs(sheet.getWidth() - SessionWidgets.dp(context, size[2])) <= 1
+                            && Math.abs(sheet.getHeight() - SessionWidgets.dp(context, size[3])) <= 1
+                            && sheet.getBottom() == height && (landscape ? sheet.getRight() == width
+                            : Math.abs(sheet.getLeft() * 2 + sheet.getWidth() - width) <= 1),
+                    "sheet fits and anchors to the usable desktop");
+            if (android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                require(!sheet.interactive() && sheet.getImportantForAccessibility() ==
+                        android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, "sliding controls stay hidden");
+                mouseSample(sheet, MotionEvent.ACTION_DOWN, 28, 26);
+                mouseSample(sheet, MotionEvent.ACTION_UP, 28, 26);
+                require(clicks[0] == 0, "sliding controls cannot activate");
+            }
+            sheet.hide();
+            require(!sheet.interactive() && sheet.getVisibility() == android.view.View.GONE, "sheet cancels a pending entrance");
+        }
     }
 
     private void quickActions() {

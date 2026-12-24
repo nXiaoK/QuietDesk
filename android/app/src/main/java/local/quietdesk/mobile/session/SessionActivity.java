@@ -349,7 +349,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private OperationsPage operationsPage = OperationsPage.ROOT;
     private ScrollView operationsScroll;
-    private LinearLayout operationsPanel;
+    private OperationsSheet operationsPanel;
     private LinearLayout operationsHeader;
     private View operationsDismissLayer;
     private LinearLayout operationsContent;
@@ -870,14 +870,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void refreshVoicePermissions() {
-        boolean permitted = started && pictureReady && !localWindow() && voiceAllowed("talkToHost");
+        boolean permitted = started && pictureReady && !localWindow() && !operationsVisible && voiceAllowed("talkToHost");
         if (!permitted) sessionAudio.stopTalking();
         talkButton.setVisibility(permitted ? View.VISIBLE : View.GONE);
         if (sessionAudio.isListening() && !voiceAllowed("talkToViewer")) sessionAudio.setListening(false);
     }
 
     private void beginTalk() {
-        if (!started || !hasWindowFocus() || !voiceAllowed("talkToHost")) return;
+        if (!started || !hasWindowFocus() || operationsVisible || !voiceAllowed("talkToHost")) return;
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {android.Manifest.permission.RECORD_AUDIO}, TALK_MIC_REQUEST);
             return;
@@ -946,7 +946,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     : new LinearLayout.LayoutParams(0, -1, 1f));
         }
         dockTools.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
-        if (operationsScroll != null) layoutOperationsPanel();
+        if (operationsPanel != null) operationsPanel.position(landscape);
     }
 
     @Override
@@ -2840,47 +2840,30 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void buildOperationsPanel() {
         operationsDismissLayer = new View(this);
         operationsDismissLayer.setOnTouchListener((view, event) -> {
-            if (event.getActionMasked() == MotionEvent.ACTION_DOWN) closeOperations();
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN && operationsPanel.interactive()) closeOperations();
             return true;
         });
         operationsDismissLayer.setVisibility(View.GONE);
         stageLayout.addView(operationsDismissLayer, new FrameLayout.LayoutParams(-1, -1));
-        operationsPanel = SessionWidgets.column(this);
-        operationsPanel.setBackgroundColor(SessionPalette.PANEL);
-        operationsPanel.setClickable(true);
+        operationsPanel = new OperationsSheet(this);
         operationsHeader = new LinearLayout(this);
         operationsHeader.setGravity(Gravity.CENTER_VERTICAL);
         operationsPanel.addView(operationsHeader, new LinearLayout.LayoutParams(-1, dp(48)));
         operationsContent = SessionWidgets.column(this);
-        operationsContent.setPadding(dp(19), 0, dp(19), dp(14));
+        operationsContent.setPadding(dp(14), dp(8), dp(14), dp(16));
         operationsContent.setClipToPadding(false);
         operationsScroll = new ScrollView(this);
         operationsScroll.setFillViewport(true);
         operationsScroll.addView(operationsContent, new ScrollView.LayoutParams(-1, -2));
         operationsPanel.addView(operationsScroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        operationsPanel.setVisibility(View.GONE);
         stageLayout.addView(operationsPanel);
-        layoutOperationsPanel();
-    }
-
-    private void layoutOperationsPanel() {
-        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        int screenWidth = getResources().getConfiguration().screenWidthDp;
-        int screenHeight = getResources().getConfiguration().screenHeightDp;
-        FrameLayout.LayoutParams lp = landscape
-                ? new FrameLayout.LayoutParams(dp(Math.max(320, Math.min(420, Math.round(screenWidth * .34f)))), -1, Gravity.END)
-                : new FrameLayout.LayoutParams(Math.min(dp(560), getResources().getDisplayMetrics().widthPixels),
-                        dp(Math.max(300, Math.round(screenHeight * .36f))), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        operationsPanel.setLayoutParams(lp);
     }
 
     private void toggleOperations() {
         if (operationsClosing) {
-            operationsPanel.animate().cancel();
             operationsClosing = false;
-            operationsPanel.bringToFront();
-            operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-            operationsPanel.animate().alpha(1f).setDuration(100).start();
+            refreshOperationsPage(true);
+            operationsPanel.show();
         } else if (operationsVisible) {
             closeOperations();
         } else if (connected) {
@@ -2894,10 +2877,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             operationOffsets.clear();
             quickActionColumn = 0;
             operationsDismissLayer.setVisibility(View.VISIBLE);
-            operationsPanel.setVisibility(View.VISIBLE);
-            operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
-            operationsPanel.setAlpha(1f);
             refreshOperationsPage(false);
+            operationsPanel.show();
+            refreshVoicePermissions();
             updateSessionChrome();
         }
     }
@@ -2905,23 +2887,19 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void closeOperations() {
         if (!operationsVisible || operationsClosing) return;
         operationsClosing = true;
-        // Keep the shield above the fading controls so the closing touch cannot reach the desktop.
-        operationsDismissLayer.bringToFront();
-        operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        operationsPanel.animate().cancel();
-        operationsPanel.animate().alpha(0f).setDuration(180).withEndAction(this::finishOperationsClose).start();
+        // Both the sheet and the outside shield keep consuming touches until the last frame.
+        operationsPanel.dismiss(this::finishOperationsClose);
     }
 
     private void finishOperationsClose() {
         if (!operationsVisible) return;
-        operationsPanel.animate().cancel();
+        operationsPanel.hide();
         operationsClosing = false;
         operationsVisible = false;
         operationsPage = OperationsPage.ROOT;
         operationsDismissLayer.setVisibility(View.GONE);
-        operationsPanel.setVisibility(View.GONE);
-        operationsPanel.bringToFront();
         panelStatus = null;
+        refreshVoicePermissions();
         updateSessionChrome();
     }
 
@@ -2984,7 +2962,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void addBlock(View view) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.topMargin = dp(14);
+        lp.topMargin = dp(12);
         operationsContent.addView(view, lp);
     }
 

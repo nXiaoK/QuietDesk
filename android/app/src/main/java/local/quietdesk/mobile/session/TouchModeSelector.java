@@ -69,7 +69,7 @@ final class TouchModeSelector extends LinearLayout {
         float right = getChildAt(0).getRight() * (1 - position) + getChildAt(1).getRight() * position;
         float center = (left + right) / 2;
         float bottom = getHeight() - getPaddingBottom();
-        paint.setColor(SessionPalette.ACCENT);
+        paint.setColor(SessionPalette.SELECTED_FILL);
         canvas.drawRoundRect(left, getPaddingTop(), right, bottom, radius, radius, paint);
         paint.setColor(SessionPalette.LABEL);
         canvas.drawRoundRect(center - dashHalf, bottom - dashGap - dashHeight, center + dashHalf,

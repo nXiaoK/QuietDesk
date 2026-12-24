@@ -480,6 +480,11 @@ public final class AndroidCollaborationChecks extends Instrumentation {
 
     private void sessionValues() {
         Context context = getTargetContext();
+        require(contrast(SessionPalette.CARD_DETAIL, SessionPalette.CARD) >= 4.5
+                && contrast(SessionPalette.LABEL, SessionPalette.SELECTED_FILL) >= 4.5,
+                "small text is legible on both card and selected backgrounds");
+        require(contrast(SessionPalette.MOUSE_FILL, SessionPalette.MOUSE_LINE) >= 4,
+                "wheel arrows and button dividers stand out on the mouse body");
         android.widget.LinearLayout card = SessionWidgets.card(context);
         var row = SessionWidgets.row(context, 0, "Device", "A named desktop with a long window title", false, null);
         SessionWidgets.addRow(card, row);
@@ -500,6 +505,10 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             require(summary.getLineCount() >= 5 && summary.getLayout().getEllipsisCount(summary.getLineCount() - 1) == 0,
                     "the last decoder diagnostic remains readable");
         }
+    }
+
+    private static double contrast(int lighter, int darker) {
+        return (android.graphics.Color.luminance(lighter) + .05) / (android.graphics.Color.luminance(darker) + .05);
     }
 
     private void operationsSheet() {

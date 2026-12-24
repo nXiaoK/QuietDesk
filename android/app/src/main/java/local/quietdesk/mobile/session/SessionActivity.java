@@ -3085,7 +3085,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         labels.addView(name);
-        panelStatus = SessionWidgets.text(this, "", 12, SessionPalette.SECONDARY, false);
+        panelStatus = SessionWidgets.text(this, "", 12, SessionPalette.SEGMENT_IDLE, false);
         panelStatus.setMaxLines(4);
         panelStatus.setEllipsize(TextUtils.TruncateAt.END);
         labels.addView(panelStatus);

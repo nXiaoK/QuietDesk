@@ -1,11 +1,13 @@
 package local.quietdesk.mobile.session;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -105,7 +107,7 @@ final class SessionWidgets {
     }
 
     private static LinearLayout valueLabels(Context context, TextView title, String value) {
-        TextView detail = text(context, value, 14, SessionPalette.SECONDARY, false);
+        TextView detail = text(context, value, 14, SessionPalette.CARD_DETAIL, false);
         boolean multiline = value.contains("\n");
         // Decoder diagnostics contain several lines. Bound remotely supplied names as well.
         detail.setMaxLines(multiline ? 24 : 6);
@@ -155,7 +157,7 @@ final class SessionWidgets {
         LinearLayout textColumn = column(context);
         textColumn.addView(text(context, label, 17, enabled ? SessionPalette.LABEL : SessionPalette.SECONDARY, false));
         if (subtitle != null && !subtitle.isEmpty()) {
-            TextView subView = text(context, subtitle, 12, SessionPalette.SECONDARY, false);
+            TextView subView = text(context, subtitle, 12, SessionPalette.CARD_DETAIL, false);
             LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(-1, -2);
             subParams.topMargin = dp(context, 2);
             textColumn.addView(subView, subParams);
@@ -232,7 +234,7 @@ final class SessionWidgets {
             segment.setGravity(Gravity.CENTER);
             segment.setSelected(i == selected);
             segment.setContentDescription(labels[i]);
-            segment.setBackground(shape(context, i == selected ? SessionPalette.ACCENT : SessionPalette.SEGMENT_TRACK, 8));
+            segment.setBackground(shape(context, i == selected ? SessionPalette.SELECTED_FILL : SessionPalette.SEGMENT_TRACK, 8));
             TextView text = text(context, labels[i], 17, i == selected ? SessionPalette.LABEL : SessionPalette.SEGMENT_IDLE, false);
             int newline = labels[i].indexOf('\n');
             if (newline >= 0) {
@@ -263,7 +265,9 @@ final class SessionWidgets {
         tile.setSelected(selected);
         tile.setFocusable(true);
         tile.setContentDescription(label);
-        tile.setBackground(shape(context, selected ? SessionPalette.ACCENT : SessionPalette.CARD, 12));
+        tile.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40FFFFFF),
+                shape(context, selected ? SessionPalette.SELECTED_FILL : SessionPalette.CARD, 12,
+                        selected ? SessionPalette.CARD_DETAIL : 0), null));
         tile.addView(icon(context, resource, SessionPalette.LABEL),
                 new LinearLayout.LayoutParams(dp(context, 22), dp(context, 22)));
         TextView text = text(context, label, 12, SessionPalette.LABEL, false);

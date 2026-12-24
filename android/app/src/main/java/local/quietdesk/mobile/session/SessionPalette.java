@@ -6,7 +6,9 @@ final class SessionPalette {
     static final int TOOLBAR_ACTIVE = 0xFF1E1E1E;
     static final int PANEL = 0xF5202025;
     static final int CARD = 0xFF5B5B62;
+    static final int CARD_DETAIL = 0xFFDEDFE5;
     static final int ACCENT = 0xFF3A7BFC;
+    static final int SELECTED_FILL = 0xFF2A67E5;
     static final int SEGMENT_TRACK = 0xFF34373E;
     static final int SEGMENT_IDLE = 0xFFCDCDCF;
     static final int LABEL = 0xFFFFFFFF;
@@ -27,7 +29,7 @@ final class SessionPalette {
     static final int PAGE_DOT_OFF = 0xFF7A7A7B;
     static final int LAUNCHER = 0xEB575757;
     static final int MOUSE_FILL = 0xEBDEEAFF;
-    static final int MOUSE_LINE = 0xFF878C91;
+    static final int MOUSE_LINE = 0xFF606B78;
     static final int POINTER_DISC = 0x66444444;
     static final int POINTER_GLYPH = 0x99FFFFFF;
     static final int WHEEL_THUMB = 0xFFBABABA;

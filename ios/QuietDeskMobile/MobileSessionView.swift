@@ -25,6 +25,7 @@ struct MobileSessionContainerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var landscape = false
     @State private var zoomScale: CGFloat = 1
+    @State private var stageStatusSize: CGSize = .zero
     @State private var showVirtualMouse = true
     @State private var virtualMouseExpanded = false
     @State private var showPointerButtons = true
@@ -614,8 +615,10 @@ struct MobileSessionContainerView: View {
                         .padding(8).background(.regularMaterial, in: Capsule()).padding(8)
                         .allowsHitTesting(false)
                 }
-                Spacer(minLength: 0)
+                let leading = statusOverlapsMouse
+                if !leading { Spacer(minLength: 0) }
                 if !operationsVisible { stageStatus }
+                if leading { Spacer(minLength: 0) }
             }
             if let notice = visibleNotice {
                 Group {
@@ -662,6 +665,14 @@ struct MobileSessionContainerView: View {
         }
     }
 
+    // The zoom reset and the mouse close button must never share a hit target.
+    private var statusOverlapsMouse: Bool {
+        guard let tip = mapping.mouseTip, let size = mapping.controller?.viewIfLoaded?.bounds.size else { return false }
+        let origin = MobileMouseGeometry.corner(for: tip, in: size)
+        let close = MobileMouseGeometry.closeCenter(for: origin, in: size)
+        return tip.y < stageStatusSize.height && close.x + 22 > size.width - stageStatusSize.width
+    }
+
     @ViewBuilder
     private var stageStatus: some View {
         if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || session.isResuming || zoomScale > 1.02) {
@@ -675,13 +686,22 @@ struct MobileSessionContainerView: View {
                         .font(.caption).padding(.horizontal, 6).padding(.vertical, 5)
                 }
                 if zoomScale > 1.02 {
-                    Button(String(format: "%.1f× 重置", zoomScale)) { zoomScale = 1 }
-                        .font(.caption.weight(.semibold)).frame(minHeight: 44).padding(.horizontal, 6)
+                    Button { zoomScale = 1 } label: {
+                        Label(String(format: "%.1f×", zoomScale), systemImage: "arrow.counterclockwise")
+                            .font(.caption.weight(.semibold)).monospacedDigit()
+                            .frame(minWidth: 44, minHeight: 44).padding(.horizontal, 10)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(QuietDeskText.text("重置画面缩放"))
+                    .accessibilityValue(String(format: "%.1f×", zoomScale))
+                    .accessibilityIdentifier("resetStageZoom")
                 }
             }
-            .foregroundStyle(MobilePalette.Session.toolbarItem)
-            .background(MobilePalette.Session.pointerDisc, in: RoundedRectangle(cornerRadius: 9))
+            .foregroundStyle(.white)
+            .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
             .padding(8)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { stageStatusSize = $0 }
         }
     }
 

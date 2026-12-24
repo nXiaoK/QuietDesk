@@ -25,6 +25,14 @@ enum MobileStageInputChecks {
         precondition(MobileWheelPosition(CGSize(width: -4, height: -24)).delta == CGSize(width: 0, height: 36))
         precondition(MobileWheelPosition(CGSize(width: 12, height: 24)).delta == CGSize(width: 0, height: -36))
         checkVirtualMouse()
+        let safe = CGRect(x: 0, y: 0, width: 764, height: 420)
+        let canvas = CGRect(x: 0, y: 0, width: 764, height: 432)
+        for point in [CGPoint(x: 6, y: 200), CGPoint(x: 200, y: 6), CGPoint(x: 759, y: 20),
+                      CGPoint(x: 200, y: 420), CGPoint(x: 200, y: 430)] {
+            precondition(!MobileStageInputGate.acceptsTouch(point, in: canvas, safeFrame: safe))
+        }
+        precondition(MobileStageInputGate.acceptsTouch(CGPoint(x: 200, y: 416), in: canvas, safeFrame: safe))
+        precondition(!MobileStageInputGate.acceptsTouch(CGPoint(x: 200, y: 416), in: safe, safeFrame: safe))
         var taps = MobileTouchTapHistory()
         precondition(taps.register(at: .zero, time: 1, button: 0) == 1)
         precondition(taps.register(at: .zero, time: 1.1, button: 0) == 2)

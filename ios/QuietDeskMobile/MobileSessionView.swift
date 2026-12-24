@@ -80,7 +80,10 @@ struct MobileSessionContainerView: View {
 
     private var sessionLayout: some View {
         GeometryReader { geometry in
-            let size = geometry.size
+            let extend = UIDevice.current.userInterfaceIdiom == .phone && landscape &&
+                !compact && keyboardMode == nil && !shortcutsVisible
+            let bottom = extend ? min(geometry.safeAreaInsets.bottom, MobileStageInputGate.bottomGestureMargin) : 0
+            let size = CGSize(width: geometry.size.width, height: geometry.size.height + bottom)
             let aspect = CGFloat(max(1, session.videoWidth)) / CGFloat(max(1, session.videoHeight))
             let rect = compact ? placement.rect(in: size, aspect: aspect) : CGRect(origin: .zero, size: size)
             ZStack(alignment: .topLeading) {
@@ -89,7 +92,7 @@ struct MobileSessionContainerView: View {
                                       disconnect: { disconnectConfirmation = true })
                         .transition(.opacity)
                 }
-                desktop
+                desktop(bottomInset: bottom)
                     .allowsHitTesting(!compact && !resizingWindow)
                     .accessibilityHidden(compact)
                     .overlay {
@@ -119,12 +122,12 @@ struct MobileSessionContainerView: View {
         .tint(MobilePalette.Session.accent)
     }
 
-    private var desktop: some View {
+    private func desktop(bottomInset: CGFloat) -> some View {
         let showToolbar = showsToolbar
         let side = landscape && showToolbar
         let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         return layout {
-            stageWithKeyboard
+            stageWithKeyboard(bottomInset: bottomInset)
             if showToolbar {
                 if side { landscapeToolbar }
                 else { portraitToolbar }
@@ -464,7 +467,7 @@ struct MobileSessionContainerView: View {
         session.releaseAllInputs()
     }
 
-    private var stageWithKeyboard: some View {
+    private func stageWithKeyboard(bottomInset: CGFloat) -> some View {
         let mouseActive = virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil &&
             !gameKeysActive && session.touchMode == .directTouch && session.collaboration.mode == .mouse &&
             session.effectiveCanControl
@@ -530,13 +533,13 @@ struct MobileSessionContainerView: View {
             .overlay(alignment: .top) { stageNotices.opacity(compact ? 0 : 1) }
             .overlay(alignment: .bottomLeading) {
                 if gameKeysActive {
-                    gameKeyControls
+                    gameKeyControls.padding(.bottom, bottomInset)
                 } else if connected && !operationsVisible && !controlsHidden && keyboardMode == nil {
-                    collaborationControls
+                    collaborationControls.padding(.bottom, bottomInset)
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if controlsHidden && !compact { showControlsButton }
+                if controlsHidden && !compact { showControlsButton.padding(.bottom, bottomInset) }
             }
             if let keyboardMode {
                 keyboardPanel(keyboardMode)

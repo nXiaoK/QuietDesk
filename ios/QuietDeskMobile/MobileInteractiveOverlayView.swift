@@ -593,8 +593,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard touch.type == .direct else { return true }
         let safeFrame = view.bounds.inset(by: view.safeAreaInsets)
-        let start = touch.location(in: view)
-        return safeFrame.insetBy(dx: 7, dy: 7).contains(start) && start.y <= safeFrame.maxY - 12
+        return MobileStageInputGate.acceptsTouch(touch.location(in: view), in: view.bounds, safeFrame: safeFrame)
     }
 
     @objc private func handleSingleTap(_ gr: UITapGestureRecognizer) {

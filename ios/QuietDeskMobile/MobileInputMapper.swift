@@ -117,6 +117,15 @@ struct MobileMouseDrag {
 }
 
 struct MobileStageInputGate {
+    static let bottomGestureMargin: CGFloat = 12
+
+    // A full-height phone canvas can extend under the home indicator. Keep
+    // gestures inside the safe area without subtracting the bottom margin twice.
+    static func acceptsTouch(_ point: CGPoint, in bounds: CGRect, safeFrame: CGRect) -> Bool {
+        safeFrame.insetBy(dx: 7, dy: 0).contains(point) && point.y >= safeFrame.minY + 7 &&
+            point.y <= bounds.maxY - bottomGestureMargin
+    }
+
     let focused: Bool
     let blocked: Bool
     let controllable: Bool

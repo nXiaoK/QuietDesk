@@ -41,13 +41,13 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::viewOnly);
             onMain(this::replaceDisplay);
             onMain(this::pen);
-            SystemClock.sleep(130);
+            awaitContacts(1, 2);
             onMain(this::penExit);
             onMain(this::multitouch);
-            SystemClock.sleep(80);
+            awaitContacts(2, 4);
             onMain(this::checkMultitouch);
             onMain(this::quickContacts);
-            SystemClock.sleep(80);
+            awaitContacts(2, 8);
             onMain(this::checkQuickContacts);
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
@@ -79,6 +79,19 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    // Contact boundaries are queued on the UI thread, one per tick. A busy emulator can
+    // take several frames to drain the queue. Keep the exact count and ordering checks below.
+    private void awaitContacts(int lane, int expected) {
+        long deadline = SystemClock.uptimeMillis() + 2000;
+        int[] count = {0};
+        do {
+            onMain(() -> count[0] = (int) updates().stream().filter(update -> update.optInt("lane") == lane).count());
+            if (count[0] >= expected) return;
+            SystemClock.sleep(10);
+        } while (SystemClock.uptimeMillis() < deadline);
+        throw new AssertionError("lane " + lane + " timed out after " + count[0] + " of " + expected + " updates");
     }
 
     private void terminal() {

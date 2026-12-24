@@ -86,6 +86,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     }
 
     func setFloatingAllowed(_ allowed: Bool) { videoView.picture.setAllowed(allowed) }
+    func prepareForDismissal() { videoView.stopPresentationUpdates() }
     private let cursorImageView = UIImageView()
     private let handleCursor = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"))
     private var movingHandle = false

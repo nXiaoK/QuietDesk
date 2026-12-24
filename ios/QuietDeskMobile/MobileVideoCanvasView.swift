@@ -191,11 +191,18 @@ final class MobileSampleBufferUIView: UIView {
         displayLink = link
     }
 
-    func detach() {
+    // Leave only the already displayed image on the layer for the dismissal animation.
+    // Detaching the view still flushes the layer, and reconnects still clear stale frames.
+    func stopPresentationUpdates() {
         displayLink?.invalidate()
         displayLink = nil
+        mailbox = nil
         picture.end()
         invalidateDisplayedGeometry()
+    }
+
+    func detach() {
+        stopPresentationUpdates()
         if #available(iOS 18.0, *) {
             sampleLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         } else {

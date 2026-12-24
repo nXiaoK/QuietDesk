@@ -43,6 +43,7 @@ struct MobileSessionContainerView: View {
     @State private var unattendedPIN = ""
     @State private var orientationMessage: String?
     @State private var disconnectConfirmation = false
+    @State private var exitLayout: (compact: Bool, toolbar: Bool)?
     @State private var restartConfirmation = false
     @State private var shutdownConfirmation = false
     @State private var notices = SessionNotices()
@@ -56,12 +57,14 @@ struct MobileSessionContainerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var connected: Bool { session.phase == .connected && session.hasPresentedDesktop }
-    private var compact: Bool { connected && session.compactViewing }
+    private var leavingSession: Bool { exitLayout != nil }
+    private var compact: Bool { exitLayout?.compact ?? (connected && session.compactViewing) }
     private var controlsHidden: Bool { connected && (immersive || compact) }
+    private var showsToolbar: Bool { exitLayout?.toolbar ?? (connected && !controlsHidden && keyboardMode == nil) }
     private var title: String { session.remoteApplications.selection?.name ?? (session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName) }
 
     private var surfaceBlocked: Bool {
-        !connected || compact || resizingWindow || scenePhase != .active || operationsVisible || applicationSheet || session.remoteApplications.busy || passwordSheet || gameProfileSheet ||
+        leavingSession || !connected || compact || resizingWindow || scenePhase != .active || operationsVisible || applicationSheet || session.remoteApplications.busy || passwordSheet || gameProfileSheet ||
             screenshot != nil || disconnectConfirmation || restartConfirmation || shutdownConfirmation ||
             orientationMessage != nil || session.pendingFileOffer != nil || session.autoUnlockOffered
     }
@@ -113,7 +116,7 @@ struct MobileSessionContainerView: View {
     }
 
     private func desktop(size: CGSize) -> some View {
-        let showToolbar = connected && !controlsHidden && keyboardMode == nil
+        let showToolbar = showsToolbar
         let side = landscape && showToolbar
         let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         return layout {
@@ -146,8 +149,18 @@ struct MobileSessionContainerView: View {
         }
     }
 
+    private func closeSession() {
+        guard !leavingSession else { return }
+        // Keep the same viewport as the cover slides away. Disconnect immediately,
+        // without presenting the transport's final .ended state as a failure.
+        exitLayout = (compact, showsToolbar)
+        mapping.controller?.prepareForDismissal()
+        onClose()
+    }
+
     private var sessionDialogs: some View {
         sessionLayout
+        .allowsHitTesting(!leavingSession)
         .sheet(item: $screenshot) { request in
             MobileSessionFolderPicker { folder in
                 guard screenshot?.id == request.id else { return }
@@ -156,7 +169,7 @@ struct MobileSessionContainerView: View {
             }
         }
         .sheet(isPresented: $applicationSheet, onDismiss: {
-            if session.phase == .connected && session.remoteApplications.needsSelection { onClose() }
+            if session.phase == .connected && session.remoteApplications.needsSelection { closeSession() }
         }) {
             RemoteApplicationPicker(viewer: session.remoteApplications) { applicationSheet = false }
                 .presentationDetents([.large])
@@ -167,9 +180,9 @@ struct MobileSessionContainerView: View {
         }
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
         .sheet(isPresented: $gameProfileSheet) { gameProfileEditor }
-        .confirmationDialog(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation, titleVisibility: .visible) {
-            Button(QuietDeskText.text("断开连接"), role: .destructive, action: onClose)
+        .alert(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation) {
             Button(QuietDeskText.text("取消"), role: .cancel) {}
+            Button(QuietDeskText.text("断开连接"), role: .destructive, action: closeSession)
         } message: {
             Text(QuietDeskText.format("将结束与「%@」的连接。", title))
         }
@@ -230,6 +243,7 @@ struct MobileSessionContainerView: View {
         .onChange(of: connected) { _, isConnected in
             if !isConnected {
                 applicationSheet = false
+                disconnectConfirmation = false
                 operationsVisible = false
                 gameKeysEnabled = false
                 resizingWindow = false
@@ -436,7 +450,7 @@ struct MobileSessionContainerView: View {
                                       expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
                 }
                 if session.remoteApplications.needsSelection { Color.black }
-                connectionStatus
+                if !leavingSession { connectionStatus }
                 if session.remoteApplications.busy {
                     Color.black
                     ProgressView(QuietDeskText.text("正在切换画面…")).tint(.white).foregroundStyle(.white)
@@ -469,7 +483,7 @@ struct MobileSessionContainerView: View {
                            height: landscape ? nil : min(max(0, window.height - 70), max(300, window.height * 0.36)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: landscape ? .trailing : .bottom)
-                    .opacity(operationsClosing ? 0 : 1)
+                    .opacity(operationsClosing || disconnectConfirmation || leavingSession ? 0 : 1)
                     .allowsHitTesting(!operationsClosing)
                     .accessibilityHidden(operationsClosing)
                     .transition(.identity)
@@ -866,7 +880,7 @@ struct MobileSessionContainerView: View {
                 }
                 .buttonStyle(SessionStatusButtonStyle(primary: true))
                 .disabled(unattendedPIN.utf8.count != 6 || !unattendedPIN.utf8.allSatisfy { (48...57).contains($0) })
-                Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
+                Button(QuietDeskText.text("取消连接"), role: .cancel, action: closeSession)
                     .buttonStyle(SessionStatusButtonStyle(primary: false))
             }
         case .connecting(let attempt):
@@ -885,7 +899,7 @@ struct MobileSessionContainerView: View {
                     Button(QuietDeskText.text("校验号一致"), action: session.confirmConnectionComparisonCode)
                         .buttonStyle(SessionStatusButtonStyle(primary: true))
                 }
-                Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
+                Button(QuietDeskText.text("取消连接"), role: .cancel, action: closeSession)
                     .buttonStyle(SessionStatusButtonStyle(primary: false))
             }
         case .reconnecting(let attempt, let secondsRemaining, let reason):
@@ -896,7 +910,7 @@ struct MobileSessionContainerView: View {
             statusCard(QuietDeskText.text("连接已结束"), message: QuietDeskText.text(reason), progress: false) {
                 if session.needsIDCode && session.idAddress != nil {
                     HStack(spacing: 8) {
-                        Button(QuietDeskText.text("返回列表"), role: .cancel, action: onClose)
+                        Button(QuietDeskText.text("返回列表"), role: .cancel, action: closeSession)
                             .buttonStyle(SessionStatusButtonStyle(primary: false))
                         Button(QuietDeskText.text("输入验证码"), action: onEnterIDCode)
                             .buttonStyle(SessionStatusButtonStyle(primary: true))
@@ -923,7 +937,7 @@ struct MobileSessionContainerView: View {
             .background(MobilePalette.Session.panel, in: RoundedRectangle(cornerRadius: 16))
             .padding(.top, 36)
             Spacer(minLength: 0)
-            Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
+            Button(QuietDeskText.text("取消连接"), role: .cancel, action: closeSession)
                 .buttonStyle(SessionStatusButtonStyle(primary: false))
                 .frame(maxWidth: 196).padding(.bottom, 20)
                 .accessibilityIdentifier("mobile.cancelConnection")
@@ -963,7 +977,7 @@ struct MobileSessionContainerView: View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
-            Button(exit, role: .cancel, action: onClose).buttonStyle(SessionStatusButtonStyle(primary: false))
+            Button(exit, role: .cancel, action: closeSession).buttonStyle(SessionStatusButtonStyle(primary: false))
             Button(retry) { session.retryNow() }.buttonStyle(SessionStatusButtonStyle(primary: true))
         }
     }

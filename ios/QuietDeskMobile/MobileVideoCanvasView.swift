@@ -167,7 +167,7 @@ final class MobileSampleBufferUIView: UIView {
     private var provedGeometry = false
     private var displayLink: CADisplayLink?
     private weak var mailbox: LatestMobileFrameMailbox?
-    private let toneMapper = VideoSDRToneMapper()
+    private let toneMapper = VideoSDRToneMapper(preserveDesktopWhite: true)
     private var displayUsesHDR = false
     private var displayConnectionToken: UInt64?
 

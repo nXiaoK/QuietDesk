@@ -79,18 +79,45 @@ private func main10ColorChart() throws -> CVPixelBuffer {
     let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0) / 2
     let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1) / 2
     let ramp: [UInt16] = [16, 256, 510, 700, 900, 990]
+    // Full-range PQ codes for 0, 18, 100, 203, 400 and 1,000 nits.
+    let desktop: [UInt16] = [0, 356, 520, 594, 668, 769]
     for y in 0..<128 {
+        let levels = (32..<52).contains(y) ? desktop : ramp
         for x in 0..<256 {
             let text = y >= 92 && (12..<72).contains(x)
             // Draw an E in a subtitle band with sharp edges.
             let stroke = text && (x < 20 || (y - 92) % 12 < 4)
             let skinPatch = y >= 56 && y < 84 && x >= 128
-            luma[y * lumaStride + x] = (text ? (stroke ? 700 : 32) : ramp[min(x / 42, 5)]) << 6
+            luma[y * lumaStride + x] = (text ? (stroke ? 700 : 32) : levels[min(x / 42, 5)]) << 6
             chroma[y * chromaStride + 2 * x] = (skinPatch ? 445 : 512) << 6
             chroma[y * chromaStride + 2 * x + 1] = (skinPatch ? 610 : 512) << 6
         }
     }
     return image
+}
+
+private func checkMobileDesktopWhite(_ decoded: CVPixelBuffer) throws {
+    guard let sdr = VideoSDRToneMapper(preserveDesktopWhite: true).image(for: decoded) else {
+        throw SampleCheckFailure("Could not tone-map mobile PQ desktop")
+    }
+    CVPixelBufferLockBaseAddress(sdr, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(sdr, .readOnly) }
+    let bgra = CVPixelBufferGetBaseAddress(sdr)!.assumingMemoryBound(to: UInt8.self)
+    let stride = CVPixelBufferGetBytesPerRow(sdr)
+    func rgb(_ x: Int, _ y: Int) -> [Int] {
+        [2, 1, 0].map { Int(bgra[y * stride + x * 4 + $0]) }
+    }
+    let patches = [20, 62, 104, 146, 188, 230].map { rgb($0, 42) }
+    let levels = patches.map { $0[1] }
+    let peak = rgb(230, 20)[1]
+    let warm = rgb(145, 70)
+    print("  Mobile PQ desktop SDR levels: \(levels), peak: \(peak), warm RGB: \(warm)")
+    try require(levels[0] < 8 && (74...94).contains(levels[1]) && (176...196).contains(levels[2]) &&
+                (240...251).contains(levels[3]), "Desktop gray or white level changed: \(levels)")
+    try require(zip(levels, levels.dropFirst()).allSatisfy { $0 < $1 } && levels[5] < peak,
+                "Mobile highlights clipped: \(levels), \(peak)")
+    try require(patches.allSatisfy { $0.max()! - $0.min()! <= 4 } && warm[0] > warm[2] + 15 &&
+                rgb(16, 99)[1] > rgb(29, 99)[1] + 150, "Mobile color balance or text contrast changed")
 }
 
 private func decode(_ packet: VideoPacket, using decoder: VideoDecoder) throws -> CVPixelBuffer {
@@ -222,6 +249,7 @@ private struct VideoSampleChecks {
                         "SDR tone mapping lost shadow, midtone or white levels: \(sdrRamp)")
             try require(skin[0] > skin[2] + 15 && text > shadow + 80,
                         "SDR lost warm patch or subtitle contrast")
+            try checkMobileDesktopWhite(decoded)
             let damaged = VideoPacket(sequence: 2, codec: .hevc, vps: packet.vps, sps: packet.sps,
                                       pps: packet.pps, avcc: Data([0, 0, 0, 1, 0]))
             do {

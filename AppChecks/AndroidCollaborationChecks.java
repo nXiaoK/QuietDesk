@@ -309,7 +309,9 @@ public final class AndroidCollaborationChecks extends Instrumentation {
     }
 
     private void pointerButtons() {
-        Context context = getTargetContext();
+        android.content.res.Configuration portrait = new android.content.res.Configuration();
+        portrait.orientation = android.content.res.Configuration.ORIENTATION_PORTRAIT;
+        Context context = getTargetContext().createConfigurationContext(portrait);
         ArrayList<String> events = new ArrayList<>();
         PointerControlsView pad = new PointerControlsView(context, new PointerControlsView.ButtonActions() {
             public void clickMouseButton(int button) { events.add("click"); }
@@ -319,6 +321,17 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         pad.setMode(true, true);
         require(pad.getChildAt(3).getVisibility() == android.view.View.VISIBLE &&
                 pad.getChildAt(4).getVisibility() == android.view.View.GONE, "only the launcher in touch mode");
+        int height = SessionWidgets.dp(context, 800), picture = SessionWidgets.dp(context, 230);
+        pad.setPictureHeight(picture);
+        pad.measure(android.view.View.MeasureSpec.makeMeasureSpec(SessionWidgets.dp(context, 410), android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(height, android.view.View.MeasureSpec.EXACTLY));
+        pad.layout(0, 0, pad.getMeasuredWidth(), height);
+        int bottom = (height + picture) / 2;
+        require(pad.getChildAt(3).getY() > bottom && pad.getChildAt(4).getTranslationY() > 0,
+                "portrait launcher and wheel use the space below a wide desktop");
+        pad.setPictureHeight(height * 2);
+        require(pad.getChildAt(3).getTranslationY() == 0 && pad.getChildAt(4).getTranslationY() == 0,
+                "zooming beyond the stage restores the normal control positions");
         pad.setMode(false, true);
         android.view.View right = pad.getChildAt(1);
         mouseSample(right, MotionEvent.ACTION_DOWN, 24, 24);

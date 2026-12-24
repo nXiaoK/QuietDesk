@@ -2212,6 +2212,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public void onZoomChanged(float scale) {
+        pointerControls.setPictureHeight(Math.round(cursorView.getHeight() * scale));
         updateZoomReset();
         refreshOperationsPage(true);
     }
@@ -4055,6 +4056,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void updateStageProjection() {
         touchController.onStageLayoutChanged();
+        pointerControls.setPictureHeight(Math.round(cursorView.getHeight() * touchController.getZoomScale()));
     }
 
     @Override public void onVirtualMouseProjection(float[] tip) {

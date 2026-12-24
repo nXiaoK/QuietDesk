@@ -26,6 +26,7 @@ final class PointerControlsView extends FrameLayout {
     private final Disc middle;
     private final ImageView launcher;
     private final Wheel wheel;
+    private int pictureHeight;
 
     PointerControlsView(Context context, ButtonActions buttons, IntConsumer scroll, Runnable expandMouse) {
         super(context);
@@ -65,6 +66,29 @@ final class PointerControlsView extends FrameLayout {
         launcher.setVisibility(direct && showVirtualMouse ? VISIBLE : GONE);
     }
 
+    void setPictureHeight(int height) {
+        if (pictureHeight == height) return;
+        pictureHeight = height;
+        positionSideControls();
+    }
+
+    // Use empty space below a wide desktop before covering its Dock with a local control.
+    private void positionSideControls() {
+        int height = getHeight();
+        boolean portrait = getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT;
+        int pictureBottom = (height + pictureHeight + 1) / 2;
+        int gap = SessionWidgets.dp(getContext(), 12);
+        int center = Math.round(height * .62f);
+        int button = launcher.getLayoutParams().height, track = wheel.getLayoutParams().height;
+        boolean room = portrait && pictureHeight > 0 && height - pictureBottom >= button + 2 * gap;
+        launcher.setTranslationY(room ? Math.max(0, pictureBottom + gap + button / 2 - center) : 0);
+        int reserve = SessionWidgets.dp(getContext(), 72); // Lower mouse buttons and their margin.
+        float shift = room && height - pictureBottom >= track + reserve + 2 * gap
+                ? Math.max(0, pictureBottom + gap + track / 2 - center) : 0;
+        middle.setTranslationY(shift);
+        wheel.setTranslationY(shift);
+    }
+
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
         int size = SessionWidgets.dp(getContext(), 52);
@@ -86,6 +110,7 @@ final class PointerControlsView extends FrameLayout {
         wheelParams.rightMargin = SessionWidgets.dp(getContext(), 1);
         wheelParams.topMargin = center - trackHeight / 2;
         wheel.setLayoutParams(wheelParams);
+        positionSideControls();
         wheel.reset();
     }
 

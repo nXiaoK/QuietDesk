@@ -25,6 +25,7 @@ import org.json.JSONObject;
 public final class AndroidCollaborationChecks extends Instrumentation {
     private final ArrayList<JSONObject> commands = new ArrayList<>();
     private CollaborationSurface surface;
+    private TouchInputController controller;
     private boolean inject;
     private long time;
     private final UUID session = UUID.fromString("14ee94de-9d57-4c4c-a429-19d8b9f21d5e");
@@ -49,6 +50,13 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::quickContacts);
             awaitContacts(2, 8);
             onMain(this::checkQuickContacts);
+            onMain(this::edgeContacts);
+            awaitContacts(2, 12);
+            onMain(this::checkEdgeContacts);
+            awaitContacts(2, 13);
+            onMain(this::releaseEdgeContact);
+            awaitContacts(2, 4);
+            onMain(this::checkEdgePair);
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
@@ -621,7 +629,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         CursorOverlayView cursor = new CursorOverlayView(context);
         stage.layout(0, 0, 1000, 1000);
         cursor.layout(0, 250, 1000, 750);
-        TouchInputController controller = new TouchInputController(context, stage, zoom, cursor, new TouchInputController.Callback() {
+        controller = new TouchInputController(context, stage, zoom, cursor, new TouchInputController.Callback() {
             public long sessionHandle() { return 0; }
             public boolean canInjectControl() { return inject; }
             public long activeModifierFlags() { return 0; }
@@ -739,6 +747,64 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         for (int i = 4; i < 8; i++) {
             require(finger.get(i).optString("action").equals(i % 2 == 0 ? "begin" : "end"), "ordered touch boundaries");
         }
+    }
+
+    private void edgeFinger(int action, float x, float y) {
+        MotionEvent finger = event(action, MotionEvent.TOOL_TYPE_FINGER, 6);
+        try {
+            finger.setLocation(x, y);
+            require(surface.touch(finger), "negotiated edge touch cannot fall through to mouse input");
+        } finally { finger.recycle(); }
+    }
+
+    private void edgeContacts() {
+        controller.setSystemGestures(android.graphics.Insets.of(70, 0, 70, 84));
+        edgeFinger(MotionEvent.ACTION_DOWN, 998, 442);
+        edgeFinger(MotionEvent.ACTION_CANCEL, 997, 442);
+        edgeFinger(MotionEvent.ACTION_DOWN, 4, 440);
+        edgeFinger(MotionEvent.ACTION_MOVE, 128, 448);
+        edgeFinger(MotionEvent.ACTION_UP, 168, 448);
+        edgeFinger(MotionEvent.ACTION_DOWN, 12, 440);
+        edgeFinger(MotionEvent.ACTION_MOVE, 13, 441);
+        edgeFinger(MotionEvent.ACTION_UP, 13, 441);
+        edgeFinger(MotionEvent.ACTION_DOWN, 980, 440);
+        edgeFinger(MotionEvent.ACTION_MOVE, 980, 570);
+        edgeFinger(MotionEvent.ACTION_UP, 980, 570);
+    }
+
+    private void checkEdgeContacts() {
+        List<JSONObject> finger = updates().stream().filter(update -> update.optInt("lane") == 2)
+                .collect(java.util.stream.Collectors.toList());
+        require(finger.size() == 12 && finger.get(8).optJSONArray("points").optJSONObject(0).optInt("x") == 120
+                && finger.get(10).optJSONArray("points").optJSONObject(0).optInt("x") == 9800
+                && "end".equals(finger.get(11).optString("action")),
+                "only the edge tap and parallel drag reach the remote touch surface");
+        edgeFinger(MotionEvent.ACTION_DOWN, 42, 440);
+    }
+
+    private void releaseEdgeContact() {
+        require(lastSurface().optJSONArray("points").optJSONObject(0).optInt("x") == 420,
+                "stationary edge contact reaches the host before release");
+        edgeFinger(MotionEvent.ACTION_CANCEL, 42, 440);
+        require("end".equals(lastSurface().optString("action")), "interrupted edge hold releases the host");
+        commands.clear();
+        edgeFinger(MotionEvent.ACTION_DOWN, 30, 440);
+        surface.pendingDisplay(true);
+        surface.pendingDisplay(false);
+        edgeFinger(MotionEvent.ACTION_UP, 30, 440);
+        edgeFinger(MotionEvent.ACTION_DOWN, 32, 440);
+        touch(MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), MotionEvent.TOOL_TYPE_FINGER, 6, 8);
+        touch(MotionEvent.ACTION_POINTER_UP, MotionEvent.TOOL_TYPE_FINGER, 6, 8);
+        touch(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, 8);
+        controller.setSystemGestures(android.graphics.Insets.NONE);
+    }
+
+    private void checkEdgePair() {
+        var pair = updates();
+        require(pair.size() == 4 && pair.get(0).optJSONArray("points").optJSONObject(0).optInt("x") == 320
+                && pair.get(1).optJSONArray("points").length() == 2
+                && pair.get(2).optJSONArray("points").optJSONObject(0).optInt("id") == 1
+                && "end".equals(pair.get(3).optString("action")), "retired edge touch cancelled, second finger keeps its ID");
     }
 
     private void inputRoutes() {

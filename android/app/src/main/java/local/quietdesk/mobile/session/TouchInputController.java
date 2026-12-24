@@ -371,6 +371,21 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
 
     void setSystemGestures(Insets insets) { systemGestures = insets; }
 
+    enum EdgeMotion { PENDING, SYSTEM, REMOTE }
+
+    EdgeMotion edgeMotion(float x, float y, float dx, float dy) {
+        if (systemGestures.equals(Insets.NONE)) return EdgeMotion.REMOTE;
+        View window = stageView.getRootView();
+        stageView.getLocationInWindow(stageOrigin);
+        x += stageOrigin[0];
+        y += stageOrigin[1];
+        int width = window.getWidth(), height = window.getHeight();
+        if (x >= systemGestures.left && x < width - systemGestures.right
+                && y >= systemGestures.top && y < height - systemGestures.bottom) return EdgeMotion.REMOTE;
+        if (Math.hypot(dx, dy) < touchSlop) return EdgeMotion.PENDING;
+        return systemSwipe(systemGestures, width, height, x, y, dx, dy) ? EdgeMotion.SYSTEM : EdgeMotion.REMOTE;
+    }
+
     // Gesture insets are window-relative. A cutout, dock or keyboard may already sit between
     // the stage and the physical edge. Only an inward swipe competes with system navigation.
     static boolean systemSwipe(Insets edges, int width, int height, float x, float y, float dx, float dy) {
@@ -386,15 +401,10 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         if (!moved && !longPressDragging) {
             if (Math.hypot(x - downX, y - downY) < touchSlop) return;
             if (mouseButtonsMask == 0 && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER
-                    && !systemGestures.equals(Insets.NONE)) {
-                View window = stageView.getRootView();
-                stageView.getLocationInWindow(stageOrigin);
-                if (systemSwipe(systemGestures, window.getWidth(), window.getHeight(),
-                        downX + stageOrigin[0], downY + stageOrigin[1], x - downX, y - downY)) {
-                    cancelTapRecognition();
-                    suppressSingleFinger = true;
-                    return;
-                }
+                    && edgeMotion(downX, downY, x - downX, y - downY) == EdgeMotion.SYSTEM) {
+                cancelTapRecognition();
+                suppressSingleFinger = true;
+                return;
             }
         }
         moved = true;

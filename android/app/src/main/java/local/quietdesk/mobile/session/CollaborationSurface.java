@@ -8,6 +8,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -31,6 +32,8 @@ final class CollaborationSurface extends View {
     private final HashMap<Integer, Integer> contactIds = new HashMap<>();
     private final ArrayDeque<ContactUpdate> transitions = new ArrayDeque<>();
     private final Runnable transmit = this::transmitContacts;
+    private final Runnable startEdgeContact = this::acceptEdgeDown;
+    private MotionEvent edgeDown;
 
     private JSONObject capabilities;
     private JSONObject permissions;
@@ -212,9 +215,32 @@ final class CollaborationSurface extends View {
             ownsGesture = true;
             // A negotiated gesture in a letterbox or on a retiring frame cannot become a mouse click.
             if (activeCanvas() == 0 || point(event, 0, 0, false, false) == null) lane = -1;
+            // Native touch sends a begin packet immediately. Only a finger in the system gesture
+            // inset must first resolve to a tap, hold, parallel drag or multi-finger gesture.
+            if (lane == TOUCH && input.edgeMotion(event.getX(), event.getY(), 0, 0) == TouchInputController.EdgeMotion.PENDING) {
+                edgeDown = MotionEvent.obtainNoHistory(event);
+                handler.postAtTime(startEdgeContact, event.getDownTime() + ViewConfiguration.getTapTimeout());
+                return true;
+            }
         }
         if (!ownsGesture) return false;
-        if (lane >= 0 && action != MotionEvent.ACTION_CANCEL) {
+        if (edgeDown != null) {
+            float x = edgeDown.getX(), y = edgeDown.getY();
+            var motion = input.edgeMotion(x, y, event.getX() - x, event.getY() - y);
+            if (action == MotionEvent.ACTION_CANCEL || (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)
+                    && motion == TouchInputController.EdgeMotion.SYSTEM) {
+                resetGesture();
+            } else if (action == MotionEvent.ACTION_MOVE && motion == TouchInputController.EdgeMotion.PENDING) {
+                return true;
+            } else {
+                acceptEdgeDown();
+            }
+        }
+        if (lane < 0) {
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) ownsGesture = false;
+            return true;
+        }
+        if (action != MotionEvent.ACTION_CANCEL) {
             if (lane == ANNOTATION) annotate(event);
             else if (action != MotionEvent.ACTION_UP) updateContacts(event);
         }
@@ -246,7 +272,28 @@ final class CollaborationSurface extends View {
         resetGesture();
     }
 
+    private void acceptEdgeDown() {
+        MotionEvent down = edgeDown;
+        if (down == null) return;
+        handler.removeCallbacks(startEdgeContact);
+        edgeDown = null;
+        try {
+            if (canInject.getAsBoolean() && activeCanvas() != 0 && capability("touch") && allowed("touch")) {
+                updateContacts(down);
+            } else {
+                resetGesture();
+            }
+        } finally {
+            down.recycle();
+        }
+    }
+
     private void resetGesture() {
+        if (edgeDown != null) {
+            handler.removeCallbacks(startEdgeContact);
+            edgeDown.recycle();
+            edgeDown = null;
+        }
         contacts = null;
         lane = -1;
         nextContactId = 0;

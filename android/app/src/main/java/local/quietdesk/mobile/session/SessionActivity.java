@@ -238,6 +238,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private PointerControlsView pointerControls;
     private VirtualMouseView virtualMouse;
     private TextView draggingLabel;
+    private Button zoomReset;
     private ImageView restoreToolsBtn;
     private LinearLayout operationsBtn;
     private LinearLayout keyboardBtn;
@@ -1224,6 +1225,25 @@ public final class SessionActivity extends Activity implements TouchInputControl
         badgeParams.gravity = Gravity.END;
         stack.addView(recordingBadge, badgeParams);
         recordingBadge.setVisibility(View.GONE);
+        zoomReset = new Button(this);
+        zoomReset.setAllCaps(false);
+        zoomReset.setSingleLine();
+        zoomReset.setTextColor(SessionPalette.LABEL);
+        zoomReset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        zoomReset.setContentDescription(getString(R.string.reset_zoom));
+        zoomReset.setCompoundDrawablesWithIntrinsicBounds(R.drawable.qd_session_reset_zoom, 0, 0, 0);
+        zoomReset.setCompoundDrawablePadding(dp(6));
+        zoomReset.setPadding(dp(12), 0, dp(12), 0);
+        zoomReset.setMinimumHeight(dp(48));
+        zoomReset.setMinWidth(0);
+        zoomReset.setBackground(new RippleDrawable(ColorStateList.valueOf(0x55FFFFFF),
+                SessionWidgets.shape(this, 0xD9111319, 12, 0x55FFFFFF), null));
+        zoomReset.setOnClickListener(v -> resetStageZoom());
+        zoomReset.setVisibility(View.GONE);
+        LinearLayout.LayoutParams zoomParams = new LinearLayout.LayoutParams(-2, -2);
+        zoomParams.gravity = Gravity.RIGHT;
+        stack.addView(zoomReset, zoomParams);
+        zoomReset.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> positionZoomReset());
         notices = new SessionNotices(this);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
         params.gravity = Gravity.CENTER_HORIZONTAL;
@@ -1234,6 +1254,39 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void updateNotices() {
         if (notices != null) notices.state(started && connected && pictureReady && !localWindow(), operationsVisible,
                 connected && effectPrivacy, connected && cellularPath);
+    }
+
+    private void resetStageZoom() {
+        virtualMouse.cancel();
+        pointerControls.cancel();
+        touchController.cancelInteractions();
+        collaboration.cancelGesture();
+        touchController.resetZoom();
+    }
+
+    private void updateZoomReset() {
+        float scale = touchController.getZoomScale();
+        boolean visible = scale > 1.02f && connected && pictureReady && !localWindow() && hudExpanded
+                && !operationsVisible && !keyboardPanelVisible && !gameKeysEnabled && !collaboration.isDrawing()
+                && draggingLabel.getVisibility() != View.VISIBLE;
+        zoomReset.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (!visible) return;
+        String label = String.format(Locale.getDefault(), scale < 1.05f ? "%.2f×" : "%.1f×", scale);
+        if (!TextUtils.equals(label, zoomReset.getText())) {
+            zoomReset.setText(label);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) zoomReset.setStateDescription(label);
+        }
+        positionZoomReset();
+    }
+
+    private void positionZoomReset() {
+        if (zoomReset == null || zoomReset.getVisibility() != View.VISIBLE) return;
+        View stack = (View) zoomReset.getParent();
+        float bottom = stack.getY() + zoomReset.getBottom();
+        float tipY = virtualMouse.getY() + dp(VirtualMouseGeometry.WHEEL_SPACE - VirtualMouseGeometry.GAP_Y);
+        boolean overlap = virtualMouse.getVisibility() == View.VISIBLE && tipY < bottom + dp(8)
+                && virtualMouse.getX() + virtualMouse.getWidth() > stack.getX() + zoomReset.getLeft() - dp(8);
+        zoomReset.setTranslationX(overlap ? -zoomReset.getLeft() : 0);
     }
 
     private void showTransientMessage(String text, int color, long duration) {
@@ -1333,6 +1386,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         overviewBtn.setVisibility(control && supportsDesktopActions && !remoteApps.scoped() ? View.VISIBLE : View.GONE);
         showDesktopBtn.setVisibility(control && supportsShowDesktop ? View.VISIBLE : View.GONE);
         updateMouseControls();
+        updateZoomReset();
         syncGameKeys();
     }
 
@@ -2093,12 +2147,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public void onZoomChanged(float scale) {
+        updateZoomReset();
         refreshOperationsPage(true);
     }
 
     @Override
     public void onDragChanged(boolean dragging) {
         draggingLabel.setVisibility(dragging ? View.VISIBLE : View.GONE);
+        updateZoomReset();
     }
 
     // MARK: - Lifecycle & Event Polling
@@ -3361,7 +3417,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             card.addView(buttons);
         }
         if (touchController.getZoomScale() > 1.02f) SessionWidgets.addRow(card,
-                SessionWidgets.row(this, 0, "重置画面缩放", null, false, touchController::resetZoom));
+                SessionWidgets.row(this, 0, getString(R.string.reset_zoom), null, false, this::resetStageZoom));
         if (card.getChildCount() > 0) addBlock(card);
     }
 
@@ -3960,6 +4016,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override public void onVirtualMouseProjection(float[] tip) {
         virtualMouse.project(tip);
+        positionZoomReset();
     }
 
     private void showOverlay(String title, String message, String retryLabel,

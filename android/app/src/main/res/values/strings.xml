@@ -24,6 +24,7 @@
     <string name="panel_mouse_buttons">显示鼠标按键</string>
     <string name="panel_rotate">旋转屏幕</string>
     <string name="panel_fullscreen">全屏</string>
+    <string name="reset_zoom">重置画面缩放</string>
     <string name="panel_display">显示</string>
     <string name="panel_security">安全</string>
     <string name="panel_more">更多</string>

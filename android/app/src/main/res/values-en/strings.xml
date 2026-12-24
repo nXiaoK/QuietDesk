@@ -24,6 +24,7 @@
     <string name="panel_mouse_buttons">Mouse buttons</string>
     <string name="panel_rotate">Rotate</string>
     <string name="panel_fullscreen">Full screen</string>
+    <string name="reset_zoom">Reset zoom</string>
     <string name="panel_display">Display</string>
     <string name="panel_security">Security</string>
     <string name="panel_more">More</string>

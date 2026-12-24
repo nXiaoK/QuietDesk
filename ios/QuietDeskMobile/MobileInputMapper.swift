@@ -182,17 +182,17 @@ struct MobileTouchPointerGate {
 }
 
 struct MobileTouchTapHistory {
-    private var last: (position: CGPoint, time: TimeInterval, count: Int)?
+    private var last: (position: CGPoint, time: TimeInterval, button: Int, count: Int)?
 
     mutating func reset() { last = nil }
 
-    mutating func register(at location: CGPoint, time: TimeInterval) -> Int {
+    mutating func register(at location: CGPoint, time: TimeInterval, button: Int = 0) -> Int {
         var count = 1
-        if let last, (0...0.28).contains(time - last.time),
+        if let last, last.button == button, (0...0.28).contains(time - last.time),
            hypot(location.x - last.position.x, location.y - last.position.y) <= 12 {
             count = min(3, last.count + 1)
         }
-        last = (location, time, count)
+        last = (location, time, button, count)
         return count
     }
 }

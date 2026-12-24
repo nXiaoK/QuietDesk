@@ -104,11 +104,12 @@ private struct MobileVirtualMouse: View {
     @State private var motion: MobileMouseDrag?
     @State private var edgeTask: Task<Void, Never>?
     @State private var touchingHandle = false
-    @State private var handleMoved = false
+    @State private var dragged = false
+    @State private var taps = MobileTouchTapHistory()
     @State private var interrupted = false
     @State private var wheelStartY: CGFloat = 0
     @State private var movingBody = false
-    @State private var button: Int?
+    @State private var button: (side: Int, clicks: Int)?
     @State private var wheelPressed = false
     @State private var wheel = MobileWheelPosition()
     @State private var leftTapRegion = false
@@ -159,7 +160,11 @@ private struct MobileVirtualMouse: View {
         .onChange(of: size) { _, _ in interrupt() }
         .onChange(of: blocked) { _, blocked in if blocked { interrupt() } }
         .onChange(of: touching) { _, active in
-            if !active { release(); interrupted = false }
+            if !active {
+                if motion != nil { taps.reset() }
+                release()
+                interrupted = false
+            }
         }
         .onDisappear { release() }
     }
@@ -183,7 +188,7 @@ private struct MobileVirtualMouse: View {
             if let button {
                 var highlight = context
                 highlight.clip(to: shape)
-                highlight.fill(Path(CGRect(x: button == 0 ? 0 : width / 2, y: 0,
+                highlight.fill(Path(CGRect(x: button.side == 0 ? 0 : width / 2, y: 0,
                                            width: width / 2, height: height * 0.56)),
                                with: .color(MobilePalette.Session.accent.opacity(0.52)))
             }
@@ -255,6 +260,7 @@ private struct MobileVirtualMouse: View {
                     let x = value.startLocation.x - corner.x
                     let y = value.startLocation.y - corner.y
                     if abs(x - width / 2) < 16 && y < 43 {
+                        taps.reset()
                         wheelStartY = y
                         wheelPressed = true
                     } else if abs(x - width / 2) < 13 && abs(y - height * 0.56) < 12 {
@@ -262,9 +268,11 @@ private struct MobileVirtualMouse: View {
                         mapping.controller?.setMovingHandle(true)
                     } else if y < height * 0.56 {
                         let side = x < width / 2 ? 0 : 1
-                        button = side
-                        session.setMouseDown(true, button: side)
+                        let clicks = registerClick(side)
+                        button = (side, clicks)
+                        session.setMouseDown(true, button: side, clicks: clicks)
                     } else {
+                        taps.reset()
                         movingBody = true
                     }
                     return
@@ -282,9 +290,11 @@ private struct MobileVirtualMouse: View {
                     if next.delta != .zero && wheelTask == nil { beginWheel() }
                     return
                 }
-                if touchingHandle {
-                    guard handleMoved || hypot(value.translation.width, value.translation.height) > 5 else { return }
-                    handleMoved = true
+                if !dragged && (touchingHandle || button != nil) {
+                    // Finger jitter while pressing a button must not turn a click into a drag.
+                    guard hypot(value.translation.width, value.translation.height) > 5 else { return }
+                    dragged = true
+                    taps.reset()
                 }
                 if let delta = motion?.advance(to: value.translation, tip: tip, in: size) {
                     mapping.move(by: delta, dragging: button != nil)
@@ -296,15 +306,22 @@ private struct MobileVirtualMouse: View {
                 let isTap = hypot(value.translation.width, value.translation.height) <= 5
                 if wheelPressed && !leftTapRegion && isTap {
                     session.sendScroll(deltaX: 0, deltaY: wheelStartY < 22 ? 48 : -48)
-                } else if touchingHandle && !handleMoved && isTap {
-                    session.click(button: 2)
+                } else if touchingHandle && !dragged && isTap {
+                    session.click(button: 2, clicks: registerClick(2))
                 } else if !wheelPressed, !isTap, let tip = mapping.controller?.mouseTip,
                           let delta = motion?.advance(to: value.translation, tip: tip, in: size) {
+                    taps.reset()
                     mapping.move(by: delta, dragging: button != nil)
                 }
                 if let point = mapping.controller?.restingMouseTip { savePosition(point) }
                 release()
             }
+    }
+
+    private func registerClick(_ side: Int) -> Int {
+        let location = CGPoint(x: session.localCursorX * Double(session.videoWidth),
+                               y: session.localCursorY * Double(session.videoHeight))
+        return taps.register(at: location, time: CACurrentMediaTime(), button: side)
     }
 
     private func updateEdgeMotion() {
@@ -349,6 +366,7 @@ private struct MobileVirtualMouse: View {
 
     private func interrupt() {
         interrupted = touching
+        taps.reset()
         release()
     }
 
@@ -357,13 +375,15 @@ private struct MobileVirtualMouse: View {
         edgeTask = nil
         wheelTask?.cancel()
         wheelTask = nil
-        if let button, session.drivingVirtualMouse { session.setMouseDown(false, button: button) }
+        if let button, session.drivingVirtualMouse {
+            session.setMouseDown(false, button: button.side, clicks: button.clicks)
+        }
         button = nil
         motion = nil
         session.drivingVirtualMouse = false
         if touchingHandle { mapping.controller?.setMovingHandle(false) }
         touchingHandle = false
-        handleMoved = false
+        dragged = false
         movingBody = false
         wheelPressed = false
         wheel = MobileWheelPosition()

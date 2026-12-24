@@ -332,6 +332,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean hudExpanded = true;
     private boolean operationsVisible;
     private boolean operationsClosing;
+    private int rotationTarget = Configuration.ORIENTATION_UNDEFINED;
+    private int previousOrientationRequest;
     private final java.util.EnumMap<OperationsPage, Integer> operationOffsets = new java.util.EnumMap<>(OperationsPage.class);
     private int quickActionColumn;
     private int panelRevision;
@@ -964,6 +966,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             if (canInjectControl()) sendCommandJson("{\"op\":\"releaseInput\"}");
             touchController.releasePointerCaptureIfHeld();
             applySessionOrientation(configuration);
+            if (rotationTarget != Configuration.ORIENTATION_UNDEFINED && configuration.orientation == rotationTarget) {
+                finishOperationsClose();
+            }
             buildComputerKeys(functionPage);
             if (expandedVirtualMouse) virtualMouse.post(this::updateStageProjection);
             if (!isInPictureInPictureMode()) enterImmersiveFullscreen();
@@ -971,18 +976,38 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void rotateSession() {
-        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        if (isInMultiWindowMode()) {
-            showTransientMessage("当前窗口无法切换方向。", SessionPalette.LABEL, 2500);
+        if (rotationTarget != Configuration.ORIENTATION_UNDEFINED || isFinishing()) return;
+        int orientation = getResources().getConfiguration().orientation;
+        if (isInMultiWindowMode() || orientation == Configuration.ORIENTATION_UNDEFINED) {
+            showTransientMessage(getString(R.string.panel_rotation_unavailable), SessionPalette.LABEL, 2500);
             return;
         }
+        boolean landscape = orientation == Configuration.ORIENTATION_LANDSCAPE;
+        rotationTarget = landscape ? Configuration.ORIENTATION_PORTRAIT : Configuration.ORIENTATION_LANDSCAPE;
+        previousOrientationRequest = getRequestedOrientation();
+        // The system can silently ignore an orientation request, especially on large displays.
+        uiHandler.postDelayed(rotationTimeout, 2000);
         try {
             setRequestedOrientation(landscape
                     ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         } catch (IllegalStateException | SecurityException ignored) {
-            showTransientMessage("当前窗口无法切换方向。", SessionPalette.LABEL, 2500);
+            rotationTimeout.run();
         }
+    }
+
+    private final Runnable rotationTimeout = () -> {
+        if (rotationTarget == Configuration.ORIENTATION_UNDEFINED || isFinishing()) return;
+        clearRotationRequest();
+        try {
+            if (getRequestedOrientation() != previousOrientationRequest) setRequestedOrientation(previousOrientationRequest);
+        } catch (IllegalStateException | SecurityException ignored) {}
+        showTransientMessage(getString(R.string.panel_rotation_unavailable), SessionPalette.LABEL, 2500);
+    };
+
+    private void clearRotationRequest() {
+        uiHandler.removeCallbacks(rotationTimeout);
+        rotationTarget = Configuration.ORIENTATION_UNDEFINED;
     }
 
     private void buildMouseControls() {
@@ -2893,6 +2918,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void finishOperationsClose() {
         if (!operationsVisible) return;
+        clearRotationRequest();
         operationsPanel.hide();
         operationsClosing = false;
         operationsVisible = false;

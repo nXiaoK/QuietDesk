@@ -23,6 +23,7 @@
     <string name="panel_virtual_mouse">Virtual mouse</string>
     <string name="panel_mouse_buttons">Mouse buttons</string>
     <string name="panel_rotate">Rotate</string>
+    <string name="panel_rotation_unavailable">This window cannot rotate.</string>
     <string name="panel_exit">End session</string>
     <string name="panel_audio">Audio</string>
     <string name="panel_compact">Mini view</string>

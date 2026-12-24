@@ -971,16 +971,34 @@ public final class SessionActivity extends Activity implements TouchInputControl
         dockBox.setLayoutParams(landscape
                 ? new LinearLayout.LayoutParams(dp(largeText ? 126 : 68), -1)
                 : new LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT));
-        dockTools.setMinimumHeight(landscape ? 0 : dp(largeText ? 80 : 54));
-        dockTools.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        dockTools.removeAllViews();
         LinearLayout[] orderedTools = landscape
                 ? new LinearLayout[] {operationsBtn, keyboardBtn, showDesktopBtn, overviewBtn}
                 : new LinearLayout[] {overviewBtn, showDesktopBtn, keyboardBtn, operationsBtn};
+        boolean stacked = false;
+        int column = dp(Math.min(560, configuration.screenWidthDp)) / orderedTools.length;
         for (LinearLayout tool : orderedTools) {
-            dockTools.addView(tool, landscape
+            if (tool.getParent() instanceof LinearLayout row) row.removeView(tool);
+            if (!landscape && largeText) {
+                TextView label = (TextView) tool.getChildAt(1);
+                stacked |= label.getPaint().measureText(label.getText().toString()) + dp(8) > column;
+            }
+        }
+        dockTools.removeAllViews();
+        dockTools.setMinimumHeight(landscape || stacked ? 0 : dp(largeText ? 80 : 54));
+        dockTools.setOrientation(landscape || stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        LinearLayout row = dockTools;
+        for (int i = 0; i < orderedTools.length; i++) {
+            if (stacked && i % 2 == 0) {
+                // The upper row collapses when neither host desktop action is available.
+                row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                dockTools.addView(row, new LinearLayout.LayoutParams(-1, -2));
+            }
+            LinearLayout tool = orderedTools[i];
+            tool.setMinimumHeight(stacked ? dp(60) : 0);
+            row.addView(tool, landscape
                     ? new LinearLayout.LayoutParams(-1, 0, 1f)
-                    : new LinearLayout.LayoutParams(0, -1, 1f));
+                    : new LinearLayout.LayoutParams(0, stacked ? -2 : -1, 1f));
         }
         dockTools.setLayoutParams(new LinearLayout.LayoutParams(-1, -1));
         if (operationsPanel != null) operationsPanel.position(landscape);
@@ -2931,7 +2949,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         operationsPanel = new OperationsSheet(this);
         operationsHeader = new LinearLayout(this);
         operationsHeader.setGravity(Gravity.CENTER_VERTICAL);
-        operationsPanel.addView(operationsHeader, new LinearLayout.LayoutParams(-1, dp(48)));
+        operationsPanel.addView(operationsHeader, new LinearLayout.LayoutParams(-1, -2));
         operationsContent = SessionWidgets.column(this);
         operationsContent.setPadding(dp(14), dp(8), dp(14), dp(16));
         operationsContent.setClipToPadding(false);
@@ -3020,13 +3038,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
         } else {
             operationsHeader.setVisibility(View.VISIBLE);
             TextView back = SessionWidgets.text(this, "‹", 32, SessionPalette.LABEL, false);
+            back.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 32);
             back.setGravity(Gravity.CENTER);
             back.setContentDescription(getString(R.string.return_action));
             back.setOnClickListener(v -> backOperationsPage());
             operationsHeader.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
             TextView title = SessionWidgets.text(this, getString(operationsPage.title), 18, SessionPalette.LABEL, false);
             title.setGravity(Gravity.CENTER);
-            operationsHeader.addView(title, new LinearLayout.LayoutParams(0, dp(48), 1));
+            title.setPadding(0, dp(6), 0, dp(6));
+            title.setAccessibilityHeading(true);
+            operationsHeader.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
             operationsHeader.addView(new View(this), new LinearLayout.LayoutParams(dp(48), dp(48)));
             switch (operationsPage) {
                 case DISPLAY -> buildDisplayPage();

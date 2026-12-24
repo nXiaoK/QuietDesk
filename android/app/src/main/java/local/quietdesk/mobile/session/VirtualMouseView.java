@@ -13,6 +13,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
+import local.quietdesk.mobile.R;
 
 final class VirtualMouseView extends View {
     interface Actions {
@@ -49,7 +50,16 @@ final class VirtualMouseView extends View {
                 return root;
             }
             if (id < 1 || id > 8) return null;
-            String[] labels = {"", "虚拟鼠标左键", "虚拟鼠标右键", "虚拟鼠标中键", "滚轮向上", "滚轮向下", "收起虚拟鼠标", "滚轮向左", "滚轮向右"};
+            int label = switch (id) {
+                case 1 -> R.string.session_mouse_left;
+                case 2 -> R.string.session_mouse_right;
+                case 3 -> R.string.session_mouse_middle;
+                case 4 -> R.string.session_scroll_up;
+                case 5 -> R.string.session_scroll_down;
+                case 7 -> R.string.session_scroll_left;
+                case 8 -> R.string.session_scroll_right;
+                default -> R.string.session_mouse_close;
+            };
             int w = bodyWidth(), top = dp(VirtualMouseGeometry.WHEEL_SPACE), h = getHeight() - top;
             Rect rect = switch (id) {
                 case 1 -> new Rect(0, top, w / 2, top + Math.round(h * .56f));
@@ -66,7 +76,8 @@ final class VirtualMouseView extends View {
             node.setParent(VirtualMouseView.this);
             node.setPackageName(getContext().getPackageName());
             node.setClassName("android.widget.Button");
-            node.setContentDescription(labels[id]);
+            String description = getContext().getString(label);
+            node.setContentDescription(id <= 3 ? getContext().getString(R.string.session_virtual_button, description) : description);
             node.setBoundsInParent(rect);
             int[] location = new int[2];
             getLocationOnScreen(location);
@@ -128,7 +139,7 @@ final class VirtualMouseView extends View {
     VirtualMouseView(Context context, Actions actions) {
         super(context);
         this.actions = actions;
-        setContentDescription("虚拟鼠标");
+        setContentDescription(context.getString(R.string.panel_virtual_mouse));
         setFocusable(true);
     }
 

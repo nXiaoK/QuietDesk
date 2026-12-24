@@ -325,7 +325,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private Runnable exitLockTimeout;
     private String exitLockRequest;
     private String remoteClipboardKind = "";
-    private final SessionMediaRoute mediaRoute = new SessionMediaRoute();
+    private final SessionMediaRoute mediaRoute = new SessionMediaRoute(this);
     private ConnectivityManager.NetworkCallback networkCallback;
     private String activeNetworkKey = "";
     private final List<DisplayItem> remoteDisplays = new ArrayList<>();
@@ -710,17 +710,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
         input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
         input.setText(String.join(" ", gameProfile()));
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("游戏触屏键位")
-                .setMessage("预览与导入（物理键位置）\n前进 左移 后退 右移 左转 右转\n可用 A–Z、0–9、UP、LEFT、DOWN、RIGHT、SPACE")
+                .setTitle(R.string.panel_game)
+                .setMessage(R.string.session_game_help)
                 .setView(input)
-                .setNegativeButton("取消", null)
-                .setNeutralButton("恢复默认", (d, w) -> saveGameProfile(null))
-                .setPositiveButton("导入", null)
+                .setNegativeButton(R.string.cancel, null)
+                .setNeutralButton(R.string.session_game_default, (d, w) -> saveGameProfile(null))
+                .setPositiveButton(R.string.session_game_import, null)
                 .create();
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             String[] keys = GameTouchKeys.parse(input.getText().toString());
             if (keys == null) {
-                input.setError("请输入 6 个不同的键，以空格分隔");
+                input.setError(getString(R.string.session_game_invalid));
                 return;
             }
             saveGameProfile(String.join(" ", keys));
@@ -3588,26 +3588,31 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 .setMessage(message).setPositiveButton("关闭", null).show();
     }
 
+    private void connectionDetail(LinearLayout card, int label, String value) {
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(label), value, false, null));
+    }
+
     private void buildConnectionPage() {
         LinearLayout card = SessionWidgets.card(this);
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(R.string.devices), currentHostName(), false, null));
+        connectionDetail(card, R.string.session_device, currentHostName());
         if (supportsSystemSummary && sessionPermissions != null) {
             boolean allowed = allows("systemSummary");
-            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端系统摘要", allowed ? null : "等待对方许可",
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(R.string.session_system_summary),
+                    allowed ? null : getString(R.string.session_awaiting_permission),
                     allowed, allowed ? () -> sendCommandJson("{\"op\":\"systemSummary\"}") : null));
         }
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "状态", "已连接", false, null));
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "本机型号", Build.MODEL + " · Android " + Build.VERSION.RELEASE, false, null));
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));
-        if (!rttLabel().isEmpty()) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "控制往返延迟", rttLabel(), false, null));
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "画面用量", "仅统计收到的编码画面，不含音频、文件与网络开销", false, null));
+        connectionDetail(card, R.string.session_status, getString(R.string.session_connected));
+        connectionDetail(card, R.string.session_local_model, Build.MODEL + " · Android " + Build.VERSION.RELEASE);
+        connectionDetail(card, R.string.session_route, liveRouteLabel());
+        if (!rttLabel().isEmpty()) connectionDetail(card, R.string.session_rtt, rttLabel());
+        connectionDetail(card, R.string.session_usage, getString(R.string.session_usage_hint));
         String video = videoWidth + " × " + videoHeight;
         if (pictureReady && decoder != null && decoder.currentCodec() >= 0) video += switch (decoder.currentCodec()) { case 2 -> " · AV1"; case 1 -> " · HEVC"; default -> " · H.264"; };
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "视频尺寸", video, false, null));
-        if (mediaCommitted) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "媒体流", "已就绪", false, null));
-        if (decoder != null) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "解码", decoder.diagnosticSummary(), false, null));
-        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "输入", canInjectControl() ? "可控制" : "仅观看", false, null));
-        if (remoteAudioEnabled) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端声音", "已开启", false, null));
+        connectionDetail(card, R.string.session_video_size, video);
+        if (mediaCommitted) connectionDetail(card, R.string.session_stream, getString(R.string.session_ready));
+        if (decoder != null) connectionDetail(card, R.string.session_decoder, decoder.diagnosticSummary(this));
+        connectionDetail(card, R.string.session_input, getString(canInjectControl() ? R.string.session_control_allowed : R.string.view_only_label));
+        if (remoteAudioEnabled) connectionDetail(card, R.string.session_audio, getString(R.string.session_on));
         addBlock(card);
     }
 
@@ -4010,8 +4015,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (viewOnly || !hostCanControl) {
             status += " · " + getString(R.string.view_only_label);
         }
-        String usage = "本次接收画面 " + android.text.format.Formatter.formatShortFileSize(this, receivedPictureBytes);
-        if (effectPrivacy) usage += " · 隐私黑屏已开启";
+        String usage = getString(R.string.session_received, android.text.format.Formatter.formatShortFileSize(this, receivedPictureBytes));
+        if (effectPrivacy) usage += " · " + getString(R.string.session_privacy);
         panelStatus.setText(status + "\n" + usage);
     }
 

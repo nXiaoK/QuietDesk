@@ -241,7 +241,19 @@ public final class AndroidCollaborationChecks extends Instrumentation {
     }
 
     private void mediaRoutes() {
-        SessionMediaRoute route = new SessionMediaRoute();
+        var language = new android.content.res.Configuration();
+        language.setLocale(java.util.Locale.ENGLISH);
+        Context english = getTargetContext().createConfigurationContext(language);
+        SessionMediaRoute local = new SessionMediaRoute(english);
+        local.manual("direct", false);
+        local.legacyFrame();
+        require(local.label(false).equals("Direct · TCP compatibility mode"), "session route uses app language");
+        local.account("relay", "工作室 · 100%");
+        require(local.label(true).equals("工作室 · 100%"), "custom relay names are not format strings");
+        local.account("relay", "");
+        require(local.label(true).equals("Platform relay"), "missing relay name uses the translated fallback");
+        language.setLocale(java.util.Locale.SIMPLIFIED_CHINESE);
+        SessionMediaRoute route = new SessionMediaRoute(getTargetContext().createConfigurationContext(language));
         route.account("relay", "平台中继");
         route.peer("directHost");
         require(route.media() == SessionMediaRoute.Media.negotiating && !route.label(false).contains("P2P"), "peer alone is not video");
@@ -376,6 +388,11 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         });
         parent.addView(mouse);
         mouse.layout(0, 0, SessionWidgets.dp(context, 154), SessionWidgets.dp(context, 170));
+        var nodes = mouse.getAccessibilityNodeProvider();
+        require(nodes.createAccessibilityNodeInfo(1).getContentDescription().equals(context.getString(
+                        R.string.session_virtual_button, context.getString(R.string.session_mouse_left)))
+                && nodes.createAccessibilityNodeInfo(6).getContentDescription().equals(context.getString(R.string.session_mouse_close)),
+                "virtual mouse buttons use localized labels");
         mouse.positionPointer();
         mouse.project(new float[] {420, 314});
         mouse.layout(0, 0, SessionWidgets.dp(context, 154), SessionWidgets.dp(context, 170));

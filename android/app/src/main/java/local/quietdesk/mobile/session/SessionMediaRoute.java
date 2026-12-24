@@ -1,5 +1,8 @@
 package local.quietdesk.mobile.session;
 
+import android.content.Context;
+import local.quietdesk.mobile.R;
+
 /** The control connection, UDP peer selection and committed video path change independently. */
 public final class SessionMediaRoute {
     public enum Control { direct, relay, tailnet }
@@ -9,10 +12,15 @@ public final class SessionMediaRoute {
     }
 
     private enum Video { UNKNOWN, UDP, TCP, SHARED }
+    private final Context context;
     private Control control;
     private String baseline = "";
     private String peer = "";
     private Video video = Video.UNKNOWN;
+
+    SessionMediaRoute(Context context) {
+        this.context = context;
+    }
 
     void reset() {
         control = null;
@@ -23,9 +31,9 @@ public final class SessionMediaRoute {
 
     void account(String route, String label) {
         switch (route) {
-            case "relay" -> select(Control.relay, label, "平台中继");
-            case "direct" -> select(Control.direct, label, "直连");
-            case "tailnet" -> select(Control.tailnet, label, "虚拟组网");
+            case "relay" -> select(Control.relay, label.isEmpty() ? context.getString(R.string.session_route_platform) : label);
+            case "direct" -> select(Control.direct, label.isEmpty() ? context.getString(R.string.session_route_direct) : label);
+            case "tailnet" -> select(Control.tailnet, label.isEmpty() ? context.getString(R.string.session_route_tailnet) : label);
         }
     }
 
@@ -33,22 +41,22 @@ public final class SessionMediaRoute {
         if (tailnet) {
             String name = state.startsWith("headscale") ? "Headscale" : "Tailscale";
             String mode = state.substring(Math.min(name.length(), state.length()));
-            if (mode.equals("Direct")) name += " · P2P 直连";
-            else if (mode.startsWith("Derp")) name += " · DERP 中继";
-            select(Control.tailnet, name, "");
+            if (mode.equals("Direct")) name += " · " + context.getString(R.string.session_route_p2p);
+            else if (mode.startsWith("Derp")) name += " · " + context.getString(R.string.session_route_derp);
+            select(Control.tailnet, name);
             return;
         }
         switch (state) {
-            case "relay" -> select(Control.relay, "自建中继", "");
-            case "relayProxy" -> select(Control.relay, "自建中继 · 出站代理 · 代理端 DNS", "");
-            case "direct" -> select(Control.direct, "直连", "");
-            case "directProxy" -> select(Control.direct, "设备直连 · 出站代理 · 代理端 DNS", "");
+            case "relay" -> select(Control.relay, context.getString(R.string.session_route_relay));
+            case "relayProxy" -> select(Control.relay, context.getString(R.string.session_route_relay_proxy));
+            case "direct" -> select(Control.direct, context.getString(R.string.session_route_direct));
+            case "directProxy" -> select(Control.direct, context.getString(R.string.session_route_direct_proxy));
         }
     }
 
-    private void select(Control route, String label, String fallback) {
+    private void select(Control route, String label) {
         control = route;
-        baseline = label.isEmpty() ? fallback : label;
+        baseline = label;
         peer = "";
     }
 
@@ -93,20 +101,21 @@ public final class SessionMediaRoute {
     }
 
     String label(boolean applicationOnly) {
-        if (control == null) return "正在连接";
+        if (control == null) return context.getString(R.string.session_route_connecting);
         if (applicationOnly) return baseline;
         return switch (media()) {
-            case negotiating -> baseline + " · 视频协商中";
-            case punchedUDP -> "打洞直连 · P2P UDP";
+            case negotiating -> baseline + " · " + context.getString(R.string.session_route_negotiating);
+            case punchedUDP -> context.getString(R.string.session_route_punched);
             case relayUDP -> baseline + " · UDP" + switch (peer) {
-                case "checking" -> " · 正在打洞";
-                case "relayFaster" -> " · 中继更优";
-                case "unreachable" -> " · 直连暂不可用";
+                case "checking" -> " · " + context.getString(R.string.session_route_checking);
+                case "relayFaster" -> " · " + context.getString(R.string.session_route_faster);
+                case "unreachable" -> " · " + context.getString(R.string.session_route_unreachable);
                 default -> "";
             };
             case directUDP, tailnetUDP -> baseline + " · UDP";
             case directTCP, tailnetTCP, relayTCP -> baseline + " · TCP";
-            case directCompatibleTCP, tailnetCompatibleTCP, relayCompatibleTCP -> baseline + " · TCP 兼容模式";
+            case directCompatibleTCP, tailnetCompatibleTCP, relayCompatibleTCP ->
+                    baseline + " · " + context.getString(R.string.session_route_compatible);
         };
     }
 }

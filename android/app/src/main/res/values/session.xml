@@ -1,0 +1,129 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="string" name="session_route_connecting">@string/zh_session_route_connecting</item>
+    <string name="zh_session_route_connecting">正在连接</string>
+    <item type="string" name="session_route_platform">@string/zh_session_route_platform</item>
+    <string name="zh_session_route_platform">平台中继</string>
+    <item type="string" name="session_route_direct">@string/zh_session_route_direct</item>
+    <string name="zh_session_route_direct">直连</string>
+    <item type="string" name="session_route_tailnet">@string/zh_session_route_tailnet</item>
+    <string name="zh_session_route_tailnet">虚拟组网</string>
+    <item type="string" name="session_route_p2p">@string/zh_session_route_p2p</item>
+    <string name="zh_session_route_p2p">P2P 直连</string>
+    <item type="string" name="session_route_derp">@string/zh_session_route_derp</item>
+    <string name="zh_session_route_derp">DERP 中继</string>
+    <item type="string" name="session_route_relay">@string/zh_session_route_relay</item>
+    <string name="zh_session_route_relay">自建中继</string>
+    <item type="string" name="session_route_relay_proxy">@string/zh_session_route_relay_proxy</item>
+    <string name="zh_session_route_relay_proxy">自建中继 · 出站代理 · 代理端 DNS</string>
+    <item type="string" name="session_route_direct_proxy">@string/zh_session_route_direct_proxy</item>
+    <string name="zh_session_route_direct_proxy">设备直连 · 出站代理 · 代理端 DNS</string>
+    <item type="string" name="session_route_negotiating">@string/zh_session_route_negotiating</item>
+    <string name="zh_session_route_negotiating">视频协商中</string>
+    <item type="string" name="session_route_punched">@string/zh_session_route_punched</item>
+    <string name="zh_session_route_punched">打洞直连 · P2P UDP</string>
+    <item type="string" name="session_route_checking">@string/zh_session_route_checking</item>
+    <string name="zh_session_route_checking">正在打洞</string>
+    <item type="string" name="session_route_faster">@string/zh_session_route_faster</item>
+    <string name="zh_session_route_faster">中继更优</string>
+    <item type="string" name="session_route_unreachable">@string/zh_session_route_unreachable</item>
+    <string name="zh_session_route_unreachable">直连暂不可用</string>
+    <item type="string" name="session_route_compatible">@string/zh_session_route_compatible</item>
+    <string name="zh_session_route_compatible">TCP 兼容模式</string>
+    <item type="string" name="session_received">@string/zh_session_received</item>
+    <string name="zh_session_received">本次接收画面 %1$s</string>
+    <item type="string" name="session_privacy">@string/zh_session_privacy</item>
+    <string name="zh_session_privacy">隐私黑屏已开启</string>
+    <item type="string" name="session_device">@string/zh_session_device</item>
+    <string name="zh_session_device">设备</string>
+    <item type="string" name="session_system_summary">@string/zh_session_system_summary</item>
+    <string name="zh_session_system_summary">远端系统摘要</string>
+    <item type="string" name="session_awaiting_permission">@string/zh_session_awaiting_permission</item>
+    <string name="zh_session_awaiting_permission">等待对方许可</string>
+    <item type="string" name="session_status">@string/zh_session_status</item>
+    <string name="zh_session_status">状态</string>
+    <item type="string" name="session_connected">@string/zh_session_connected</item>
+    <string name="zh_session_connected">已连接</string>
+    <item type="string" name="session_local_model">@string/zh_session_local_model</item>
+    <string name="zh_session_local_model">本机型号</string>
+    <item type="string" name="session_route">@string/zh_session_route</item>
+    <string name="zh_session_route">实际线路</string>
+    <item type="string" name="session_rtt">@string/zh_session_rtt</item>
+    <string name="zh_session_rtt">控制往返延迟</string>
+    <item type="string" name="session_usage">@string/zh_session_usage</item>
+    <string name="zh_session_usage">画面用量</string>
+    <item type="string" name="session_usage_hint">@string/zh_session_usage_hint</item>
+    <string name="zh_session_usage_hint">仅统计收到的编码画面，不含音频、文件与网络开销</string>
+    <item type="string" name="session_video_size">@string/zh_session_video_size</item>
+    <string name="zh_session_video_size">视频尺寸</string>
+    <item type="string" name="session_stream">@string/zh_session_stream</item>
+    <string name="zh_session_stream">媒体流</string>
+    <item type="string" name="session_ready">@string/zh_session_ready</item>
+    <string name="zh_session_ready">已就绪</string>
+    <item type="string" name="session_decoder">@string/zh_session_decoder</item>
+    <string name="zh_session_decoder">解码</string>
+    <item type="string" name="session_decoder_summary">@string/zh_session_decoder_summary</item>
+    <string name="zh_session_decoder_summary">最近启动的解码组件 %1$s\n启动时的标准低延迟模式 %2$s\n送入至解码输出 %3$s\n距最近解码输出 %4$s\n解码异常重置 %5$d 次</string>
+    <item type="string" name="session_waiting">@string/zh_session_waiting</item>
+    <string name="zh_session_waiting">等待创建</string>
+    <item type="string" name="session_on">@string/zh_session_on</item>
+    <string name="zh_session_on">已开启</string>
+    <item type="string" name="session_enabled">@string/zh_session_enabled</item>
+    <string name="zh_session_enabled">已启用</string>
+    <item type="string" name="session_disabled">@string/zh_session_disabled</item>
+    <string name="zh_session_disabled">未启用</string>
+    <item type="string" name="session_no_sample">@string/zh_session_no_sample</item>
+    <string name="zh_session_no_sample">暂无样本</string>
+    <item type="string" name="session_millis">@string/zh_session_millis</item>
+    <string name="zh_session_millis">%1$d 毫秒</string>
+    <item type="string" name="session_input">@string/zh_session_input</item>
+    <string name="zh_session_input">输入</string>
+    <item type="string" name="session_control_allowed">@string/zh_session_control_allowed</item>
+    <string name="zh_session_control_allowed">可控制</string>
+    <item type="string" name="session_audio">@string/zh_session_audio</item>
+    <string name="zh_session_audio">远端声音</string>
+    <item type="string" name="session_mouse_expand">@string/zh_session_mouse_expand</item>
+    <string name="zh_session_mouse_expand">展开虚拟鼠标</string>
+    <item type="string" name="session_mouse_close">@string/zh_session_mouse_close</item>
+    <string name="zh_session_mouse_close">收起虚拟鼠标</string>
+    <item type="string" name="session_mouse_left">@string/zh_session_mouse_left</item>
+    <string name="zh_session_mouse_left">鼠标左键</string>
+    <item type="string" name="session_mouse_right">@string/zh_session_mouse_right</item>
+    <string name="zh_session_mouse_right">鼠标右键</string>
+    <item type="string" name="session_mouse_middle">@string/zh_session_mouse_middle</item>
+    <string name="zh_session_mouse_middle">鼠标中键</string>
+    <item type="string" name="session_mouse_wheel">@string/zh_session_mouse_wheel</item>
+    <string name="zh_session_mouse_wheel">鼠标滚轮</string>
+    <item type="string" name="session_virtual_button">@string/zh_session_virtual_button</item>
+    <string name="zh_session_virtual_button">虚拟%1$s</string>
+    <item type="string" name="session_scroll_up">@string/zh_session_scroll_up</item>
+    <string name="zh_session_scroll_up">滚轮向上</string>
+    <item type="string" name="session_scroll_down">@string/zh_session_scroll_down</item>
+    <string name="zh_session_scroll_down">滚轮向下</string>
+    <item type="string" name="session_scroll_left">@string/zh_session_scroll_left</item>
+    <string name="zh_session_scroll_left">滚轮向左</string>
+    <item type="string" name="session_scroll_right">@string/zh_session_scroll_right</item>
+    <string name="zh_session_scroll_right">滚轮向右</string>
+    <item type="string" name="session_current_device">@string/zh_session_current_device</item>
+    <string name="zh_session_current_device">当前设备</string>
+    <item type="string" name="session_compact_help">@string/zh_session_compact_help</item>
+    <string name="zh_session_compact_help">拖动小窗移动位置，双指缩放。小窗内的操作不会发送到电脑。</string>
+    <item type="string" name="session_compact_restore">@string/zh_session_compact_restore</item>
+    <string name="zh_session_compact_restore">返回全屏</string>
+    <item type="string" name="session_compact_exit">@string/zh_session_compact_exit</item>
+    <string name="zh_session_compact_exit">结束远控</string>
+    <item type="string" name="session_compact_description">@string/zh_session_compact_description</item>
+    <string name="zh_session_compact_description">桌面小窗，仅观看</string>
+    <item type="string" name="session_compact_picture">@string/zh_session_compact_picture</item>
+    <string name="zh_session_compact_picture">跨应用画中画</string>
+    <item type="string" name="session_compact_details">@string/zh_session_compact_details</item>
+    <string name="zh_session_compact_details">远程桌面　小窗观看中\n画面尺寸　%1$d × %2$d\n连接线路　%3$s</string>
+    <item type="string" name="session_game_help">@string/zh_session_game_help</item>
+    <string name="zh_session_game_help">预览与导入（物理键位置）\n前进 左移 后退 右移 左转 右转\n可用 A–Z、0–9、UP、LEFT、DOWN、RIGHT、SPACE</string>
+    <item type="string" name="session_game_default">@string/zh_session_game_default</item>
+    <string name="zh_session_game_default">恢复默认</string>
+    <item type="string" name="session_game_import">@string/zh_session_game_import</item>
+    <string name="zh_session_game_import">导入</string>
+    <item type="string" name="session_game_invalid">@string/zh_session_game_invalid</item>
+    <string name="zh_session_game_invalid">请输入 6 个不同的键，以空格分隔</string>
+</resources>

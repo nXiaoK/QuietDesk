@@ -1,5 +1,6 @@
 package local.quietdesk.mobile.session;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -19,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 
 /**
@@ -129,13 +131,15 @@ public final class VideoSurfaceDecoder {
         return configuredCodec;
     }
 
-    public synchronized String diagnosticSummary() {
-        String component = decoderComponent == null ? "等待创建" : decoderComponent;
-        return "最近启动的解码组件 " + component
-                + "\n启动时的标准低延迟模式 " + (decoderComponent == null ? "等待创建" : standardLowLatency ? "已启用" : "未启用")
-                + "\n送入至解码输出 " + (lastOutputMs < 0 ? "暂无样本" : lastInputToOutputMs + " 毫秒")
-                + "\n距最近解码输出 " + (lastOutputMs < 0 ? "暂无样本" : (SystemClock.elapsedRealtime() - lastOutputMs) + " 毫秒")
-                + "\n解码异常重置 " + unexpectedResets + " 次";
+    public synchronized String diagnosticSummary(Context context) {
+        String pending = context.getString(R.string.session_waiting);
+        String noSample = context.getString(R.string.session_no_sample);
+        return context.getString(R.string.session_decoder_summary,
+                decoderComponent == null ? pending : decoderComponent,
+                decoderComponent == null ? pending : context.getString(standardLowLatency ? R.string.session_enabled : R.string.session_disabled),
+                lastOutputMs < 0 ? noSample : context.getString(R.string.session_millis, lastInputToOutputMs),
+                lastOutputMs < 0 ? noSample : context.getString(R.string.session_millis, SystemClock.elapsedRealtime() - lastOutputMs),
+                unexpectedResets);
     }
 
     public void start() {

@@ -41,7 +41,7 @@ final class SessionWindow extends FrameLayout {
         overview = new ScrollView(context);
         page = SessionWidgets.column(context);
         page.setPadding(dp(20), dp(28), dp(20), dp(224));
-        page.addView(SessionWidgets.text(context, "当前设备", 16, SessionPalette.SECONDARY, true));
+        page.addView(SessionWidgets.text(context, context.getString(R.string.session_current_device), 16, SessionPalette.SECONDARY, true));
         host = SessionWidgets.text(context, "", 23, SessionPalette.LABEL, true);
         host.setPadding(0, dp(12), 0, dp(18));
         host.setAccessibilityHeading(true);
@@ -51,12 +51,12 @@ final class SessionWindow extends FrameLayout {
         details.setLineSpacing(dp(6), 1.0f);
         details.setBackground(SessionWidgets.shape(context, SessionPalette.CARD, 15));
         page.addView(details);
-        TextView help = SessionWidgets.text(context, "拖动小窗移动位置，双指缩放。小窗内的操作不会发送到电脑。", 14, SessionPalette.SECONDARY, false);
+        TextView help = SessionWidgets.text(context, context.getString(R.string.session_compact_help), 14, SessionPalette.SECONDARY, false);
         help.setPadding(0, dp(14), 0, dp(14));
         page.addView(help);
         LinearLayout actions = new LinearLayout(context);
-        actions.addView(button("返回全屏", restore));
-        actions.addView(button("结束远控", disconnect));
+        actions.addView(button(context.getString(R.string.session_compact_restore), restore));
+        actions.addView(button(context.getString(R.string.session_compact_exit), disconnect));
         page.addView(actions);
         overview.addView(page);
         overview.setVisibility(GONE);
@@ -64,7 +64,7 @@ final class SessionWindow extends FrameLayout {
         addView(desktop, new LayoutParams(-1, -1));
         gestures = new FrameLayout(context);
         gestures.setVisibility(GONE);
-        gestures.setContentDescription("桌面小窗，仅观看");
+        gestures.setContentDescription(context.getString(R.string.session_compact_description));
         gestures.setClickable(true);
         ScaleGestureDetector scale = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override public boolean onScale(ScaleGestureDetector detector) {
@@ -97,13 +97,13 @@ final class SessionWindow extends FrameLayout {
                 return true;
             }
         });
-        addControl(R.drawable.qd_session_fullscreen, "返回全屏", Gravity.START, restore);
-        addControl(R.drawable.qd_session_exit, "结束远控", Gravity.END, disconnect);
+        addControl(R.drawable.qd_session_fullscreen, context.getString(R.string.session_compact_restore), Gravity.START, restore);
+        addControl(R.drawable.qd_session_exit, context.getString(R.string.session_compact_exit), Gravity.END, disconnect);
         addView(gestures);
     }
 
     void enablePicture(Runnable action) {
-        View enter = button("跨应用画中画", action);
+        View enter = button(getContext().getString(R.string.session_compact_picture), action);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
         params.topMargin = dp(12);
         page.addView(enter, params);
@@ -114,6 +114,7 @@ final class SessionWindow extends FrameLayout {
     private View button(String label, Runnable action) {
         Button button = new Button(getContext());
         button.setText(label);
+        button.setAllCaps(false);
         button.setTextColor(SessionPalette.LABEL);
         button.setMinimumHeight(dp(48));
         button.setOnClickListener(v -> action.run());
@@ -138,8 +139,8 @@ final class SessionWindow extends FrameLayout {
 
     void describe(String name, String route, int w, int h, boolean privacy) {
         host.setText(name);
-        details.setText("远程桌面    小窗观看中\n画面尺寸    " + w + " × " + h + "\n连接线路    " + route
-                + (privacy ? "\n隐私黑屏    已开启" : ""));
+        details.setText(getContext().getString(R.string.session_compact_details, w, h, route)
+                + (privacy ? "\n" + getContext().getString(R.string.session_privacy) : ""));
         float ratio = w / (float) Math.max(1, h);
         if (aspect != ratio) {
             aspect = ratio;

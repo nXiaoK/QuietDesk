@@ -35,7 +35,7 @@ final class PointerControlsView extends FrameLayout {
         middle = new Disc(context, 2, buttons);
         launcher = SessionWidgets.icon(context, R.drawable.qd_session_mouse, SessionPalette.LABEL);
         launcher.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        launcher.setContentDescription("展开虚拟鼠标");
+        launcher.setContentDescription(context.getString(R.string.session_mouse_expand));
         launcher.setBackground(new InsetDrawable(SessionWidgets.shape(context, SessionPalette.LAUNCHER, 20), SessionWidgets.dp(context, 4)));
         int padding = SessionWidgets.dp(context, 12);
         launcher.setPadding(padding, padding, padding, padding);
@@ -134,7 +134,8 @@ final class PointerControlsView extends FrameLayout {
         Disc(Context context, int button, ButtonActions actions) {
             super(context);
             this.button = button;
-            setContentDescription(button == 0 ? "鼠标左键" : button == 1 ? "鼠标右键" : "鼠标中键");
+            setContentDescription(context.getString(button == 0 ? R.string.session_mouse_left
+                    : button == 1 ? R.string.session_mouse_right : R.string.session_mouse_middle));
             this.actions = actions;
             slop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
             setOnClickListener(v -> actions.clickMouseButton(button));
@@ -240,7 +241,7 @@ final class PointerControlsView extends FrameLayout {
         Wheel(Context context, IntConsumer scroll) {
             super(context);
             this.scroll = scroll;
-            setContentDescription("鼠标滚轮");
+            setContentDescription(context.getString(R.string.session_mouse_wheel));
             setOnClickListener(v -> scroll.accept(3));
         }
 

@@ -22,16 +22,20 @@ final class AndroidRollout {
         return prefs.getBoolean(BETA, false) ? "beta" : "stable";
     }
 
-    record Selection(String channel, long sequence, long expiresAt, boolean paused, UpdateTarget target) {
+    record Selection(String channel, long sequence, long issuedAt, long expiresAt, boolean paused, UpdateTarget target) {
         String skippedVersionKey() {
             // Keep the pre-channel preference for stable clients.
             return "stable".equals(channel) ? "skipped_version" : channel + ".skipped_version";
         }
 
+        boolean isActiveAt(long now) {
+            return issuedAt <= now && now < expiresAt;
+        }
+
         void requireCurrent(SharedPreferences prefs) {
             if (!channel.equals(AndroidRollout.channel(prefs))
                     || prefs.getLong(channel + ".sequence", 0) != sequence
-                    || System.currentTimeMillis() / 1000 >= expiresAt) {
+                    || !isActiveAt(System.currentTimeMillis() / 1000)) {
                 throw changed();
             }
         }
@@ -102,7 +106,8 @@ final class AndroidRollout {
             JSONObject entry = result.optJSONObject("target");
             UpdateTarget target = entry == null ? null : new UpdateTarget(
                     entry.getString("version"), entry.getLong("build"), entry.getString("manifestSHA256"));
-            return new Selection(channel, sequence, result.getLong("expiresAt"), result.getBoolean("paused"), target);
+            return new Selection(channel, sequence, result.getLong("issuedAt"), result.getLong("expiresAt"),
+                    result.getBoolean("paused"), target);
         }
     }
 

@@ -55,6 +55,7 @@ impl Request {
             "cached": cached,
             "sequence": policy.sequence,
             "payloadSHA256": policy.payload_sha256,
+            "issuedAt": policy.issued_at,
             "expiresAt": policy.expires_at,
             "paused": policy.paused,
             "target": target,
@@ -121,6 +122,8 @@ mod tests {
         .unwrap();
         let initial = request.evaluate(&keys, 100).unwrap();
         assert_eq!(initial["sequence"], 12);
+        assert_eq!(initial["issuedAt"], 100);
+        assert_eq!(initial["expiresAt"], 200);
         assert_eq!(initial["payloadSHA256"], hash);
         assert_eq!(initial["target"]["version"], "0.8.6");
         request.sequence = 12;

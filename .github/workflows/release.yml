@@ -731,8 +731,10 @@ jobs:
           && (needs.release-version.outputs.macos != 'true'
               || needs.release-version.outputs.windows != 'true'
               || needs.release-version.outputs.ios != 'true'
-              || needs.release-version.outputs.android != 'true')
+              || needs.release-version.outputs.android != 'true'
+              || needs.release-version.outputs.linux != 'true')
         env:
+          BUILD_LINUX: ${{ needs.release-version.outputs.linux }}
           GH_TOKEN: ${{ github.token }}
           PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
           BUILD_MACOS: ${{ needs.release-version.outputs.macos }}
@@ -764,6 +766,7 @@ jobs:
           carry_manifest windows "$BUILD_WINDOWS" QuietDesk-windows-update.json
           carry_manifest ios "$BUILD_IOS" QuietDesk-ios-update.json
           carry_manifest android "$BUILD_ANDROID" QuietDesk-android-update.json
+          carry_manifest linux "$BUILD_LINUX" QuietDesk-linux-update.json
       - name: Reserve unique candidate tag and prepare draft
         id: draft
         env:
@@ -893,6 +896,7 @@ jobs:
       - name: Sign update manifest
         if: steps.draft.outputs.skip != 'true' && steps.update-signing.outputs.enabled == 'true'
         env:
+          BUILD_LINUX: ${{ needs.release-version.outputs.linux }}
           GH_TOKEN: ${{ github.token }}
           QUIETDESK_UPDATE_SIGNING_KEY: ${{ secrets.QUIETDESK_UPDATE_SIGNING_KEY }}
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
@@ -954,6 +958,13 @@ jobs:
               --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-android-update.json
             "$tool" verify-android "${mobile_metadata[@]}" "${apk_archives[@]}" --manifest dist/QuietDesk-android-update.json
           fi
+          if [[ "$BUILD_LINUX" == true ]]; then
+            debs=(--version "$RELEASE_VERSION" --build "$RELEASE_BUILD"
+                  --amd64-deb "outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_amd64.deb"
+                  --arm64-deb "outputs/linux-client/quietdesk-client_${RELEASE_VERSION}-${RELEASE_BUILD}_arm64.deb")
+            "$tool" sign-linux "${debs[@]}" --out dist/QuietDesk-linux-update.json
+            "$tool" verify-linux "${debs[@]}" --manifest dist/QuietDesk-linux-update.json
+          fi
       - name: Set up relay feed verifier
         if: steps.draft.outputs.skip != 'true'
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -999,7 +1010,7 @@ jobs:
           assets=()
           while IFS= read -r file; do assets+=("$file"); done < "$RUNNER_TEMP/packages.list"
           if [[ -n "$MACOS_DELTA" ]]; then assets+=("dist/$MACOS_DELTA"); fi
-          assets+=(dist/QuietDesk{,-windows,-ios,-android,-relay}-update.json dist/QuietDesk-relay-version.txt)
+          assets+=(dist/QuietDesk{,-windows,-ios,-android,-linux,-relay}-update.json dist/QuietDesk-relay-version.txt)
           python3 scripts/check-public-archive.py --version "$RELEASE_VERSION" --build "$RELEASE_BUILD" --assets "${assets[@]}"
           python3 scripts/candidate.py seal "${assets[@]}"
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/quietdesk-current-notes.txt"

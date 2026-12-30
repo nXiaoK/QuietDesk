@@ -52,9 +52,9 @@ class PathClassificationTests(unittest.TestCase):
             ("scripts/version.py", set(rc.TARGETS)),
             ("account/wire/types.go", {"macos", "windows", "ios", "android", "linux"}),
             ("account-helper/account.go", {"macos", "windows", "ios", "android", "linux"}),
-            ("Resources/update-feed.json", {"macos", "windows", "ios", "android"}),
+            ("Resources/update-feed.json", {"macos", "windows", "ios", "android", "linux"}),
             ("Resources/AccountHelper-Licenses.txt", {"macos", "windows", "ios", "android", "linux"}),
-            ("Sources/QuietDeskUpdateTool/main.swift", {"macos", "windows", "ios", "android"}),
+            ("Sources/QuietDeskUpdateTool/main.swift", {"macos", "windows", "ios", "android", "linux"}),
             ("Sources/QuietDeskAssist/GuestApp.swift", {"macos"}),
             ("scripts/build-mac-assist.sh", {"macos"}),
             ("protocol/registry.json", {"macos", "windows", "ios", "android"}),
@@ -130,7 +130,7 @@ PACKAGES = {
     "windows": [f"QuietDesk-@-Windows-{arch}{ext}" for arch in ("arm64", "x64") for ext in (".zip", "-Setup.exe")],
     "ios": ["QuietDesk-@-iOS-unsigned.ipa"],
     "android": ["QuietDesk-@-Android-universal.apk", "QuietDesk-@-Android-arm64-v8a.apk"],
-    "linux": ["quietdesk-client_@-269_amd64.deb", "quietdesk-client_@-269_arm64.deb"],
+    "linux": ["quietdesk-client_@-273_amd64.deb", "quietdesk-client_@-273_arm64.deb"],
     "relay": ["QuietDesk-Relay-@-linux-amd64.tar.gz", "QuietDesk-Relay-@-linux-arm64.tar.gz"],
 }
 REPOSITORY = "nXiaoK/QuietDesk"
@@ -204,7 +204,7 @@ class GitDetectionTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 rc.detect_changes(self.repo, releases, wrong, "v0.8.8")
 
-    def test_doc_only_skips_and_linux_update_runs_without_signing_mac(self):
+    def test_doc_only_skips_and_linux_update_signs_only_its_own_manifest(self):
         self._commit("README.md", "base", "base")
         self._git("tag", "v0.8.5")
         self._commit("docs/changes.md", "more docs", "docs")
@@ -213,7 +213,7 @@ class GitDetectionTests(unittest.TestCase):
         self._commit("linux/client/src/main.rs", "new UI", "linux")
         result = rc.detect_changes(*args)
         self.assertEqual(result["built_targets"], ["linux"])
-        self.assertFalse(result["any_client"])
+        self.assertTrue(result["any_client"])
 
     def test_cross_platform_rename_selects_both_targets(self):
         self._commit("linux/client/new.txt", "data", "linux")
@@ -276,6 +276,10 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
                                    for arch in ("arm64", "x64")}
         elif platform == "ios":
             payload["ipa"] = entry("iOS-unsigned.ipa")
+        elif platform == "linux":
+            payload.pop("releaseNotesURL")
+            payload["packages"] = {a: dict(entry(""), url=f"https://github.com/{REPOSITORY}/releases/download/v0.8.5/quietdesk-client_0.8.5-273_{a}.deb")
+                                   for a in ("amd64", "arm64")}
         elif platform == "android":
             payload["packages"] = {abi: entry(f"Android-{abi}.apk") for abi in ("universal", "arm64-v8a")}
         data = json.dumps(payload).encode()
@@ -288,7 +292,7 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
                                     "signature": base64.b64encode(sig).decode()}))
         return path
 
-    def test_real_signature_and_package_verification_on_four_platforms(self):
+    def test_real_signature_and_package_verification_on_five_platforms(self):
         for platform in rc.CLIENT_TARGETS:
             with self.subTest(platform=platform):
                 path = self.manifest(platform)

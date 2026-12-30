@@ -4,6 +4,8 @@
 import argparse
 import base64
 import json
+import hashlib
+import time
 import os
 from pathlib import Path
 import plistlib
@@ -91,6 +93,46 @@ shutil.copyfile(source, args[args.index('--output') + 1])
         raise AssertionError("Failed to fall back on an unauthenticated base manifest")
 
 
+def check_rollout(run, fixture, config, secret):
+    def release(version, build):
+        entry = ["--config", config, "--version", version, "--build", build]
+        for arch in ("amd64", "arm64"):
+            file = fixture / f"quietdesk-client_{version}-{build}_{arch}.deb"
+            file.write_bytes(b"synthetic-deb-" + arch.encode())
+            entry.extend([f"--{arch}-deb", file])
+        path = fixture / f"{version}.manifest"
+        run("sign-linux", *entry, "--out", path, secret=secret)
+        run("verify-linux", *entry, "--manifest", path)
+        file.write_bytes(b"changed")
+        run("verify-linux", *entry, "--manifest", path, succeeds=False)
+        return path, dict(version=version, build=build, manifestSHA256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    base, fallback = release("0.8.5", 273)
+    fresh, candidate = release("0.8.6", 274)
+    now = int(time.time())
+    policy = dict(schema=1, channel="stable", platform="linux", sequence=3, issuedAt=now-1,
+                  expiresAt=now+300, paused=False, percent=25, blocked=[], candidate=candidate, fallback=fallback)
+    raw = fixture / "policy"
+    signed = fixture / "signed.json"
+    args = ["sign-policy", "--config", config, "--policy", raw, "--candidate-manifest", fresh,
+            "--fallback-manifest", base, "--out", signed]
+    verify = ["verify-policy", "--config", config, "--policy", signed]
+    for channel in ("stable", "beta"):
+        raw.write_text(json.dumps(dict(policy, channel=channel)))
+        run(*args, secret=secret)
+        if json.loads(run(*verify)) != json.loads(raw.read_text()):
+            raise AssertionError("Signed policy mismatch")
+        forged = json.loads(signed.read_text())
+        forged["payload"] = base64.b64encode(b"{}").decode()
+        signed.write_text(json.dumps(forged))
+        run(*verify, succeeds=False)
+    for change in [dict(platform="ios"), dict(channel="preview"), dict(percent=101), dict(sequence=0),
+                   dict(expiresAt=now), dict(candidate=dict(candidate, manifestSHA256="0"*64)),
+                   dict(fallback=candidate), dict(blocked=["0.8.6-test"])]:
+        raw.write_text(json.dumps({**policy, **change}))
+        run(*args, secret=secret, succeeds=False)
+
+
 def check(tool, work):
     work.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="quietdesk-update-key-") as keys_directory, tempfile.TemporaryDirectory(prefix="fixtures-", dir=work) as fixture_directory:
@@ -133,6 +175,7 @@ def check(tool, work):
         run("check-key", "--config", config, succeeds=False)
         run("check-key", "--config", config, secret=known_secrets[1], succeeds=False)
         run("check-key", "--config", config, secret=known_secrets[0])
+        check_rollout(run, fixture, config, known_secrets[0])
         app = fixture / "QuietDesk.app"
         (app / "Contents").mkdir(parents=True)
         metadata = {"CFBundleIdentifier": "local.quietdesk.checks.updater", "CFBundleShortVersionString": "0.8.0",

@@ -17,8 +17,8 @@ from version import ROOT, VERSION_PATTERN, git, parse_version
 
 TARGETS = ("macos", "windows", "ios", "android", "linux", "relay")
 ALL_TARGETS = frozenset(TARGETS)
-# Clients with a signed update manifest. The Linux DEB has none and is not built on macOS.
-CLIENT_TARGETS = ("macos", "windows", "ios", "android")
+# All clients have signed manifests. Linux retains manual DEB / APT installation.
+CLIENT_TARGETS = ("macos", "windows", "ios", "android", "linux")
 CLIENT_SET = frozenset(CLIENT_TARGETS)
 LINUX_SET = frozenset(("linux",))
 APPLE_SET = frozenset(("macos", "ios"))
@@ -40,6 +40,7 @@ CLIENT_MANIFEST_NAMES = {
     "windows": "QuietDesk-windows-update.json",
     "ios": "QuietDesk-ios-update.json",
     "android": "QuietDesk-android-update.json",
+    "linux": "QuietDesk-linux-update.json",
 }
 
 # Installation packages mark the last actual build of each target. Every
@@ -204,7 +205,9 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     if normalized.startswith("account-helper/") or normalized == "Resources/AccountHelper-Licenses.txt":
         return CLIENT_SET | LINUX_SET, "shared client component"
 
-    # Shared across the 4 clients with an update manifest
+    # Shared across updating clients
+    if normalized in {"protocol/registry.json", "scripts/check-wire-registry.py"}:
+        return CLIENT_SET - LINUX_SET, "wire registry consumers"
     if normalized.startswith("Sources/QuietDeskUpdateTool/") or normalized in CLIENT_SHARED_FILES:
         return CLIENT_SET, "shared updating client component"
 
@@ -465,11 +468,11 @@ def inspect_manifest(platform: str, manifest_path: Path, repository: str, invent
     if tag != last_package_tag(inventory, platform):
         raise ValueError(f"{platform} manifest must refer to its last stable package")
     origin = f"https://github.com/{repository}/releases"
-    if payload.get("releaseNotesURL") != f"{origin}/tag/{tag}":
+    if platform != "linux" and payload.get("releaseNotesURL") != f"{origin}/tag/{tag}":
         raise ValueError("Release notes URL does not match repository or tag")
 
     def check(entry, suffix):
-        name = f"QuietDesk-{version}-{suffix}"
+        name = suffix if platform == "linux" else f"QuietDesk-{version}-{suffix}"
         asset = inventory[tag].get(name)
         if not isinstance(entry, dict) or entry.get("url") != f"{origin}/download/{tag}/{name}" or not asset:
             raise ValueError(f"Missing stable asset or inconsistent URL for {name}")
@@ -490,6 +493,12 @@ def inspect_manifest(platform: str, manifest_path: Path, repository: str, invent
                     or type(source_build) is not int or not 0 < source_build < build):
                 raise ValueError("Invalid macOS delta baseline")
             check(delta.get("archive"), f"macOS-universal-from-{base}-{source_build}.qdelta")
+    elif platform == "linux":
+        packages = payload["packages"]
+        if not isinstance(packages, dict) or set(packages) != {"amd64", "arm64"}:
+            raise ValueError("Invalid Linux package set")
+        for arch, item in packages.items():
+            check(item, f"quietdesk-client_{version}-{build}_{arch}.deb")
     elif platform == "ios":
         check(payload.get("ipa"), "iOS-unsigned.ipa")
     elif platform == "windows":

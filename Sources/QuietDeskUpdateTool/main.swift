@@ -50,7 +50,7 @@ private struct AppMetadata {
 private func arguments() throws -> (String, [String: String]) {
     let items = Array(CommandLine.arguments.dropFirst())
     guard let command = items.first else {
-        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|delta-base|create-delta|sign-windows|verify-windows|sign-ios|verify-ios|sign-android|verify-android|check-key [选项]")
+        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|delta-base|create-delta|sign-windows|verify-windows|sign-ios|verify-ios|sign-android|verify-android|sign-linux|verify-linux|sign-policy|verify-policy|check-key [选项]")
     }
     let allowed: Set<String>
     switch command {
@@ -91,6 +91,10 @@ private func arguments() throws -> (String, [String: String]) {
             "--config", "--package", "--version", "--build", "--revision", "--repository",
             "--arm64-apk", "--universal-apk", "--manifest"
         ]
+    case "sign-linux": allowed = ["--config", "--version", "--build", "--amd64-deb", "--arm64-deb", "--out"]
+    case "verify-linux": allowed = ["--config", "--version", "--build", "--amd64-deb", "--arm64-deb", "--manifest"]
+    case "sign-policy": allowed = ["--config", "--policy", "--candidate-manifest", "--fallback-manifest", "--out"]
+    case "verify-policy": allowed = ["--config", "--policy"]
     case "check-key": allowed = ["--config"]
     default: throw ToolError.invalid("未知子命令")
     }
@@ -132,12 +136,12 @@ private func matchedKey(_ key: Curve25519.Signing.PrivateKey, in keys: [UpdatePu
     return match
 }
 
-private func archiveDigest(_ url: URL) throws -> (Int64, String) {
+private func archiveDigest(_ url: URL, maximum: Int64 = UpdateManifestVerifier.maximumArchiveBytes) throws -> (Int64, String) {
     let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
     guard attributes[.type] as? FileAttributeType == .typeRegular,
           let count = attributes[.size] as? NSNumber, count.int64Value > 0,
-          count.int64Value <= UpdateManifestVerifier.maximumArchiveBytes else {
-        throw ToolError.invalid("归档必须是非空普通文件，且不超过 64 MiB")
+          count.int64Value <= maximum else {
+        throw ToolError.invalid("归档必须是非空普通文件，且不超过大小限制")
     }
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
@@ -145,7 +149,7 @@ private func archiveDigest(_ url: URL) throws -> (Int64, String) {
     var size: Int64 = 0
     while let data = try handle.read(upToCount: 65_536), !data.isEmpty {
         size += Int64(data.count)
-        guard size <= UpdateManifestVerifier.maximumArchiveBytes else { throw ToolError.invalid("归档超过 64 MiB") }
+        guard size <= maximum else { throw ToolError.invalid("归档超过大小限制") }
         hasher.update(data: data)
     }
     guard size == count.int64Value else { throw ToolError.invalid("读取期间归档大小发生变化") }
@@ -619,6 +623,102 @@ private func verifyAndroid(_ options: [String: String]) throws {
     print("Android 更新签名与 APK 校验通过")
 }
 
+private struct LinuxManifest: Codable, Equatable {
+    static let prefix = Data("QuietDesk-linux-update-v1\n".utf8)
+    let schema: Int
+    let version: String
+    let build: Int
+    let packages: [String: UpdateArchive]
+}
+
+private func writeSigned<T: Encodable>(_ object: T, prefix: Data, keys: [UpdatePublicKey], output: String) throws {
+    let key = try signingKey()
+    let trusted = try matchedKey(key, in: keys)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    let payload = try encoder.encode(object)
+    let signature = try key.signature(for: prefix + payload)
+    let bytes = try encoder.encode(SignedUpdateEnvelope(keyID: trusted.id, payload: payload.base64EncodedString(),
+                                                         signature: signature.base64EncodedString()))
+    guard try SignedUpdateEnvelope.authenticate(bytes, publicKeys: keys, prefix: prefix) == payload else {
+        throw ToolError.invalid("签名复验失败")
+    }
+    try bytes.write(to: URL(fileURLWithPath: output), options: .atomic)
+}
+
+private func feedKeys(_ options: [String: String]) throws -> [UpdatePublicKey] {
+    let url = URL(fileURLWithPath: options["--config"] ?? "Resources/update-feed.json")
+    return try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: url)).publicKeys
+}
+
+private func linuxManifest(_ options: [String: String], sign: Bool) throws {
+    let version = try required("--version", in: options)
+    _ = try UpdateVersion(version)
+    let number = try required("--build", in: options)
+    guard let build = Int32(number), build > 0, String(build) == number else { throw ToolError.invalid("构建号无效") }
+    var packages = [String: UpdateArchive]()
+    for arch in ["amd64", "arm64"] {
+        let name = "quietdesk-client_\(version)-\(build)_\(arch).deb"
+        let file = URL(fileURLWithPath: try required("--\(arch)-deb", in: options))
+        let path = "https://github.com/nXiaoK/QuietDesk/releases/download/v\(version)/\(name)"
+        guard file.lastPathComponent == name, let url = URL(string: path) else { throw ToolError.invalid("DEB 名称错误") }
+        let (size, hash) = try archiveDigest(file, maximum: 512 * 1_024 * 1_024)
+        packages[arch] = UpdateArchive(url: url, size: size, sha256: hash)
+    }
+    let value = LinuxManifest(schema: 1, version: version, build: Int(build), packages: packages)
+    let keys = try feedKeys(options)
+    if sign {
+        try writeSigned(value, prefix: LinuxManifest.prefix, keys: keys, output: required("--out", in: options))
+    } else {
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: required("--manifest", in: options)))
+        let raw = try SignedUpdateEnvelope.authenticate(bytes, publicKeys: keys, prefix: LinuxManifest.prefix)
+        guard try JSONDecoder().decode(LinuxManifest.self, from: raw) == value else {
+            throw ToolError.invalid("Linux 清单与 DEB 不一致")
+        }
+    }
+}
+
+private func rollout(_ options: [String: String], sign: Bool) throws {
+    let keys = try feedKeys(options)
+    let bytes = try Data(contentsOf: URL(fileURLWithPath: required("--policy", in: options)))
+    guard bytes.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
+    let raw = sign ? bytes : try SignedUpdateEnvelope.authenticate(bytes, publicKeys: keys, prefix: RolloutPolicy.signingPrefix)
+    let policy = try JSONDecoder().decode(RolloutPolicy.self, from: raw)
+    try policy.validate()
+    try policy.requireActive(at: Int64(Date().timeIntervalSince1970))
+    if !sign {
+        print(String(decoding: raw, as: UTF8.self))
+        return
+    }
+    // Never authorize an unverified or cross-platform manifest, even for the fallback.
+    let prefix: Data
+    switch policy.platform {
+    case "macos": prefix = UpdateManifestVerifier.signingPrefix
+    case "windows": prefix = WindowsUpdateManifestVerifier.signingPrefix
+    case "ios": prefix = IOSUpdateManifestVerifier.signingPrefix
+    case "android": prefix = AndroidUpdateManifestVerifier.signingPrefix
+    case "linux": prefix = LinuxManifest.prefix
+    default: throw UpdateManifestError.invalidField("platform")
+    }
+    struct Identity: Decodable { let schema: Int, version: String, build: Int }
+    func match(_ target: RolloutPolicy.Release, option: String) throws {
+        let data = try Data(contentsOf: URL(fileURLWithPath: required(option, in: options)))
+        let body = try SignedUpdateEnvelope.authenticate(data, publicKeys: keys, prefix: prefix)
+        let id = try JSONDecoder().decode(Identity.self, from: body)
+        guard id.schema == 1, id.version == target.version, id.build == target.build,
+              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == target.manifestSHA256 else {
+            throw ToolError.invalid("策略与签名清单不一致")
+        }
+    }
+    try match(policy.candidate, option: "--candidate-manifest")
+    if let fallback = policy.fallback {
+        try match(fallback, option: "--fallback-manifest")
+    } else if options["--fallback-manifest"] != nil {
+        throw ToolError.invalid("未声明备用版本")
+    }
+    try writeSigned(policy, prefix: RolloutPolicy.signingPrefix, keys: keys, output: required("--out", in: options))
+}
+
 private func checkKey(_ options: [String: String]) -> Int32 {
     do {
         struct Configuration: Decodable { let publicKeys: [UpdatePublicKey] }
@@ -649,6 +749,10 @@ do {
     case "verify-ios": try verifyIOS(options)
     case "sign-android": try signAndroid(options)
     case "verify-android": try verifyAndroid(options)
+    case "sign-linux": try linuxManifest(options, sign: true)
+    case "verify-linux": try linuxManifest(options, sign: false)
+    case "sign-policy": try rollout(options, sign: true)
+    case "verify-policy": try rollout(options, sign: false)
     case "check-key": exit(checkKey(options))
     default: break
     }

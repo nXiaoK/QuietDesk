@@ -173,37 +173,43 @@ impl RelayEndpoint {
         } else {
             trimmed
         };
-        if body.is_empty() || body.chars().any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\' | '%') || c.is_control()) {
+        if body.is_empty() || body.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(DeskError::invalid("中继地址应为 tls://IP或域名:端口，不包含路径或凭据"));
         }
-        let (host_part, port) = if let Some(rest) = body.strip_prefix('[') {
+        let parse_port = |raw: &str| {
+            raw.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| raw.parse::<u16>().ok())
+                .flatten()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| DeskError::invalid("中继端口无效"))
+        };
+        let (host, port) = if let Some(rest) = body.strip_prefix('[') {
             let Some((v6, after)) = rest.split_once(']') else {
                 return Err(DeskError::invalid("中继 IPv6 地址缺少右括号"));
             };
             let port = if after.is_empty() {
                 443
-            } else if let Some(p_str) = after.strip_prefix(':') {
-                p_str.parse::<u16>().map_err(|_| DeskError::invalid("中继端口无效"))?
+            } else if let Some(port) = after.strip_prefix(':') {
+                parse_port(port)?
             } else {
                 return Err(DeskError::invalid("中继 IPv6 地址格式无效"));
             };
-            if v6.parse::<Ipv6Addr>().is_err() {
-                return Err(DeskError::invalid("中继 IPv6 地址无效"));
-            }
-            (v6.to_string(), port)
-        } else if let Some((h, p_str)) = body.rsplit_once(':') {
-            if h.contains(':') {
-                return Err(DeskError::invalid("IPv6 中继地址请使用 [IPv6]:端口 格式"));
-            }
-            let port = p_str.parse::<u16>().map_err(|_| DeskError::invalid("中继端口无效"))?;
-            (h.trim().to_string(), port)
+            let ip = v6.parse::<Ipv6Addr>().map_err(|_| DeskError::invalid("中继 IPv6 地址无效"))?;
+            (ip.to_string(), port)
         } else {
-            (body.to_string(), 443)
+            let (host, port) = match body.split_once(':') {
+                Some((_, port)) if port.contains(':') => return Err(DeskError::invalid("IPv6 中继地址请使用 [IPv6]:端口 格式")),
+                Some((host, port)) => (host, parse_port(port)?),
+                None => (body, 443),
+            };
+            let host = host.strip_suffix('.').unwrap_or(host);
+            if host.split('.').any(str::is_empty) || !host.chars().all(|c| matches!(c, '.' | '-' | '_') || c.is_alphanumeric()) {
+                return Err(DeskError::invalid("中继主机无效"));
+            }
+            (host.to_lowercase(), port)
         };
-        if host_part.is_empty() || port == 0 {
-            return Err(DeskError::invalid("中继主机或端口无效"));
-        }
-        Ok(Self { host: host_part, port })
+        Ok(Self { host, port })
     }
 
     pub fn address(&self) -> String {
@@ -1330,6 +1336,43 @@ mod tests {
         let ep_v6 = RelayEndpoint::parse("[2001:db8::1]:8443").unwrap();
         assert_eq!(ep_v6.address(), "tls://[2001:db8::1]:8443");
         assert!(RelayEndpoint::parse("http://example.com:443").is_err());
+    }
+
+    #[test]
+    fn relay_endpoint_uses_canonical_identity() {
+        for (input, canonical) in [
+            ("tls://Relay.Example.:0443", "tls://relay.example:443"),
+            ("[2001:0DB8:0:0::1]", "tls://[2001:db8::1]:443"),
+            ("[::ffff:102:304]", "tls://[::ffff:1.2.3.4]:443"),
+        ] {
+            let endpoint = RelayEndpoint::parse(input).unwrap();
+            assert_eq!(endpoint.address(), canonical);
+            assert_eq!(endpoint, RelayEndpoint::parse(canonical).unwrap());
+        }
+        for invalid in [
+            "r elay.test",
+            "a\u{2003}b",
+            "relay :443",
+            "relay:+443",
+            "[::1]:+443",
+            "host:0",
+            "host:",
+            "host..",
+            ".host",
+            "a..b",
+            ".",
+            "[domain]",
+            "a/b",
+            "a@b",
+            "a#b",
+            "a?b",
+            "a%b",
+            "a\\b",
+            "2001:db8::1",
+            "[]:443",
+        ] {
+            assert!(RelayEndpoint::parse(invalid).is_err(), "accepted {invalid}");
+        }
     }
 
     #[test]

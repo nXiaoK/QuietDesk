@@ -34,12 +34,22 @@ fn now() -> i64 {
 pub struct Node {
     pub id: String,
     pub name: String,
+    #[serde(deserialize_with = "canonical_address")]
     pub address: String,
     pub pin: Option<String>,
     access: [u8; 32],
     #[serde(default)]
     pub disabled: bool,
 }
+// Older local stores can contain case variants and expanded IPv6 literals.
+// Canonicalize before row comparisons, including restored viewer references.
+fn canonical_address<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let raw = <String as serde::Deserialize>::deserialize(input)?;
+    RelayEndpoint::parse(&raw)
+        .map(|endpoint| endpoint.address())
+        .map_err(serde::de::Error::custom)
+}
+
 impl Node {
     pub fn parse(
         id: String,
@@ -414,6 +424,33 @@ pub fn modify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_endpoint_cannot_bypass_duplicate_check() {
+        let access = "11".repeat(32);
+        let mut stored =
+            Node::parse("1".into(), "old".into(), "relay.invalid", &access, None).unwrap();
+        stored.address = "tls://RELAY.invalid.:443".into();
+        let mut draft: Vec<Node> = serde_json::from_value(serde_json::json!([stored])).unwrap();
+        assert_eq!(draft[0].address, "tls://relay.invalid:443");
+        let mut open = Some(Editor::new(None, true));
+        open.as_mut()
+            .unwrap()
+            .address(
+                rpc::RelayAddress {
+                    name: "new".into(),
+                    address: "relay.invalid".into(),
+                },
+                true,
+            )
+            .unwrap_or_else(|_| panic!("valid endpoint refused"));
+        let save = Operation::StoreRelay(rpc::RelaySecret {
+            access,
+            fingerprint: None,
+        });
+        assert!(edit(&mut open, &mut draft, save, true, |_, _, _| unreachable!()).is_err());
+        assert_eq!(draft.len(), 1);
+    }
+
     #[test]
     fn editor_keeps_credentials_scoped_and_disabled_across_edits() {
         let mut draft = vec![];

@@ -65,7 +65,7 @@ impl Node {
             id,
             name,
             address: endpoint.address(),
-            pin: pin.map(str::to_string),
+            pin: pin.map(str::to_ascii_lowercase),
             access: parse_access_key(access)?,
             disabled: false,
         })
@@ -273,7 +273,11 @@ impl Editor {
         if access.trim().is_empty()
             && let Some(source) = &self.source
             && &source.address == endpoint
-            && source.pin.as_deref() == trust
+            && match (source.pin.as_deref(), trust) {
+                (Some(saved), Some(pin)) => saved.eq_ignore_ascii_case(pin),
+                (None, None) => true,
+                _ => false,
+            }
         {
             return Ok(source.rename(self.view.name.clone()));
         }
@@ -475,12 +479,20 @@ mod tests {
             })
         };
         let endpoint = "tls://relay.invalid:443";
-        let pin = "11".repeat(32);
+        let pin = "ab".repeat(32);
         let secret = "42".repeat(32);
         assert!(modify(&mut draft, &mut open, RelayStep::Add, None).is_ok());
         assert!(edit(&mut open, &mut draft, address(endpoint)).is_ok());
         assert!(edit(&mut open, &mut draft, save(&secret, Some("bad".into()))).is_err());
-        assert!(edit(&mut open, &mut draft, save(&secret, Some(pin.clone()))).is_ok());
+        assert!(
+            edit(
+                &mut open,
+                &mut draft,
+                save(&secret, Some(pin.to_ascii_uppercase()))
+            )
+            .is_ok()
+        );
+        assert_eq!(draft[0].pin.as_ref(), Some(&pin));
         let id = row_id(&draft[0].id, false);
         assert!(
             modify(
@@ -503,6 +515,16 @@ mod tests {
                 .contains(&secret)
         );
         assert!(edit(&mut open, &mut draft, save("", Some("22".repeat(32)))).is_err());
+        assert!(
+            edit(
+                &mut open,
+                &mut draft,
+                save("", Some(pin.to_ascii_uppercase()))
+            )
+            .is_ok()
+        );
+        assert!(modify(&mut draft, &mut open, RelayStep::Edit, Some(&id)).is_ok());
+        assert!(edit(&mut open, &mut draft, address(endpoint)).is_ok());
         assert!(edit(&mut open, &mut draft, save("", None)).is_ok());
         assert!(draft[0].disabled && draft[0].pin == Some(pin));
         assert!(

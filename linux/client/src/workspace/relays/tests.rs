@@ -316,7 +316,12 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
     assert!(!config.view(false, false).enabled);
     // Simulate an old settings file with registration still on for disabled rows.
     let mut legacy = config.settings.clone();
-    legacy.identities.iter_mut().find(|id| id.account.is_none()).unwrap().enabled = true;
+    legacy
+        .identities
+        .iter_mut()
+        .find(|id| id.account.is_none())
+        .unwrap()
+        .enabled = true;
     private::save(&dir, FILE, &legacy).unwrap();
     let mut config = Relays::load(&dir);
     config.enter();

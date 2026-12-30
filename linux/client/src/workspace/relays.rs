@@ -114,7 +114,11 @@ impl Relays {
         let blocked = stored.is_err();
         let mut settings = stored.unwrap_or_default();
         if !settings.local.iter().any(|node| !node.disabled) {
-            for identity in settings.identities.iter_mut().filter(|id| id.account.is_none()) {
+            for identity in settings
+                .identities
+                .iter_mut()
+                .filter(|id| id.account.is_none())
+            {
                 identity.enabled = false;
             }
         }

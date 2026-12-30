@@ -5,8 +5,12 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      use_self_hosted:
-        description: Queue Apple and Windows cross-builds on the CI Mac and desktop tests on CI Linux
+      use_self_hosted_macos:
+        description: Queue Apple checks and Windows cross-builds on the CI Mac
+        type: boolean
+        default: false
+      use_self_hosted_linux:
+        description: Run desktop UI tests on the CI Linux runner
         type: boolean
         default: false
 
@@ -21,7 +25,7 @@ jobs:
   # Only the owner can request the dedicated runners for a protected main build.
   # Job labels are fixed here. Dispatchers cannot supply arbitrary runs-on values.
   manual-runners:
-    if: inputs.use_self_hosted
+    if: inputs.use_self_hosted_macos || inputs.use_self_hosted_linux
     runs-on: ubuntu-24.04
     permissions: {}
     timeout-minutes: 3
@@ -36,7 +40,7 @@ jobs:
         run: test "$TRUSTED" = true
 
   select-macos:
-    if: ${{ !inputs.use_self_hosted }}
+    if: ${{ !inputs.use_self_hosted_macos }}
     uses: ./.github/workflows/select-macos-runners.yml
     with:
       candidates: check:quietdesk-gui windows-cross
@@ -49,11 +53,11 @@ jobs:
   windows-cross:
     needs: [select-macos, manual-runners]
     if: >-
-      ${{ !cancelled() && (!inputs.use_self_hosted ||
+      ${{ !cancelled() && (!inputs.use_self_hosted_macos ||
           (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
     # Split the two hosted jobs across pools. A rerun tries the other architecture.
     runs-on: >-
-      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac"]'))
+      ${{ (inputs.use_self_hosted_macos && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac"]'))
           || fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross
           || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
     # Cold hosted builds compile both Windows architectures after Clippy and interop.
@@ -227,10 +231,10 @@ jobs:
   desktop-ui:
     needs: manual-runners
     if: >-
-      ${{ !cancelled() && (!inputs.use_self_hosted ||
+      ${{ !cancelled() && (!inputs.use_self_hosted_linux ||
           (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
     runs-on: >-
-      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","Linux","X64","quietdesk-ci-linux"]'))
+      ${{ (inputs.use_self_hosted_linux && fromJSON('["self-hosted","Linux","X64","quietdesk-ci-linux"]'))
           || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -250,10 +254,10 @@ jobs:
   check:
     needs: [select-macos, manual-runners]
     if: >-
-      ${{ !cancelled() && (!inputs.use_self_hosted ||
+      ${{ !cancelled() && (!inputs.use_self_hosted_macos ||
           (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
     runs-on: >-
-      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac","quietdesk-gui"]'))
+      ${{ (inputs.use_self_hosted_macos && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac","quietdesk-gui"]'))
           || fromJSON(needs.select-macos.outputs.routes || '{}').check
           || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
     # The full native suite runs before the iOS simulator and Universal builds.

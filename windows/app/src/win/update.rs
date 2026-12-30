@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -29,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
-use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
@@ -154,19 +155,42 @@ pub struct PreparedUpdate {
     executable_digest: String,
 }
 
+// Keep a read-only sharing handle open between verification and process creation.
+// A second writer, delete or rename must fail while the verified file is in use.
+fn locked_digest(path: &Path) -> Result<(File, String), String> {
+    use std::io::Read;
+    let mut file = File::options().read(true).share_mode(FILE_SHARE_READ.0).open(path).map_err(|e| e.to_string())?;
+    let mut digest = Sha256Digest::new();
+    let mut buf = [0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let count = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if count == 0 {
+            return Ok((file, digest.finish_hex()));
+        }
+        total += count as u64;
+        if total > quietdesk_core::update::MAX_EXTRACTED_BYTES {
+            return Err("更新文件过大。".into());
+        }
+        digest.update(&buf[..count]);
+    }
+}
+
+fn lock_verified_file(path: &Path, expected: &str) -> Result<File, String> {
+    let (file, digest) = locked_digest(path)?;
+    if digest != expected {
+        return Err("更新文件已更改，请重新检查更新。".into());
+    }
+    Ok(file)
+}
+
 impl PreparedUpdate {
-    fn check_staged_file(&self) -> Result<(), String> {
+    fn check_staged_file(&self) -> Result<File, String> {
         let path = match &self.kind {
             PreparedUpdateKind::PortableSwap { staged_exe, .. } => staged_exe,
             PreparedUpdateKind::InnoSetupSilent { installer_exe, .. } | PreparedUpdateKind::ElevatedInstaller { installer_exe, .. } => installer_exe,
         };
-        let file = File::open(path).map_err(|e| e.to_string())?;
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, quietdesk_core::update::MAX_EXTRACTED_BYTES + 1), &mut bytes).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > quietdesk_core::update::MAX_EXTRACTED_BYTES || sha256_hex(&bytes) != self.executable_digest {
-            return Err("更新文件已更改，请重新检查更新。".into());
-        }
-        Ok(())
+        lock_verified_file(path, &self.executable_digest)
     }
 
     pub fn requires_elevation(&self) -> bool {
@@ -632,6 +656,10 @@ pub fn stage_update(
         format!("读取更新归档失败：{e}")
     })?;
     let _ = fs::remove_file(&archive_path);
+    if zip_bytes.len() as u64 != pkg.portable.size || sha256_hex(&zip_bytes) != pkg.portable.sha256 {
+        cleanup_staging(&staging_dir);
+        return Err("更新归档已更改，请重新检查更新。".into());
+    }
     let ExtractedPortableUpdate { executable, license, third_party_opus } = extract_portable_zip(&zip_bytes, arch).map_err(|e| {
         cleanup_staging(&staging_dir);
         e.to_string()
@@ -684,6 +712,8 @@ pub fn launch_detached_installer(
     launch_options: LaunchOptions,
     cancel: &AtomicBool,
 ) -> Result<PendingInstallerProcess, String> {
+    // The manual confirmation dialog can stay open after the worker verified the file.
+    let _staged = prepared.check_staged_file()?;
     if let PreparedUpdateKind::ElevatedInstaller { installer_exe, install_dir, .. } = &prepared.kind {
         run_elevated_setup(installer_exe, install_dir)?;
         return Err("__ELEVATED_HANDOFF__".into());
@@ -702,6 +732,13 @@ pub fn launch_detached_installer(
             InstallPlanMode::InnoSetup { installer_exe: installer_exe.clone(), staging_dir: staging_dir.clone(), install_dir: install_dir.clone() },
         ),
         PreparedUpdateKind::ElevatedInstaller { .. } => unreachable!(),
+    };
+
+    let _helper = if matches!(prepared.kind, PreparedUpdateKind::InnoSetupSilent { .. }) {
+        let (_, expected) = locked_digest(application_exe)?;
+        Some(lock_verified_file(&helper_binary, &expected)?)
+    } else {
+        None
     };
 
     let plan_file = updates_root.join("install-plan.json");
@@ -731,6 +768,7 @@ pub fn launch_detached_installer(
     let mut child = Command::new(&helper_binary)
         .arg(INSTALL_HELPER_ARG)
         .arg(&plan_file)
+        .arg(&prepared.executable_digest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -878,8 +916,18 @@ fn spawn_application(application_exe: &Path, arg: Option<&str>) -> std::io::Resu
     }
 }
 
-pub fn perform_installation(plan: &InstallPlan, plan_path: &Path, wait_timeout: Duration, restart_timeout: Duration) -> Result<(), String> {
+fn perform_installation(plan: &InstallPlan, plan_path: &Path, expected: Option<&str>, wait_timeout: Duration, restart_timeout: Duration) -> Result<(), String> {
     validate_plan(plan, plan_path)?;
+    // A portable helper may be launched by an older client without a digest.
+    // The silent Inno helper is a copy of this client and must pin its installer
+    // before signaling readiness, while the parent still holds its own lock.
+    let staged = match (&plan.mode, expected) {
+        (InstallPlanMode::Portable { staged_exe, .. }, Some(digest)) => Some(lock_verified_file(staged_exe, digest)?),
+        (InstallPlanMode::Portable { .. }, None) => None,
+        (InstallPlanMode::InnoSetup { installer_exe, .. }, Some(digest)) => Some(lock_verified_file(installer_exe, digest)?),
+        (InstallPlanMode::InnoSetup { .. }, None) => return Err("缺少安装程序校验信息。".into()),
+    };
+    fs::write(&plan.ready_file, b"ready").map_err(|e| e.to_string())?;
     wait_for_process_exit(plan.parent_pid, wait_timeout)?;
 
     match &plan.mode {
@@ -958,6 +1006,7 @@ pub fn perform_installation(plan: &InstallPlan, plan_path: &Path, wait_timeout: 
         }
     }
 
+    drop(staged);
     let message = if plan.launch_options.automatic { format!("已自动更新到 {}", plan.version) } else { format!("已更新到 {}", plan.version) };
     let result = InstallationResult { version: plan.version.clone(), build: plan.build, succeeded: true, message, launch_options: plan.launch_options };
     atomic_write_json(&result, &plan.result_file)?;
@@ -1006,8 +1055,7 @@ pub fn run_special_mode_if_requested() -> bool {
     if validate_plan(&plan, &plan_path).is_err() {
         return true;
     }
-    let _ = fs::write(&plan.ready_file, b"ready");
-    if let Err(error) = perform_installation(&plan, &plan_path, Duration::from_secs(30), Duration::from_secs(15)) {
+    if let Err(error) = perform_installation(&plan, &plan_path, args.get(3).map(String::as_str), Duration::from_secs(30), Duration::from_secs(15)) {
         let failed =
             InstallationResult { version: plan.version.clone(), build: plan.build, succeeded: false, message: error, launch_options: plan.launch_options };
         let _ = atomic_write_json(&failed, &plan.result_file);
@@ -1385,7 +1433,7 @@ impl WindowUpdater {
         let events = self.events.clone();
         let hwnd = window.0 as isize;
         std::thread::spawn(move || {
-            let outcome = prepared.check_staged_file().and_then(|()| revalidate(&config, &cancel));
+            let outcome = prepared.check_staged_file().and_then(|_| revalidate(&config, &cancel));
             if !cancel.load(Ordering::Acquire) {
                 events.lock().unwrap().push(WorkerEvent::InstallChecked { automatic, outcome });
                 let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), wm_event, WPARAM(0), LPARAM(0)) };
@@ -1898,7 +1946,16 @@ mod tests {
 
         // Corrupt staged file first to verify automatic rollback leaves v1 untouched.
         let good_staged = fs::read(staged_exe).unwrap();
-        fs::write(staged_exe, b"corrupt-not-pe").unwrap();
+        let guard = prepared.check_staged_file().unwrap();
+        assert!(fs::write(staged_exe, b"changed").is_err());
+        assert!(fs::rename(staged_exe, staging_dir.join("moved.exe")).is_err());
+        drop(guard);
+        // Replace with another valid executable after verification. Launch must
+        // reject the digest before writing a plan or starting any process.
+        fs::write(staged_exe, &v1_exe_bytes).unwrap();
+        let rejected = launch_detached_installer(&prepared, &app_exe, &updates_dir, LaunchOptions::default(), &cancel);
+        assert_eq!(rejected.err().as_deref(), Some("更新文件已更改，请重新检查更新。"));
+        assert!(!updates_dir.join("install-plan.json").exists());
         assert!(prepared.check_staged_file().is_err());
         let bad_plan_path = updates_dir.join("install-plan.json");
         let bad_plan = InstallPlan {
@@ -1920,7 +1977,7 @@ mod tests {
             launch_options: LaunchOptions { automatic: true, resume_host_sharing: true, minimize_on_launch: false },
         };
         atomic_write_json(&bad_plan, &bad_plan_path).unwrap();
-        assert!(perform_installation(&bad_plan, &bad_plan_path, Duration::from_secs(5), Duration::from_secs(1)).is_err());
+        assert!(perform_installation(&bad_plan, &bad_plan_path, Some(&prepared.executable_digest), Duration::from_secs(5), Duration::from_secs(1)).is_err());
         assert_eq!(fs::read(&app_exe).unwrap(), v1_exe_bytes);
 
         // Restore valid staged executable and run full atomic swap + result consumption.
@@ -1945,7 +2002,8 @@ mod tests {
             launch_options: LaunchOptions { automatic: true, resume_host_sharing: true, minimize_on_launch: true },
         };
         atomic_write_json(&plan, &plan_path).unwrap();
-        perform_installation(&plan, &plan_path, Duration::from_secs(5), Duration::from_secs(1)).expect("atomic swap succeeds");
+        perform_installation(&plan, &plan_path, Some(&prepared.executable_digest), Duration::from_secs(5), Duration::from_secs(1))
+            .expect("atomic swap succeeds");
         assert_eq!(fs::read(&app_exe).unwrap(), v2_exe_bytes);
         assert_eq!(fs::read(app_dir.join("LICENSE")).unwrap(), b"MIT\n");
 

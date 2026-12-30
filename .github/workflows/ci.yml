@@ -115,6 +115,8 @@ jobs:
 
   windows-installer:
     needs: windows-cross
+    # One runner selection job is always skipped. Only the cross-build must succeed.
+    if: ${{ !cancelled() && needs.windows-cross.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 25
     permissions:

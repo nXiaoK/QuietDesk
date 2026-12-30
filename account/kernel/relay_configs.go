@@ -71,6 +71,17 @@ func (k *Kernel) watchRelayConfigs(active session) {
 			response.Nodes, err = nil, nil
 		}
 		if err != nil {
+			// A denied refresh revokes use of the previous account credentials
+			// immediately, even if a gateway returned a non-JSON error page.
+			// Preserve normal retry behavior for transient connectivity failures.
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+				k.mu.Lock()
+				if k.sessionCurrentLocked(active) && k.relayRefreshEpoch == epoch {
+					k.relayConfigs = nil
+					k.refreshLocked()
+				}
+				k.mu.Unlock()
+			}
 			k.handleSessionError(active, err)
 			if active.ctx.Err() != nil {
 				return

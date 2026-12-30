@@ -11,8 +11,8 @@
     <string name="profile_current">This device</string>
     <string name="profile_preferences">Preferences and maintenance</string>
     <string name="profile_network">Network and connections</string>
-    <string name="profile_advanced">Advanced relays</string>
-    <string name="profile_manual">Offline relays and certificates</string>
+    <string name="profile_advanced">Self-hosted relays</string>
+    <string name="profile_manual">Manage local relays and certificates</string>
     <string name="profile_notes">Session notes</string>
     <string name="profile_login">Sign in or add an account</string>
     <string name="profile_details">Open account details</string>

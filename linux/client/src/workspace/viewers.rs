@@ -307,6 +307,9 @@ pub(super) struct Viewer {
     preview: Arc<Mutex<Preview>>,
     pub key: Option<Device>,
     pub node: Option<Box<crate::desktop::relay::Node>>,
+    // A child keeps its own private copy of the relay for reconnects. Freeze
+    // edits until that child exits, including while it is reconnecting.
+    pub saved_local_relay: bool,
     pending: Option<Remember>,
     connected: std::sync::mpsc::Receiver<(String, String)>,
     pub id: String,
@@ -351,6 +354,7 @@ impl Viewer {
         title: String,
         pending: Option<Remember>,
         history: super::diagnostics::Sink,
+        saved_local_relay: bool,
     ) -> crate::Result<Self> {
         let identity = match &launch.target {
             Endpoint::Identity(info) => Some(Arc::new(Mutex::new(Gate::new(info)))),
@@ -388,6 +392,7 @@ impl Viewer {
         let preview = Arc::new(Mutex::new(Preview::default()));
         let requests = Arc::new(Mutex::new(navigation::Requests::default()));
         let viewer = Self {
+            saved_local_relay,
             requests: requests.clone(),
             local_peer: navigation::local_peer(&launch, &context),
             preview: preview.clone(),

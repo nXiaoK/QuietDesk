@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -14,6 +15,7 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +48,7 @@ public final class RelayNodeStore {
         public final String fingerprint;
         public final String peerAssist; // "automatic", "on", "off"
         public final String accountRelayID;
+        public final boolean enabled;
         private final String keyVersion;
 
         public RelayNode(
@@ -59,11 +62,12 @@ public final class RelayNodeStore {
 
         private RelayNode(String endpoint, String name, String pinnedCertBase64, String fingerprint,
                           String peerAssist, String accountRelayID) {
-            this(endpoint, name, pinnedCertBase64, fingerprint, peerAssist, accountRelayID, "");
+            this(endpoint, name, pinnedCertBase64, fingerprint, peerAssist, accountRelayID, "", true);
         }
 
         private RelayNode(String endpoint, String name, String pinnedCertBase64, String fingerprint,
-                          String peerAssist, String accountRelayID, String keyVersion) {
+                          String peerAssist, String accountRelayID, String keyVersion, boolean enabled) {
+            this.enabled = enabled;
             this.keyVersion = keyVersion;
             this.endpoint = endpoint == null ? "" : endpoint.trim();
             this.name = name == null ? "" : name.trim();
@@ -80,7 +84,7 @@ public final class RelayNodeStore {
 
         public String displayTitle() {
             String title = name.isEmpty() ? endpoint : (name + " (" + endpoint + ")");
-            return accountRelayID.isEmpty() ? title : MobileStrings.get(R.string.record_relay_account, title);
+            return MobileStrings.get(accountRelayID.isEmpty() ? R.string.record_relay_local : R.string.record_relay_account, title);
         }
 
         public JSONObject toJson() throws JSONException {
@@ -91,10 +95,12 @@ public final class RelayNodeStore {
             obj.put("fingerprint", fingerprint);
             obj.put("peerAssist", peerAssist);
             if (!keyVersion.isEmpty()) obj.put("keyVersion", keyVersion);
+            if (!enabled) obj.put("disabled", true);
             return obj;
         }
 
         public static RelayNode fromJson(JSONObject obj) throws JSONException {
+            if (obj.has("disabled") && !(obj.get("disabled") instanceof Boolean)) throw new JSONException("Invalid relay state");
             String version = obj.optString("keyVersion");
             if (!version.isEmpty() && !UUID.fromString(version).toString().equals(version))
                 throw new JSONException("Invalid key reference");
@@ -103,7 +109,7 @@ public final class RelayNodeStore {
                     obj.optString("name", ""),
                     obj.optString("pinnedCertBase64", ""),
                     obj.optString("fingerprint", ""),
-                    obj.optString("peerAssist", "automatic"), "", version);
+                    obj.optString("peerAssist", "automatic"), "", version, !obj.optBoolean("disabled"));
         }
     }
 
@@ -123,52 +129,88 @@ public final class RelayNodeStore {
                     && accessKey.equals(current.accessKey);
         }
 
+        /** Only the local JNI host receives this request. Stored pairing keys
+         * use groups of eight hex digits, synced access keys are ungrouped. */
+        public JSONObject hostRegistration() throws JSONException {
+            String hex = accessKey.replace("-", "");
+            if (!hex.matches("[0-9a-fA-F]{64}")) throw new JSONException("Invalid relay key");
+            byte[] bytes = new byte[32];
+            for (int i = 0; i < bytes.length; i++) {
+                bytes[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            }
+            JSONObject item = new JSONObject().put("endpoint", node.endpoint).put("peerAssist", node.peerAssist)
+                    .put("accessKeyBase64", Base64.getEncoder().encodeToString(bytes));
+            if (!node.pinnedCertBase64.isEmpty()) item.put("pinnedCertDerBase64", node.pinnedCertBase64);
+            if (!node.fingerprint.isEmpty()) item.put("pinnedCertSha256Hex", node.fingerprint);
+            return item;
+        }
+
         public void addViewerCredentials(JSONObject config) throws JSONException {
             config.put("relayAccessKey", accessKey);
             if (node == null) return;
             config.put("relayPeerAssist", node.peerAssist);
             if (!node.pinnedCertBase64.isEmpty()) config.put("relayPinnedCert", node.pinnedCertBase64);
-            if (!node.accountRelayID.isEmpty() && !node.fingerprint.isEmpty()) {
+            if (!node.fingerprint.isEmpty()) {
                 config.put("relayCertSHA256", node.fingerprint);
             }
         }
     }
 
-    private final Context app;
+    interface Secrets {
+        String loadRelayAccessKey(String id);
+        void saveRelayAccessKey(String id, String accessKey) throws Exception;
+        void deleteRelayAccessKey(String id);
+    }
+
+    private final Supplier<JSONObject> accountState;
     private final File storageFile;
-    private final SecureCredentialStore secrets;
+    private final Secrets secrets;
     private final List<RelayNode> nodes = new ArrayList<>();
     private boolean damaged;
+    private final Set<Runnable> localChanges = new HashSet<>();
+
+    public synchronized void addListener(Runnable listener) { localChanges.add(listener); }
+    public synchronized void removeListener(Runnable listener) { localChanges.remove(listener); }
+
+    private void notifyLocalChanges() {
+        for (Runnable listener : List.copyOf(localChanges)) listener.run();
+    }
 
     public RelayNodeStore(Context context, SecureCredentialStore secrets) {
-        this.app = context.getApplicationContext();
-        this.storageFile = new File(app.getFilesDir(), "relay_nodes.json");
+        this(context.getFilesDir(), secrets, AccountManager.get(context.getApplicationContext())::state);
+    }
+
+    RelayNodeStore(File directory, Secrets secrets, Supplier<JSONObject> accountState) {
+        this.storageFile = new File(directory, "relay_nodes.json");
+        this.accountState = accountState;
         this.secrets = secrets;
         load();
     }
 
     public synchronized List<RelayNode> list() {
         List<RelayNode> result = new ArrayList<>(nodes);
-        Set<String> manual = new HashSet<>();
-        for (RelayNode node : nodes) manual.add(comparableEndpoint(node.endpoint));
-        for (Resolved entry : accountNodes()) {
-            if (!manual.contains(comparableEndpoint(entry.node.endpoint))) result.add(entry.node);
-        }
+        for (Resolved entry : accountNodes()) result.add(entry.node);
         return result;
     }
 
+    /** Manual editors never read the synced node, even when the addresses coincide. */
     public synchronized RelayNode find(String endpoint) {
-        if (endpoint == null || endpoint.isEmpty()) return null;
-        RelayNode manual = manualNode(endpoint);
-        if (manual != null) return manual;
-        Resolved synced = accountNode(endpoint);
-        return synced == null ? null : synced.node;
+        return endpoint == null || endpoint.isEmpty() ? null : manualNode(endpoint);
+    }
+
+    public synchronized List<RelayNode> selectableNodes() {
+        List<RelayNode> result = list();
+        result.removeIf(node -> !node.enabled);
+        return result;
     }
 
     public synchronized List<Resolved> resolvedNodes() {
         List<Resolved> result = new ArrayList<>();
         Set<String> manual = new HashSet<>();
+        // A host can register a given device only once at an endpoint.
+        // A disabled local node cannot suppress an independently granted account node.
         for (RelayNode node : nodes) {
+            if (!node.enabled) continue;
             manual.add(comparableEndpoint(node.endpoint));
             String key = secrets.loadRelayAccessKey(node.keyAccount());
             if (key != null && !key.isEmpty()) result.add(new Resolved(node, key));
@@ -181,17 +223,17 @@ public final class RelayNodeStore {
 
     public synchronized Resolved resolve(String endpoint, String requiredAccountRelayID) {
         RelayNode manual = manualNode(endpoint);
-        return choose(requiredAccountRelayID, manual, accountNode(endpoint),
-                () -> secrets.loadRelayAccessKey(manual == null ? accountKey(normalizeEndpoint(endpoint)) : manual.keyAccount()));
+        Resolved synced = requiredAccountRelayID == null || requiredAccountRelayID.isEmpty() ? null : accountNode(endpoint);
+        return choose(requiredAccountRelayID, manual, synced, () -> secrets.loadRelayAccessKey(manual.keyAccount()));
     }
 
     // A saved account binding requires that exact login and config, including
     // its own certificate pin. An offline entry can share the endpoint.
-    static Resolved choose(String required, RelayNode manual, Resolved synced, java.util.function.Supplier<String> key) {
+    static Resolved choose(String required, RelayNode manual, Resolved synced, Supplier<String> key) {
         if (required != null && !required.isEmpty()) {
             return synced != null && required.equals(synced.node.accountRelayID) ? synced : null;
         }
-        if (manual == null && synced != null) return synced;
+        if (manual == null || !manual.enabled || !manual.accountRelayID.isEmpty()) return null;
         String local = key.get();
         return local == null || local.isEmpty() ? null : new Resolved(manual, local);
     }
@@ -219,7 +261,7 @@ public final class RelayNodeStore {
     }
 
     private List<Resolved> accountNodes() {
-        return accountNodes(AccountManager.get(app).state());
+        return accountNodes(accountState.get());
     }
 
     static List<Resolved> accountNodes(JSONObject state) {
@@ -305,7 +347,7 @@ public final class RelayNodeStore {
         RelayNode previous = manualNode(normalized);
         if (previous != null) normalized = previous.endpoint;
         RelayNode updated = new RelayNode(normalized, name, pinnedCertBase64, fingerprint, peerAssist,
-                "", UUID.randomUUID().toString());
+                "", UUID.randomUUID().toString(), previous == null || previous.enabled);
         List<RelayNode> next = new ArrayList<>(nodes);
         if (previous == null) next.add(updated);
         else next.set(next.indexOf(previous), updated);
@@ -317,7 +359,21 @@ public final class RelayNodeStore {
             throw failure;
         }
         if (previous != null) secrets.deleteRelayAccessKey(previous.keyAccount());
+        notifyLocalChanges();
         return updated;
+    }
+
+    public synchronized boolean setEnabled(RelayNode reviewed, boolean enabled) {
+        if (damaged || reviewed == null || !reviewed.accountRelayID.isEmpty() || manualNode(reviewed.endpoint) != reviewed) {
+            return false;
+        }
+        List<RelayNode> next = new ArrayList<>(nodes);
+        next.set(next.indexOf(reviewed), new RelayNode(reviewed.endpoint, reviewed.name, reviewed.pinnedCertBase64,
+                reviewed.fingerprint, reviewed.peerAssist, "", reviewed.keyVersion, enabled));
+        try { persistLocked(next); }
+        catch (Exception failure) { return false; }
+        notifyLocalChanges();
+        return true;
     }
 
     public synchronized boolean remove(String endpoint) {
@@ -329,6 +385,7 @@ public final class RelayNodeStore {
         try { persistLocked(next); }
         catch (Exception failure) { return false; }
         secrets.deleteRelayAccessKey(existing.keyAccount());
+        notifyLocalChanges();
         return true;
     }
 

@@ -93,6 +93,8 @@ export function Sections({ section }: { section: Section }) {
         {link("quality", Monitor, t("共享画质与后台运行", "Quality and background operation"))}
         {link("assistance", HandHelping, t("临时协助", "Temporary assistance"))}
         {link("mappings", Cable, t("端口映射", "Port mappings"))}
+        {link("relay", Radio, t("自建中继", "Self-hosted relays"),
+          t("添加或检测本机节点，管理共享时的中继登记。", "Add and check local relays or manage registration while sharing."))}
         {link("proxy", Route, t("出站代理", "Outbound proxy"))}
       </section>
       {!!preferences.length && <section>
@@ -110,10 +112,6 @@ export function Sections({ section }: { section: Section }) {
         <Row icon={HardDrive} title="QuietDesk" subtitle={state.version + " (" + state.build + ") · " + ({ mac: "macOS", windows: "Windows", linux: "Linux" })[state.platform]} />
         {link("updates", RefreshCw, t("检查更新", "Check for updates"))}
       </section>
-      {!signedIn && available("relay") && <details className="panel">
-        <summary className="cursor-pointer px-5 py-4 font-medium">{t("高级网络设置", "Advanced network settings")}</summary>
-        {link("relay", Radio, t("离线手动中继", "Manual relay"))}
-      </details>}
     </>}
   </div>
 }

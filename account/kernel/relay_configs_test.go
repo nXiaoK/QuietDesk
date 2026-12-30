@@ -54,7 +54,14 @@ func TestRelayConfigsRefreshAndLogoutClearMemory(t *testing.T) {
 				fixtureFailure(w, wire.CodeBadSignature)
 				return true
 			}
+			if r.Method != http.MethodGet || r.ContentLength > 0 {
+				t.Error("the account client must only read synced relay configurations")
+			}
 			readCount.Add(1)
+			if revision.Load() == 5 {
+				http.Error(w, "not permitted", http.StatusForbidden)
+				return true
+			}
 			if hold.Swap(false) {
 				close(requestStarted)
 				<-r.Context().Done()
@@ -133,8 +140,12 @@ func TestRelayConfigsRefreshAndLogoutClearMemory(t *testing.T) {
 	})
 	advance(4)
 	waitFor(t, func() bool { return len(k.Snapshot().RelayConfigs) == 1 })
-	hold.Store(true)
 	advance(5)
+	waitFor(t, func() bool { return len(k.Snapshot().RelayConfigs) == 0 })
+	advance(6)
+	waitFor(t, func() bool { return len(k.Snapshot().RelayConfigs) == 1 })
+	hold.Store(true)
+	advance(7)
 	select {
 	case <-requestStarted:
 	case <-time.After(3 * time.Second):

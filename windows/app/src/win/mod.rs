@@ -33,6 +33,7 @@ mod host_cursor;
 mod id_session;
 pub mod local_mute;
 mod local_privacy;
+mod local_relays;
 mod localization;
 mod tool_route;
 mod video_stats;

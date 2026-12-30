@@ -35,7 +35,6 @@ struct MobileRelaySettingsSheet: View {
     @State private var probeStatusByNode: [String: String] = [:]
     @State private var probingNodeID: String?
 
-    @State private var manual = false
     @State private var deleting: MobileRelayStore.OfflineRevision?
 
     var body: some View {
@@ -43,25 +42,22 @@ struct MobileRelaySettingsSheet: View {
             List {
                 Section {
                     Button {
-                        editorRoute = .scanner
+                        editorRoute = .manual(nil)
                     } label: {
-                        Label(QuietDeskText.text("扫码导入中继"), systemImage: "qrcode.viewfinder")
+                        Label(QuietDeskText.text("添加中继"), systemImage: "plus")
                             .frame(maxWidth: .infinity, minHeight: 34)
                     }
                     .buttonStyle(.borderedProminent)
-                    DisclosureGroup(QuietDeskText.text("高级手动填写"), isExpanded: $manual) {
-                        Button {
-                            editorRoute = .manual(nil)
-                        } label: {
-                            Label(QuietDeskText.text("添加离线节点"), systemImage: "plus")
-                        }
+                    Button { editorRoute = .scanner } label: {
+                        Label(QuietDeskText.text("扫码导入中继"), systemImage: "qrcode.viewfinder")
                     }
+                    .buttonStyle(.bordered)
                 } footer: {
-                    Text(QuietDeskText.text("账号节点自动同步。离线节点只保存在本机，可用于手动连接。"))
+                    Text(QuietDeskText.text("本机中继只保存在此设备上。接入码不会上传到账号，也不会自动加入互助或计费。"))
                 }
-                Section(QuietDeskText.text("离线中继")) {
+                Section(QuietDeskText.text("本机中继")) {
                     if nodes.allSatisfy({ $0.accountRelayID != nil }) {
-                        Text(QuietDeskText.text("尚未配置离线节点")).foregroundStyle(.secondary)
+                        Text(QuietDeskText.text("尚未添加本机中继")).foregroundStyle(.secondary)
                     }
                     ForEach(nodes.filter { $0.accountRelayID == nil }) { node in
                         row(node)
@@ -82,7 +78,7 @@ struct MobileRelaySettingsSheet: View {
                     }
                 }
             }
-            .navigationTitle(QuietDeskText.text("高级中继"))
+            .navigationTitle(QuietDeskText.text("自建中继"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -97,7 +93,6 @@ struct MobileRelaySettingsSheet: View {
                     MobileQRScannerSheet(onRelay: { code in
                         editorRoute = .review(code, relayStore.offlineRevision(code.endpoint))
                     }, onManualEntry: {
-                        manual = true
                         editorRoute = .manual(nil)
                     })
                 case .manual(let current):
@@ -108,7 +103,7 @@ struct MobileRelaySettingsSheet: View {
                     MobileRelayExportSheet(revision: current, store: relayStore)
                 }
             }
-            .alert(QuietDeskText.text("删除离线节点"), isPresented: Binding(
+            .alert(QuietDeskText.text("删除本机中继"), isPresented: Binding(
                 get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { current in
                 Button(QuietDeskText.text("删除"), role: .destructive) {
                     do {
@@ -137,11 +132,23 @@ struct MobileRelaySettingsSheet: View {
             } else {
                 Text(QuietDeskText.text("使用系统信任证书")).font(.caption).foregroundStyle(.secondary)
             }
+            if node.accountRelayID == nil {
+                Toggle(QuietDeskText.text("启用本机中继"), isOn: Binding(
+                    get: { node.isEnabled },
+                    set: { enabled in
+                        guard let current = revision(node) else { return }
+                        do {
+                            try relayStore.setEnabled(enabled, reviewed: current)
+                            changed()
+                        } catch { probeStatusByNode[node.id] = error.localizedDescription }
+                    }
+                )).font(.subheadline)
+            }
             HStack(spacing: 8) {
                 Button { runInspect(node) } label: {
                     if probingNodeID == node.id { ProgressView() }
                     else { Label(QuietDeskText.text("测速与鉴权"), systemImage: "speedometer") }
-                }.disabled(probingNodeID != nil)
+                }.disabled(probingNodeID != nil || !node.isEnabled)
                 Spacer(minLength: 0)
                 if node.accountRelayID == nil {
                     Button {
@@ -156,7 +163,7 @@ struct MobileRelaySettingsSheet: View {
                             Label(QuietDeskText.text("编辑节点"), systemImage: "pencil")
                         }
                         Button(role: .destructive) { deleting = revision(node) } label: {
-                            Label(QuietDeskText.text("删除离线节点"), systemImage: "trash")
+                            Label(QuietDeskText.text("删除本机中继"), systemImage: "trash")
                         }
                     } label: {
                         Label(QuietDeskText.text("更多"), systemImage: "ellipsis").labelStyle(.iconOnly)
@@ -190,7 +197,7 @@ struct MobileRelaySettingsSheet: View {
     }
 
     private func runInspect(_ node: MobileRelayNodeRecord) {
-        let current = relayStore.offlineRevision(node.endpoint)
+        let current = node.accountRelayID == nil ? relayStore.offlineRevision(node.endpoint) : nil
         probingNodeID = node.id
         Task {
             do {
@@ -200,13 +207,15 @@ struct MobileRelaySettingsSheet: View {
                 let ver = info.versionStatus.badgeText
                 await MainActor.run {
                     if probingNodeID == node.id { probingNodeID = nil }
-                    guard relayStore.node(for: node.endpoint) == node, relayStore.offlineRevision(node.endpoint) == current else { return }
+                    guard relayStore.node(for: node.endpoint, requiring: node.accountRelayID) == node,
+                          current == nil || relayStore.offlineRevision(node.endpoint) == current else { return }
                     probeStatusByNode[node.id] = [QuietDeskText.text("节点在线"), rttText, ver, caps].joined(separator: " · ")
                 }
             } catch {
                 await MainActor.run {
                     if probingNodeID == node.id { probingNodeID = nil }
-                    guard relayStore.node(for: node.endpoint) == node, relayStore.offlineRevision(node.endpoint) == current else { return }
+                    guard relayStore.node(for: node.endpoint, requiring: node.accountRelayID) == node,
+                          current == nil || relayStore.offlineRevision(node.endpoint) == current else { return }
                     probeStatusByNode[node.id] = QuietDeskText.text("检测失败。请检查地址、证书和接入密钥。")
                 }
             }

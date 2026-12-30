@@ -25,7 +25,7 @@ extension WorkspacePanels {
         let viewer = models.viewer
         let value = RPC.MacPreferences(scaling: viewer.canvasScalingMode.rawValue, resize: viewer.windowFollowsPicture,
                                        cursor: viewer.lowLatencyCursorEnabled, audio: viewer.remoteAudioEnabled,
-                                       idle: !viewer.disableIdleAutoPause, strategy: viewer.relayEnabled ? viewer.relayStrategy.rawValue : nil)
+                                       idle: !viewer.disableIdleAutoPause, strategy: viewer.canDialRelay ? viewer.relayStrategy.rawValue : nil)
         let prefs = viewer.shortcutPreferences
         let bindings = LocalControlShortcut.allCases.map { action in
             let combo = prefs.combo(for: action)
@@ -51,7 +51,7 @@ extension WorkspacePanels {
             guard let scaling = RemoteCanvasScalingMode(rawValue: input.scaling) else {
                 throw RPC.Failure.invalid("scaling", t("请选择缩放方式。", "Choose a scaling mode."))
             }
-            guard viewer.relayEnabled == (input.strategy != nil) else { throw RPC.Failure.stale }
+            guard viewer.canDialRelay == (input.strategy != nil) else { throw RPC.Failure.stale }
             if let raw = input.strategy {
                 guard let strategy = RelayConnectionStrategy(rawValue: raw) else {
                     throw RPC.Failure.invalid("strategy", t("请选择连接策略。", "Choose a connection strategy."))

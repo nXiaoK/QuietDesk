@@ -904,21 +904,40 @@ public final class MainActivity extends Activity {
         strategy.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, ui.icon(Icon.CHEVRON, 16, ui.muted), null);
         addSpaced(advanced, labeledControl(getString(R.string.dialogs_strategy), strategy), 13);
 
-        List<RelayNodeStore.RelayNode> nodes = store.relays.list();
+        List<RelayNodeStore.RelayNode> nodes = store.relays.selectableNodes();
         String relayAddress = orEmpty(initialRelayEndpoint);
-        if (relayAddress.isEmpty() && !nodes.isEmpty()) relayAddress = nodes.get(0).endpoint;
+        DeviceRecord prior = store.findById(editingId);
+        String[] selectedAccountRelayID = {prior == null ? "" : prior.accountRelayID};
+        if (relayAddress.isEmpty() && !nodes.isEmpty()) {
+            relayAddress = nodes.get(0).endpoint;
+            selectedAccountRelayID[0] = nodes.get(0).accountRelayID;
+        }
 
         LinearLayout relay = ui.vertical();
         EditText relayEndpoint = ui.input(getString(R.string.dialogs_endpoint), relayAddress,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         addSpaced(relay, field(getString(R.string.dialogs_address), relayEndpoint), 12);
+        TextView relaySource = ui.text("", 13, ui.muted, false);
+        Runnable showSource = () -> relaySource.setText(selectedAccountRelayID[0].isEmpty()
+                ? R.string.relay_local : R.string.relay_account);
+        showSource.run();
+        addSpaced(relay, relaySource, 4);
+        relayEndpoint.addTextChangedListener(onTextChanged(() -> {
+            selectedAccountRelayID[0] = "";
+            showSource.run();
+        }));
         if (!nodes.isEmpty()) {
             Button chooseNode = inlineButton(getString(R.string.dialogs_saved_relays), Icon.CHEVRON);
             chooseNode.setOnClickListener(view -> {
                 String[] items = new String[nodes.size()];
                 for (int index = 0; index < nodes.size(); index++) items[index] = nodes.get(index).displayTitle();
                 ui.alert().setTitle(getString(R.string.dialogs_choose_relay)).setItems(items,
-                        (ignored, which) -> relayEndpoint.setText(nodes.get(which).endpoint)).show();
+                        (ignored, which) -> {
+                            RelayNodeStore.RelayNode selected = nodes.get(which);
+                            relayEndpoint.setText(selected.endpoint);
+                            selectedAccountRelayID[0] = selected.accountRelayID;
+                            showSource.run();
+                        }).show();
             });
             addSpaced(relay, chooseNode, 3);
         }
@@ -999,7 +1018,7 @@ public final class MainActivity extends Activity {
                 DeviceRecord saved = store.upsert(editingId, name.getText().toString(), targetAddress,
                         parsedPort, code.getText().toString(), tcpOnly.isChecked(), wol.getText().toString(),
                         remoteDeviceId, strategies[selectedStrategy[0]], relayEndpoint.getText().toString(),
-                        relayDevice.getText().toString(), resetApproval.isChecked());
+                        relayDevice.getText().toString(), resetApproval.isChecked(), selectedAccountRelayID[0]);
                 dialog.dismiss();
                 renderLists();
                 launchSession(saved, apps.isChecked() ? ConnectionMode.APPLICATIONS : ConnectionMode.DESKTOP);

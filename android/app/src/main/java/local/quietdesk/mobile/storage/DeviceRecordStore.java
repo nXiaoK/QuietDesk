@@ -101,7 +101,7 @@ public final class DeviceRecordStore {
             String relayStrategy,
             String relayEndpoint,
             String relayDeviceId,
-            boolean resetApproval) throws Exception {
+            boolean resetApproval, String selectedAccountRelayID) throws Exception {
         String cleanAddr = address == null ? "" : address.trim();
         String cleanStrategy = (relayStrategy == null || relayStrategy.isEmpty()) ? "direct" : relayStrategy;
         String cleanRelayEp = RelayNodeStore.normalizeEndpoint(relayEndpoint);
@@ -154,16 +154,17 @@ public final class DeviceRecordStore {
             }
         }
 
-        RelayNodeStore.RelayNode selectedRelay = cleanRelayEp.isEmpty() ? null : relays.find(cleanRelayEp);
-        String accountRelayID = target != null && !cleanRelayEp.isEmpty()
-                && target.relayEndpoint.equals(cleanRelayEp) && !target.accountRelayID.isEmpty()
-                ? target.accountRelayID : selectedRelay != null ? selectedRelay.accountRelayID : "";
+        String accountRelayID = cleanRelayEp.isEmpty() ? "" : selectedAccountRelayID;
+        if (!cleanRelayEp.isEmpty() && relays.resolve(cleanRelayEp, accountRelayID) == null) {
+            throw new IllegalArgumentException(MobileStrings.get(R.string.relay_replaced));
+        }
         String recordId = target != null ? target.id : UUID.randomUUID().toString();
         boolean requestApproval = pairingCode == null || pairingCode.trim().isEmpty();
         if (requestApproval) {
             secrets.deletePairingCode(recordId);
             boolean destinationChanged = target != null && (!target.address.equalsIgnoreCase(cleanAddr)
                     || target.port != effectivePort || !target.relayEndpoint.equals(cleanRelayEp)
+                    || !target.accountRelayID.equals(accountRelayID)
                     || !target.relayDeviceId.equalsIgnoreCase(cleanRelayDev));
             if (resetApproval || destinationChanged) {
                 secrets.deleteApprovedConnection(recordId);

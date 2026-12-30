@@ -309,6 +309,7 @@ pub enum RelayStep {
     Measure,
     Add,
     Edit,
+    Toggle,
     Remove,
     CancelEdit,
     ReturnToAddress,
@@ -1945,6 +1946,12 @@ pub struct RelaySettings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<RelayEditor>,
     pub manual_dial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_toggle_synced: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -1954,6 +1961,10 @@ pub struct ConfiguredNode {
     pub name: String,
     pub address: String,
     pub synced: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub registered: Option<bool>,
     pub connect: bool,
@@ -1983,6 +1994,8 @@ pub struct RelayEditor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires: Option<i64>,
     pub fetching: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual_pin: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -2004,6 +2017,16 @@ pub struct RelayAddress {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RelaySecret {
     pub access: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RelayRegistration {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub synced: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -2984,7 +3007,7 @@ pub enum Operation {
     LocalRelay(LocalRelayChange),
     WebTarget(WebTarget),
     ChangeRelay(RelayChange),
-    RelayRegistration(Flag),
+    RelayRegistration(RelayRegistration),
     SetRelayAddress(RelayAddress),
     StoreRelay(RelaySecret),
     DialRelay(RelayConnect),

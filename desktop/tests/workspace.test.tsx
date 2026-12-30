@@ -306,7 +306,7 @@ describe("workspace", () => {
       ["设备", "本机共享", "流量与节点", "文件中心", "会话与工具1", "设置与账号"])
     await user.click(nav.getByText("设置与账号"))
     expect(screen.getByText("账号与安全")).toBeTruthy()
-    expect(screen.queryByText("离线手动中继")).toBeNull()
+    expect(screen.getByRole("button", { name: "自建中继" })).toBeTruthy()
     await user.click(nav.getByText("文件中心"))
     expect(screen.queryByLabelText("返回")).toBeNull()
     await user.click(await screen.findByRole("button", { name: "发起连接" }))

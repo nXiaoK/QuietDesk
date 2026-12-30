@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="relay_scan">Scan relay code</string>
-    <string name="relay_scan_hint">Scan an offline code from Advanced relays on another device or choose an image.</string>
-    <string name="relay_local">Offline relays</string>
-    <string name="relay_info">Account relays sync automatically. Offline relays stay on this device for manual connections.</string>
-    <string name="relay_manual">Advanced manual setup</string>
-    <string name="relay_add">Add offline relay</string>
-    <string name="relay_empty">No offline relays yet</string>
+    <string name="relay_scan_hint">Scan a code from Self-hosted relays on another device or choose an image.</string>
+    <string name="relay_local">Local relays</string>
+    <string name="relay_info">Local relays stay on this device. Access keys are not uploaded to your account. Sharing and billing are never enabled automatically. To share this device, set a pairing code in Connection details before starting sharing.</string>
+    <string name="relay_add">Add relay</string>
+    <string name="relay_empty">No local relays yet</string>
     <string name="relay_account">From account</string>
     <string name="relay_account_hint">Account relays are managed by the server. Make changes in Community.</string>
     <string name="relay_system">Use system trust</string>
@@ -19,7 +18,7 @@
     <string name="relay_probe_failed">Could not fetch a valid certificate. Check the relay address.</string>
     <string name="relay_trust_hint">Verify the fingerprint through a trusted channel. This certificate applies only to this relay.</string>
     <string name="relay_edit">Edit relay</string>
-    <string name="relay_remove">Delete offline relay</string>
+    <string name="relay_remove">Delete local relay</string>
     <string name="relay_confirm_remove">Delete “%1$s” and its local key? Connections relying on this relay will no longer work through it.</string>
     <string name="relay_name">Label (optional)</string>
     <string name="relay_endpoint">Relay address</string>
@@ -35,7 +34,7 @@
     <string name="relay_on">On</string>
     <string name="relay_off">Off (relay only)</string>
     <string name="relay_save">Save relay</string>
-    <string name="relay_saved">Offline relay saved</string>
+    <string name="relay_saved">Local relay saved</string>
     <string name="relay_storage_error">Could not save changes. Check local storage.</string>
     <string name="relay_test">Test speed and access</string>
     <string name="relay_testing">Testing relay…</string>
@@ -84,4 +83,7 @@
     <string name="qr_service_error">Camera service unavailable</string>
     <string name="qr_none">No camera found. Choose an image instead.</string>
     <string name="qr_preview_error">Camera preview unavailable</string>
+    <string name="relay_disable">Disable local relay</string>
+    <string name="relay_enable">Disabled · Enable relay</string>
+    <string name="record_relay_local">%1$s · Local relay</string>
 </resources>

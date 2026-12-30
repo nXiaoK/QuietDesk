@@ -34,7 +34,9 @@ Account features now use [QuietDesk's official service](https://desk.xiaok.eu.or
 
 Direct paths do not spend community credit. Using your own relay earns and spends zero credit. A community relay earns one byte for each byte charged to a viewer after both sides confirm forwarding. Platform traffic uses a separate daily quota. **Sharing a relay, spending credit and allowing metered file transfers or port mappings are separate decisions.**
 
-Open **Traffic and relays** on desktop or the relay page in the web console. Add a relay and run the one-time command on its host. After the probe, keep it private or choose limits and offer it to the community. Favorite relays and region preferences influence routing without locking a session to an unavailable node. [Accounting](docs/relay.md) · [Relay deployment](relay/README.md)
+To use an existing private relay, open **Settings and account → Self-hosted relays → Add relay** on desktop or **Me → Self-hosted relays** on mobile. You can do this before or after signing in. The access code stays local and is only used to authenticate to that relay. Adding it does not publish the node or incur platform fees.
+
+For an account-managed relay, open **Traffic and relays** on desktop or the relay page in the web console. Add a relay and run the one-time command on its host. After the probe, keep it private or choose limits and offer it to the community. Favorite relays and region preferences influence routing without locking a session to an unavailable node. [Accounting](docs/relay.md) · [Relay deployment](relay/README.md)
 
 The workspace screenshot uses synthetic device records. The linked guides are in Chinese.
 

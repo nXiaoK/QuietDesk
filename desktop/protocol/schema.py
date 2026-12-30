@@ -38,7 +38,7 @@ enums = {
     "RelayCatalog": "platform exchange",
     "InstallMethod": "docker systemd binary",
     "RelayStep": """
-        copyId renewId save measure add edit remove cancelEdit returnToAddress importCertificate
+        copyId renewId save measure add edit toggle remove cancelEdit returnToAddress importCertificate
         fetchCertificate stopProbe discardCertificate acceptCertificate systemTrust probe
     """,
     "FileSide": "local remote",
@@ -275,15 +275,17 @@ records = {
     "RelaySettings": """
         localId:str? enabled:bool canToggle:bool editable:bool locked:bool changed:bool canMeasure:bool
         measuring:bool viewOnly:bool nodes:ConfiguredNode[] editor:RelayEditor? manualDial:bool
+        syncedEnabled:bool? syncedId:str? canToggleSynced:bool?
     """,
     "ConfiguredNode": """
-        id:str name:str address:str synced:bool registered:bool? connect:bool version:str?
+        id:str name:str address:str synced:bool disabled:bool? issue:str? registered:bool? connect:bool version:str?
         versionStatus:str? capabilities:str[] latency:float? attempts:int failures:int
     """,
-    "RelayEditor": "adding:bool name:str address:str endpoint:str? trust:str? candidate:str? expires:i64? fetching:bool",
+    "RelayEditor": "adding:bool name:str address:str endpoint:str? trust:str? candidate:str? expires:i64? fetching:bool manualPin:bool?",
     "RelayChange": "action:RelayStep id:str?",
     "RelayAddress": "name:str address:str",
-    "RelaySecret": "access:str",
+    "RelaySecret": "access:str fingerprint:str?",
+    "RelayRegistration": "enabled:bool synced:bool?",
     "RelayConnect": "id:str? address:str? access:str? fingerprint:str? device:str code:str viewOnly:bool",
     "FileRead": "side:FileSide directory:str offset:int",
     "FileBlock": "directory:str offset:int rows:FileRow[]",
@@ -516,7 +518,7 @@ commands = {
     },
     "relay": {
         "changeRelay": "RelayChange",
-        "relayRegistration": "Flag",
+        "relayRegistration": "RelayRegistration",
         "setRelayAddress": "RelayAddress",
         "storeRelay": "RelaySecret",
         "dialRelay": "RelayConnect",

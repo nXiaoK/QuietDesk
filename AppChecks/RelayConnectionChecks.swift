@@ -33,6 +33,18 @@ private func requireRoute(_ value: Bool, _ message: String) throws { if !value {
             try requireRoute(ConnectionStore.matching([record], address: "", port: 5908, relay: other) == nil,
                              "Another device reused a prior device record")
         }
+        run("Saved relay records isolate account and local credentials even on the same device and node") {
+            let route = try RelayConnectionInfo(endpoint: RelayEndpoint(address: "example.invalid"), deviceID: UUID())
+            let local = ConnectionRecord(address: "", port: 5908, name: "Local", relay: route)
+            let synced = ConnectionRecord(address: "", port: 5908, name: "Account", relay: route, accountRelayID: "scope/one")
+            let rows = [synced, local]
+            try requireRoute(ConnectionStore.matching(rows, address: "", port: 5908, preferredID: synced.id, relay: route)?.id == local.id,
+                             "Local source picked synced history")
+            try requireRoute(ConnectionStore.matching(rows, address: "", port: 5908, preferredID: local.id,
+                             relay: route, accountRelayID: "scope/one")?.id == synced.id, "Synced source picked local history")
+            try requireRoute(ConnectionStore.matching(rows, address: "", port: 5908,
+                             relay: route, accountRelayID: "other/one") == nil, "Cross-account history selected")
+        }
         run("Changing a known device's direct fallback or strategy preserves its saved relay identity and quality") {
             let id = UUID(), endpoint = try RelayEndpoint(address: "relay.example.com:7443")
             let relay = try RelayConnectionInfo(endpoint: endpoint, deviceID: id)

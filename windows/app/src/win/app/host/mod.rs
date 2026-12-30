@@ -128,7 +128,7 @@ async fn open_host_connection(
 ) -> Result<HostOpening> {
     let incoming = pairing_approval::classify(&mut tcp).await?;
     if synced_relay && !matches!(incoming, Incoming::Legacy) {
-        return Err(DeskError::Pairing("账号自托管中继连接需要本机配对码".into()));
+        return Err(DeskError::Pairing("自建中继连接需要本机配对码".into()));
     }
     match incoming {
         Incoming::Legacy => {
@@ -617,11 +617,13 @@ pub(in crate::win) async fn serve_host_with_account(
     let share_port = listener.local_addr().ok().map(|local| local.port());
     let platform_relay = share_port.map(|port| PlatformRelay::start(account.clone(), port));
     let device = options.lock().unwrap().device_id;
-    let synced_relay = match (account.synced_relay_enabled() && acceptor.is_some(), device, share_port) {
-        (true, Some(device), Some(port)) => match HostRelay::open(account.clone(), device, port).await {
+    let local_enabled = account.local_relays().is_some_and(|s| s.enabled && s.nodes.iter().any(|n| !n.disabled));
+    let register = acceptor.is_some() && (local_enabled || device.is_some() && account.synced_relay_enabled());
+    let synced_relay = match (register, share_port) {
+        (true, Some(port)) => match HostRelay::open(account.clone(), device, port).await {
             Ok(relay) => Some(relay),
             Err(error) => {
-                log::warn!("could not open the local synchronized relay listener: {error}");
+                log::warn!("could not open the local relay listener: {error}");
                 None
             }
         },
@@ -767,7 +769,7 @@ pub(in crate::win) async fn serve_host_with_account(
                     .as_ref()
                     .map(|relay| relay.device_id())
                     .or_else(|| platform_relay.as_ref().and_then(PlatformRelay::device_id))
-                    .or_else(|| synced_relay.as_ref().and_then(HostRelay::device_id));
+                    .or_else(|| synced_relay.as_ref().and_then(HostRelay::account_device_id));
                 let id_route = (!via_sync && registration.is_some()).then_some("relay");
                 let resumed = if let Some(g) = grant.as_ref() && let Some(pending) = handoffs.get(&g.id) {
                     let same_grant = match &g.origin {

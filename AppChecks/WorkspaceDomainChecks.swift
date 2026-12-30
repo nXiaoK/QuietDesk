@@ -45,6 +45,122 @@ private actor AccountProbe: AccountKernelBridge {
 
 @main
 struct WorkspaceDomainChecks {
+    @MainActor private static func checkPrivateRelays(root: String) async throws {
+        let home = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        guard KeyStore.credentialsDirectory.resolvingSymlinksInPath().path.hasPrefix(home + "/"),
+              AppDataLocation.folderName() == "QuietDesk-local.quietdesk.checks.domain" else {
+            throw DeskError.invalid("Relay fixture must use a private home")
+        }
+        let defaults = UserDefaults.standard
+        let keys = ["relayNodes", "disabledRelayNodes", "relayAddress", "relayNodeNames", "relayEnabled",
+                    "relayNodeChoice", "relayDeviceID"]
+        let previous = keys.map { ($0, defaults.object(forKey: $0)) }
+        defer { for (key, old) in previous { defaults.set(old, forKey: key) } }
+
+        let endpoint = try RelayEndpoint(address: "tls://127.0.0.1:1")
+        let address = endpoint.address
+        let local = try PairingKey.generate(), cloud = try PairingKey.generate()
+        let node = AccountRelayConfig(id: "rc_" + String(repeating: "A", count: 22), name: "Cloud",
+            address: address, accessKey: cloud.code.replacingOccurrences(of: "-", with: ""),
+            certSHA256: String(repeating: "b", count: 64))
+        let snapshot = AccountStateSnapshot(rev: 4, phase: .loggedIn, server: .init(url: OfficialAccount.origin),
+            account: .init(id: UUID(), username: "fixture", displayName: "Synthetic account"),
+            device: .init(uuid: UUID(), name: "Synthetic Mac"), relayConfigs: [node])
+        let scope = RelayAccountScope(snapshot)!.reference(to: node.id)
+        let signed = AccountModel(bridge: OfflineAccount(), remembersConfiguration: false, snapshot: snapshot)
+        let services = DeskServices(account: signed)
+        // Screen-wall models skip permission checks and account startup. Exercise the
+        // real settings, persistence and route code with a synthetic directory only.
+        let viewer = DeskModel(mode: .viewer, services: services, screenWallViewer: true)
+        let host = DeskModel(mode: .host, services: services, screenWallViewer: true)
+        services.register(viewer)
+        services.register(host)
+        viewer.applyAccountRelayConfiguration(snapshot)
+        host.applyAccountRelayConfiguration(snapshot)
+        let panel = WorkspacePanels()
+        panel.open("relay")
+        let cloudID = panel.relayState(viewer).nodes[0].id
+        func step(_ action: RPC.RelayStep, _ id: String? = nil) throws {
+            try panel.editRelay(.changeRelay(.init(action: action, id: id)), viewer)
+        }
+        do { try step(.toggle, cloudID); preconditionFailure("Changed a synchronized node") }
+        catch let error as RPC.Failure { precondition(error.code == "stale") }
+        try step(.add)
+        try panel.editRelay(.setRelayAddress(.init(name: "Local", address: address)), viewer)
+        try panel.editRelay(.storeRelay(.init(access: local.code)), viewer)
+        try step(.save)
+        let view = panel.relayState(viewer)
+        precondition(view.nodes.count == 2 && !view.nodes[0].synced && view.nodes[1].synced)
+        let id = view.nodes[0].id
+        precondition(id != cloudID && id == panel.relayRowID(address, viewer))
+        precondition(view.nodes[0].connect && !view.nodes[1].connect && view.nodes[1].issue != nil)
+        precondition(host.registrationNodes.isEmpty && viewer.canDialRelay && !viewer.relayEnabled)
+        let localRoute = try viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: nil)
+        precondition(localRoute.count == 1 && localRoute[0].credentials.accessKey == local.data)
+        precondition(localRoute[0].credentials.accountRelayID == nil && localRoute[0].credentials.leafPin == nil)
+        let scoped = try viewer.relayCredentials(for: endpoint, requiring: scope)
+        precondition(scoped?.accessKey == cloud.data && scoped?.leafPin != nil)
+        let display = try JSONEncoder().encode(view)
+        let visible = String(decoding: display, as: UTF8.self) + String(describing: defaults.dictionaryRepresentation())
+        precondition(!visible.contains(local.code) && !visible.contains(node.accessKey))
+        let backup = AccountRelayConfig(id: "rc_" + String(repeating: "B", count: 22), name: "Cloud backup",
+            address: "tls://127.0.0.1:2", accessKey: node.accessKey, certSHA256: node.certSHA256)
+        viewer.applyAccountRelayConfiguration(.init(rev: 5, phase: .loggedIn, server: snapshot.server,
+            account: snapshot.account, device: snapshot.device, relayConfigs: [node, backup]))
+        viewer.relayNodeChoice = backup.address
+        let savedLocal = try viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: endpoint)
+        precondition(savedLocal.count == 1 && savedLocal[0].credentials.accessKey == local.data)
+        viewer.relayNodeChoice = address
+        let savedCloud = try viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: endpoint, requiring: scope)
+        precondition(savedCloud.count == 2 && savedCloud.allSatisfy { $0.credentials.accountRelayID != nil })
+        viewer.relayNodeChoice = ""
+        viewer.applyAccountRelayConfiguration(snapshot)
+        print("PASS signed-in local and synced same-address credentials, pins, row IDs and viewer-only use")
+        print("PASS saved routes do not inherit another source from the launcher or mix automatic retries")
+
+        try step(.measure)
+        for _ in 0..<800 where viewer.relayProbing { try await Task.sleep(for: .milliseconds(10)) }
+        let failed = panel.relayState(viewer).nodes[0]
+        precondition(!viewer.relayProbing && failed.issue != nil && failed.version == nil)
+        try step(.edit, id)
+        try panel.editRelay(.setRelayAddress(.init(name: "Renamed", address: address)), viewer)
+        try panel.editRelay(.storeRelay(.init(access: "")), viewer)
+        try panel.editRelay(.relayRegistration(.init(enabled: true)), viewer)
+        try step(.save)
+        precondition(host.registrationNodes == [address] && host.relayNodeDisplayName(address) == "Renamed")
+        try step(.toggle, id)
+        try step(.save)
+        let restarted = DeskModel(mode: .viewer, services: services, screenWallViewer: true)
+        precondition(restarted.manualRelayNodes == [address] && restarted.disabledManualRelayNodes == [address])
+        precondition(!restarted.canDialRelay && host.registrationNodes.isEmpty && !viewer.canDialRelay)
+        precondition((try? viewer.relayCredentials(for: endpoint)) == nil)
+        precondition((try? viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: endpoint)) == nil)
+        print("PASS loopback outage, editing, opt-in host registration selection and per-node disable across restart")
+
+        try step(.toggle, id)
+        try step(.save)
+        let revision = services.manualRelayRouteRevision
+        viewer.applyAccountRelayConfiguration(nil)
+        precondition(services.manualRelayRouteRevision == revision)
+        precondition((try? viewer.relayCredentials(for: endpoint, requiring: scope)) == nil)
+        precondition((try? viewer.relayCredentials(for: endpoint))?.accessKey == local.data)
+        viewer.applyAccountRelayConfiguration(snapshot)
+        try step(.remove, id)
+        try step(.save)
+        precondition(viewer.manualRelayNodes.isEmpty && viewer.accountRelayNodes == [node])
+        precondition((try? viewer.relayCredentials(for: endpoint, requiring: nil)) == nil)
+        precondition((try? viewer.relayCredentials(for: endpoint))?.accountRelayID == scope)
+        precondition((try? viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: endpoint)) == nil)
+        let offline = DeskServices(account: AccountModel(bridge: OfflineAccount(), remembersConfiguration: false))
+        let localViewer = DeskModel(mode: .viewer, services: offline, screenWallViewer: true)
+        precondition(localViewer.relayNodes.isEmpty)
+        precondition((try? localViewer.saveRelayNode(address: address, accessCode: "", certificate: nil)) == nil)
+        _ = try localViewer.saveRelayNode(address: address, accessCode: local.code, certificate: nil)
+        try localViewer.saveRelayConfiguration(enabled: false, nodes: [address], deviceID: viewer.relayDeviceID)
+        precondition(localViewer.canDialRelay && localViewer.registrationNodes.isEmpty)
+        print("PASS account revocation, manual deletion, no stale credential reuse and signed-out local configuration")
+    }
+
     @MainActor static func main() async throws {
         guard Bundle.main.bundleIdentifier == "local.quietdesk.checks.domain",
               let root = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] else {
@@ -231,6 +347,7 @@ struct WorkspaceDomainChecks {
         print("PASS typed relay stages, TLS binding, field errors, stale actions, cancellation and redaction")
         precondition(!NSApp.windows.contains { $0.isVisible })
         print("PASS Swift relays render as data without a native window (isolated offline model)")
+        try await checkPrivateRelays(root: root)
 
         let placeholder = "one-time-test-value"
         let example = "printf 'x' '\(placeholder)' | quietdesk-relay enroll --token-stdin"

@@ -338,6 +338,8 @@ struct Shared {
     account: Mutex<Option<Account>>,
     share: Mutex<ShareState>,
     synced_relay_enabled: AtomicBool,
+    local_relays: RwLock<Option<Arc<super::local_relays::Store>>>,
+    local_hosts: Mutex<HashMap<String, std::sync::Weak<quietdesk_core::relay::RelayHostRegistration>>>,
 }
 
 #[derive(Clone, Default)]
@@ -382,6 +384,22 @@ impl AccountSlot {
             Account::new_in(root, key, name, quietdesk_core::account::OFFICIAL_ORIGIN, false, self.0.share.lock().unwrap().clone(), native_device_id)?;
         *existing = Some(account.clone());
         Ok(account)
+    }
+
+    pub fn set_local_relays(&self, config: super::local_relays::Store) {
+        *self.0.local_relays.write().unwrap() = Some(Arc::new(config));
+    }
+    pub fn local_relays(&self) -> Option<Arc<super::local_relays::Store>> {
+        self.0.local_relays.read().unwrap().clone()
+    }
+    pub fn observe_local_host(&self, id: &str, host: &Arc<quietdesk_core::relay::RelayHostRegistration>) {
+        let mut hosts = self.0.local_hosts.lock().unwrap();
+        hosts.retain(|_, v| v.strong_count() > 0);
+        hosts.insert(id.to_owned(), Arc::downgrade(host));
+    }
+    pub fn local_host_online(&self, id: &str) -> Option<bool> {
+        let host = self.0.local_hosts.lock().unwrap().get(id)?.upgrade()?;
+        Some(!host.is_stopped() && matches!(host.status(), quietdesk_core::relay::RelayHostStatus::Online))
     }
 
     pub fn set_synced_relay_enabled(&self, enabled: bool) {

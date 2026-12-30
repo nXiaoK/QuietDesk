@@ -50,6 +50,8 @@ final class SessionEngine {
     private RelayNodeStore.Resolved relayCredentials;
     private boolean relayRevoked;
     private final AccountManager.Listener relayMembership;
+    private final Runnable localRelayChanged;
+    private RelayNodeStore.Resolved localRelay;
     private final Runnable pollTask;
     private final Runnable approvalPollTask;
 
@@ -61,16 +63,17 @@ final class SessionEngine {
             if (relayCredentials == null || relayRevoked) return;
             if (relayLogin.equals(LoginScope.from(state)) && relayCredentials.sameAccountCredentials(
                     peer.store.relays.resolve(peer.record.relayEndpoint, relayCredentials.node.accountRelayID))) return;
-            relayRevoked = true;
-            if (decoderProbe != null) decoderProbe.interrupt();
-            decoderProbe = null;
-            pendingNativeStart = null;
-            stopTransport();
-            releaseRelay();
-            host.files.screenshot.invalidate();
-            host.scene.clearDisconnectedSessionUi();
-            host.scene.showOverlay(host.getString(R.string.relay_unavailable), host.getString(R.string.account_relay_unavailable), null, null, host.getString(R.string.return_action));
+            revokeRelay(R.string.account_relay_unavailable);
         };
+        localRelayChanged = () -> host.uiHandler.post(() -> {
+            if (localRelay == null || relayRevoked) return;
+            var next = peer.store.relays.resolve(localRelay.node.endpoint, "");
+            if (next == null || !localRelay.accessKey.equals(next.accessKey)
+                    || !localRelay.node.pinnedCertBase64.equals(next.node.pinnedCertBase64)
+                    || !localRelay.node.fingerprint.equals(next.node.fingerprint)) {
+                revokeRelay(R.string.relay_replaced);
+            }
+        });
         pollTask = new Runnable() {
             @Override
             public void run() {
@@ -108,11 +111,21 @@ final class SessionEngine {
             if (relayRevoked) throw new IllegalArgumentException(host.getString(R.string.account_relay_unavailable));
             String required = relayCredentials == null ? peer.record.accountRelayID : relayCredentials.node.accountRelayID;
             RelayNodeStore.Resolved relay = peer.store.relays.resolve(peer.record.relayEndpoint, required);
-            if (relay == null && !required.isEmpty()) {
+            if (relay == null && required.isEmpty() && "automatic".equals(peer.record.relayStrategy)) {
+                cfg.put("relayStrategy", "direct");
+                cfg.remove("relayEndpoint");
+                cfg.remove("relayDeviceId");
+            } else if (relay == null && required.isEmpty()) {
+                throw new IllegalArgumentException(host.getString(R.string.relay_replaced));
+            } else if (relay == null) {
                 throw new IllegalArgumentException(host.getString(R.string.account_relay_unavailable));
             }
             if (relay != null) {
-                if (relay.node != null && !relay.node.accountRelayID.isEmpty()) bindRelay(relay);
+                if (!relay.node.accountRelayID.isEmpty()) bindRelay(relay);
+                else {
+                    localRelay = relay;
+                    peer.store.relays.addListener(localRelayChanged);
+                }
                 relay.addViewerCredentials(cfg);
             }
         }
@@ -513,7 +526,22 @@ final class SessionEngine {
         if (relayRevoked) throw new IllegalArgumentException(host.getString(R.string.account_relay_unavailable));
     }
 
+    private void revokeRelay(int message) {
+        relayRevoked = true;
+        if (decoderProbe != null) decoderProbe.interrupt();
+        decoderProbe = null;
+        pendingNativeStart = null;
+        stopTransport();
+        releaseRelay();
+        host.files.screenshot.invalidate();
+        host.scene.clearDisconnectedSessionUi();
+        host.scene.showOverlay(host.getString(R.string.relay_unavailable), host.getString(message),
+                null, null, host.getString(R.string.return_action));
+    }
+
     private void releaseRelay() {
+        if (localRelay != null) peer.store.relays.removeListener(localRelayChanged);
+        localRelay = null;
         if (relaySessionAccount != null) relaySessionAccount.removeListener(relayMembership);
         relaySessionAccount = null;
         relayCredentials = null;

@@ -18,7 +18,6 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
-import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.WindowManager;
@@ -229,6 +228,7 @@ public final class HostCaptureService extends Service {
     private AccountManager account;
     private DeviceRecordStore relayStore;
     private byte[] relayConfigurationHash;
+    private final Runnable localRelayChanges = () -> mainHandler.post(this::reconcileRelayNodes);
     private PairingApproval pairingApproval;
     private final LinkedHashMap<String, AccountApproval> accountApprovals = new LinkedHashMap<>();
     private final LinkedHashMap<String, MappingApproval> mappingApprovals = new LinkedHashMap<>();
@@ -630,6 +630,7 @@ public final class HostCaptureService extends Service {
             this.videoEncoder = new ScreenSurfaceEncoder(this.projection, this.hostHandle, density);
             this.videoEncoder.prepareCapture(this, screenW, screenH);
             account.updateHostService(true, localPort, udp);
+            relayStore.relays.addListener(localRelayChanges);
             account.addListener(accountListener);
             if (hostHandle == 0L) return;
             startEventPoller();
@@ -666,47 +667,10 @@ public final class HostCaptureService extends Service {
     private static JSONArray buildRelayConfigs(DeviceRecordStore store) {
         JSONArray arr = new JSONArray();
         for (RelayNodeStore.Resolved entry : store.relays.resolvedNodes()) {
-            RelayNodeStore.RelayNode node = entry.node;
-            byte[] keyBytes = hexToBytes(entry.accessKey);
-            if (keyBytes == null || keyBytes.length != 32) {
-                continue;
-            }
-            try {
-                JSONObject item = new JSONObject();
-                item.put("endpoint", node.endpoint);
-                item.put("accessKeyBase64", Base64.encodeToString(keyBytes, Base64.NO_WRAP));
-                if (!node.pinnedCertBase64.isEmpty()) {
-                    item.put("pinnedCertDerBase64", node.pinnedCertBase64);
-                }
-                if (!node.fingerprint.isEmpty()) {
-                    item.put("pinnedCertSha256Hex", node.fingerprint);
-                }
-                item.put("peerAssist", node.peerAssist);
-                arr.put(item);
-            } catch (Exception ignored) {
-            }
+            try { arr.put(entry.hostRegistration()); }
+            catch (org.json.JSONException invalid) { /* Skip malformed credentials without logging them. */ }
         }
         return arr;
-    }
-
-    private static byte[] hexToBytes(String hex) {
-        if (hex == null) {
-            return null;
-        }
-        String clean = hex.trim();
-        if (clean.length() != 64) {
-            return null;
-        }
-        byte[] out = new byte[32];
-        for (int i = 0; i < 32; i++) {
-            int hi = Character.digit(clean.charAt(i * 2), 16);
-            int lo = Character.digit(clean.charAt(i * 2 + 1), 16);
-            if (hi < 0 || lo < 0) {
-                return null;
-            }
-            out[i] = (byte) ((hi << 4) | lo);
-        }
-        return out;
     }
 
     private void startEventPoller() {
@@ -1234,6 +1198,10 @@ public final class HostCaptureService extends Service {
         accountApprovals.clear();
         mappingApprovals.clear();
         awaitingLocalConsent = false;
+        if (relayStore != null) {
+            relayStore.relays.removeListener(localRelayChanges);
+            relayStore = null;
+        }
         if (account != null) {
             account.removeListener(accountListener);
             account.updateHostService(false, 0, false);

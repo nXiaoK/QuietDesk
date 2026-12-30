@@ -23,6 +23,7 @@ final class DeskServices {
     let portMappings: PortMappingManager
     let routeBenchmarkStore = RouteQualityBenchmarkStore()
     private(set) var relayRouteRevision = UUID()
+    private(set) var manualRelayRouteRevision = UUID()
     private var relayRouteScope: RelayAccountScope?
     private var relayRouteConfigs: [AccountRelayConfig] = []
     private var registeredModels: [WeakModel] = []
@@ -139,6 +140,7 @@ final class DeskServices {
     }
 
     func invalidateRelayRoutes() {
+        manualRelayRouteRevision = UUID()
         relayRouteRevision = UUID()
     }
 
@@ -146,7 +148,7 @@ final class DeskServices {
         guard relayRouteScope != scope || relayRouteConfigs != configs else { return }
         relayRouteScope = scope
         relayRouteConfigs = configs
-        invalidateRelayRoutes()
+        relayRouteRevision = UUID()
     }
 
     func rememberAccountPeer(_ peer: UUID, nativeID: UUID) {

@@ -357,7 +357,11 @@ public final class NetworkTunnelDialogs {
                     cmd.put("relayEndpoint", rec.relayEndpoint);
                     cmd.put("relayDeviceId", rec.relayDeviceId);
                     RelayNodeStore.Resolved relay = relayStore.resolve(rec.relayEndpoint, rec.accountRelayID);
-                    if (relay == null && !rec.accountRelayID.isEmpty()) {
+                    if (relay == null && rec.accountRelayID.isEmpty() && "automatic".equals(rec.relayStrategy)) {
+                        cmd.put("relayStrategy", "direct");
+                        cmd.remove("relayEndpoint");
+                        cmd.remove("relayDeviceId");
+                    } else if (relay == null) {
                         throw new IllegalArgumentException(activity.getString(R.string.mapping_missing_relay));
                     }
                     if (relay != null) relay.addViewerCredentials(cmd);

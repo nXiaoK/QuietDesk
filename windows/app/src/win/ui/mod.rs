@@ -132,11 +132,6 @@ fn same_saved_record(first: &Connection, second: &Connection) -> bool {
         && (first.code == second.code || first.pairing_key().is_some_and(|key| second.pairing_key().as_ref() == Some(&key)))
 }
 
-struct PendingRelayProbe {
-    reference: RelayReference,
-    results: std::sync::mpsc::Receiver<quietdesk_core::error::Result<quietdesk_core::relay::RelayNodeInspection>>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ShareAccess {
     Pairing,
@@ -312,6 +307,9 @@ impl Main {
         self.refresh_telemetry(None);
         self.refresh_startup();
         self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);
+        if let Ok(local) = super::local_relays::Store::load() {
+            self.account.set_local_relays(local);
+        }
         self.refresh_displays();
     }
 

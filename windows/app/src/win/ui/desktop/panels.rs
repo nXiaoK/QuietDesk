@@ -42,8 +42,7 @@ pub(in crate::win::ui) struct Panels {
     message: Option<String>,
     problem: Option<String>,
     nodes: Vec<(RelayReference, account_synced_relay::Node)>,
-    probe: Option<PendingRelayProbe>,
-    measurements: std::collections::HashMap<String, quietdesk_core::relay::RelayNodeInspection>,
+    relays: relays::Panel,
     owner: Option<Membership>,
     traffic: wire::traffic::Traffic,
     saved: Option<(usize, Connection)>,
@@ -87,6 +86,11 @@ impl Panels {
     pub(super) fn open(&mut self, main: &Main, page: Page) {
         self.dismiss();
         self.page = Some(page);
+        if page == Page::Relay
+            && let Some(local) = main.account.local_relays()
+        {
+            self.relays.draft = local.nodes.clone();
+        }
         if page == Page::Files {
             self.files.synchronize(main.account.get().as_ref());
             self.capture_file_targets(main);

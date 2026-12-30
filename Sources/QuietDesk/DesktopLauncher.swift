@@ -15,8 +15,8 @@ extension WorkspacePanels {
             return RPC.Nearby(id: rowID(device.id + device.endpointLabel), name: device.serviceName,
                               endpoint: "\(address):\(device.port)", saved: match.map(models.desktop.savedID))
         }
-        let options = viewer.relayEnabled ? viewer.relayNodes.map {
-            RPC.OptionName(id: rowID("relay:" + $0), name: viewer.relayNodeDisplayName($0))
+        let options = viewer.canDialRelay ? viewer.relayNodes.map {
+            RPC.OptionName(id: relayRowID($0, viewer), name: viewer.relayNodeDisplayName($0))
         } : []
         return .init(requested: requestedID.map(String.init), viewOnly: requestedID != nil ? viewOnly : viewer.viewerViewOnlyLock,
                      applications: true, appOnly: viewer.viewerApplicationOnly, directTools: true, routes: options,
@@ -108,11 +108,11 @@ extension WorkspacePanels {
 
     private func dialAddress(_ input: RPC.Dial, _ models: DeskModels) throws {
         let viewer = models.viewer
-        let draft = try connectionDraft(input, relayEnabled: viewer.relayEnabled)
+        let draft = try connectionDraft(input, relayEnabled: viewer.canDialRelay)
         let previous = viewer.relayNodeChoice
         if draft.strategy != .direct {
             if let selected = input.node {
-                guard let node = viewer.relayNodes.first(where: { rowID("relay:" + $0) == selected }) else { throw RPC.Failure.stale }
+                guard let node = viewer.relayNodes.first(where: { relayRowID($0, viewer) == selected }) else { throw RPC.Failure.stale }
                 viewer.relayNodeChoice = node
             } else { viewer.relayNodeChoice = "" }
         }

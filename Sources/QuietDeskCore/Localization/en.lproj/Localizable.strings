@@ -959,8 +959,8 @@
 "登录与设备管理" = "Sign-in and device management";
 "登录后同步设备，管理共享与互助。" = "Sync devices and manage sharing and mutual traffic.";
 "管理登录设备" = "Manage signed-in devices";
-"高级中继" = "Advanced relays";
-"尚未添加中继节点。可从「我的 → 高级中继」添加。" = "No relays have been added. Go to Me → Advanced relays to add one.";
+"自建中继" = "Self-hosted relays";
+"暂无可用中继。请在「我的 → 自建中继」添加或启用节点。" = "No available relays. Add or enable a relay in Me → Self-hosted relays.";
 "网络与工具" = "Network and tools";
 "偏好与支持" = "Preferences and support";
 "仅直连与自有节点" = "Direct or own nodes only";
@@ -1094,12 +1094,12 @@
 "停用" = "Disable";
 "可用" = "Available";
 "扫码导入中继" = "Scan relay code";
-"扫描另一台设备在“高级中继”中生成的离线节点二维码，或从相册选择图片。" = "Scan an offline code from Advanced relays on another device or choose an image.";
-"离线中继" = "Offline relays";
-"账号节点自动同步。离线节点只保存在本机，可用于手动连接。" = "Account relays sync automatically. Offline relays stay on this device for manual connections.";
+"扫描另一台设备在“自建中继”中生成的二维码，或从相册选择图片。" = "Scan a code from Self-hosted relays on another device or choose an image.";
+"本机中继" = "Local relays";
+"本机中继只保存在此设备上。接入码不会上传到账号，也不会自动加入互助或计费。" = "Local relays stay on this device. Access keys are not uploaded to your account. Sharing and billing are never enabled automatically.";
 "高级手动填写" = "Advanced manual setup";
-"添加离线节点" = "Add offline relay";
-"尚未配置离线节点" = "No offline relays yet";
+"添加中继" = "Add relay";
+"尚未添加本机中继" = "No local relays yet";
 "来自账号" = "From account";
 "账号节点由服务器管理。需要调整时，请到互助页管理节点。" = "Account relays are managed by the server. Make changes in Community.";
 "使用系统信任证书" = "Use system trust";
@@ -1111,7 +1111,7 @@
 "无法获取有效证书，请核对节点地址。" = "Could not fetch a valid certificate. Check the relay address.";
 "请通过可信渠道核对指纹。仅此节点会使用该证书。" = "Verify the fingerprint through a trusted channel. This certificate applies only to this relay.";
 "编辑节点" = "Edit relay";
-"删除离线节点" = "Delete offline relay";
+"删除本机中继" = "Delete local relay";
 "确定删除“%@”及其本机密钥？依赖它的连接将无法通过该节点建立。" = "Delete “%@” and its local key? Connections relying on this relay will no longer work through it.";
 "备注名称（选填）" = "Label (optional)";
 "节点地址" = "Relay address";
@@ -1313,3 +1313,5 @@
 "暂时无法核对流量阈值，本次接收需要再次确认。" = "The traffic threshold is unavailable. Confirm this transfer again to continue.";
 "确认接收并使用中继流量" = "Receive using relay traffic";
 "接收" = "Receive";
+"启用本机中继" = "Enable local relay";
+"无法读取本机中继设置，已保留原文件。" = "Cannot read local relays. The original file has been preserved.";

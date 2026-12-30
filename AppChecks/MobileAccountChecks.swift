@@ -16,6 +16,7 @@ struct MobileAccountChecks {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try checkOfficialLogin()
+        try checkLocalRelay(in: root.appendingPathComponent("relays"))
         try await checkRelaySwitch()
         try checkDesktopRelayAssist()
         try checkRelayQuality()
@@ -58,6 +59,61 @@ struct MobileAccountChecks {
                     scope.webDestination(origin + path, base: origin, section: .billing) == nil,
                     "One-time management link accepted the wrong origin or destination")
         print("PASS iOS official origin, enrollment QR and scoped management links")
+    }
+
+    private static func checkLocalRelay(in root: URL) throws {
+        let memory = InMemoryMobileRelaySecretStore()
+        var store = MobileRelayStore(directory: root, secrets: memory)
+        let endpoint = try RelayEndpoint(address: "tls://node.example.invalid:443")
+        let local = try PairingKey.generate(), remote = try PairingKey.generate()
+        let profile = AccountProfileState(id: UUID(), username: "test", displayName: "Test")
+        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: OfficialAccount.origin),
+                                         account: profile, device: .init(uuid: UUID(), name: "Synthetic"))
+        let config = AccountRelayConfig(id: "rc_" + String(repeating: "B", count: 22), name: "Synced",
+                                        address: endpoint.address, accessKey: remote.data.map { String(format: "%02x", $0) }.joined(),
+                                        certSHA256: String(repeating: "a", count: 64))
+        guard let scope = RelayAccountScope(state) else { throw DeskError.invalid("Missing synthetic account") }
+        let bound = scope.reference(to: config.id)
+        let first = try store.upsert(endpoint: endpoint, customName: "Local", accessKeyHex: local.code)
+        guard let revision = store.offlineRevision(endpoint),
+              let raw = MobileRelayCode.export(revision, from: store), let qr = MobileRelayCode(raw) else {
+            throw DeskError.invalid("Local relay QR export")
+        }
+        store.replaceAccountNodes([config], scope: scope)
+        try require(store.nodes().count == 2 && Set(store.nodes().map(\.id)).count == 2 &&
+                    store.node(for: endpoint, requiring: nil) == first, "One relay shadowed another")
+        try require(try store.credentials(for: endpoint)?.accessKey == local.data &&
+                    store.credentials(for: endpoint, requiring: bound)?.accessKey == remote.data &&
+                    store.credentials(for: endpoint, requiring: bound)?.leafPin != nil &&
+                    store.credentials(for: endpoint)?.leafPin == nil, "Relay secrets were mixed")
+        try store.setEnabled(false, reviewed: revision)
+        try require(try store.credentials(for: endpoint) == nil && store.credentials(for: endpoint, requiring: bound) != nil,
+                    "Disabling a manual node changed the synced node")
+        try require(MobileRelayCode.export(revision, from: store) == nil, "Stale QR export")
+        store = MobileRelayStore(directory: root, secrets: memory)
+        try require(store.nodes().count == 1 && !store.nodes()[0].isEnabled, "Disabled state lost after restart")
+        _ = try store.upsert(endpoint: endpoint, customName: "Renamed", accessKeyHex: local.code)
+        guard let edited = store.offlineRevision(endpoint), edited.node?.isEnabled == false else {
+            throw DeskError.invalid("Editing enabled a disabled node")
+        }
+        try store.setEnabled(true, reviewed: edited)
+        try require(try store.credentials(for: endpoint)?.accessKey == local.data, "Re-enable lost credentials")
+        try store.remove(endpoint)
+        store.replaceAccountNodes([config], scope: scope)
+        guard let empty = store.offlineRevision(endpoint), empty.node == nil else { throw DeskError.invalid("Missing local slot") }
+        try require(try store.credentials(for: endpoint) == nil && store.loadAccessKeyHex(for: endpoint) == nil,
+                    "Manual route fell back to synced access key")
+        try qr.save(in: store, reviewed: empty, certificate: nil)
+        store.replaceAccountNodes([], scope: nil)
+        try require(try store.credentials(for: endpoint)?.accessKey == local.data, "Logout removed manual relay")
+        do {
+            _ = try store.credentials(for: endpoint, requiring: bound)
+            throw DeskError.invalid("Retired account route fell back to local credentials")
+        } catch DeskError.invalid(let message) where message.contains("来自账号") {}
+        let persisted = try String(contentsOf: root.appendingPathComponent("relay_nodes.json"), encoding: .utf8)
+        try require(!persisted.contains(config.accessKey) && !persisted.contains(bound) &&
+                    !persisted.contains(local.code), "Relay secrets reached the settings file")
+        print("PASS iOS local relay QR, collision, pin isolation, disable/edit/restart, delete and sign-out")
     }
 
     private static func checkDesktopRelayAssist() throws {

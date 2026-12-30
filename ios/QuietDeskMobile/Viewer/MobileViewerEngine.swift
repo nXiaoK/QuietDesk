@@ -162,11 +162,13 @@ extension MobileViewerSession {
             mediaPathLabel = OutboundProxyRouting.required(.relay) ? "正在通过中继代理接通…" : "正在通过中继接通…"
             do {
                 let current: RelayConfiguredCredentials
-                if let id = target.accountRelayID {
-                    guard let found = try relayStore?.credentials(for: relay.endpoint, requiring: id) else {
-                        throw DeskError.invalid("来自账号的中继节点已不可用")
+                if let relayStore {
+                    guard let found = try relayStore.credentials(for: relay.endpoint, requiring: target.accountRelayID) else {
+                        throw DeskError.invalid(QuietDeskText.text("节点已变化，请重新选择。"))
                     }
                     current = found
+                } else if target.accountRelayID != nil {
+                    throw DeskError.invalid("来自账号的中继节点已不可用")
                 } else {
                     guard let accessKey = target.relayAccessKey else { throw RelayServiceError.unauthorized }
                     current = RelayConfiguredCredentials(accessKey: accessKey, certificate: target.relayCertificate,

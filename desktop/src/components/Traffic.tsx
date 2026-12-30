@@ -152,7 +152,7 @@ function LocalRelays({ data, locked }: { data: TrafficState; locked: boolean }) 
     hint={t("本机停用只影响这台设备，不会修改节点的公开状态。", "Local changes only affect this device. They do not change public sharing.")}>
     <div className="flex flex-wrap gap-2">
       {state.pages.includes("benchmark") && <Button variant="outline" onClick={() => void send({ kind: "open", page: "benchmark" })}><Gauge />{t("线路实测", "Run benchmark")}</Button>}
-      {state.pages.includes("relay") && <Button variant="outline" onClick={() => void send({ kind: "open", page: "relay" })}><Cloud />{t("自有节点连接", "Owned relay connections")}</Button>}
+      {state.pages.includes("relay") && <Button variant="outline" onClick={() => void send({ kind: "open", page: "relay" })}><Cloud />{t("自建中继", "Self-hosted relays")}</Button>}
       {state.pages.includes("history") && <Button variant="ghost" onClick={() => void send({ kind: "open", page: "history" })}>{t("统计与诊断", "Statistics and diagnostics")}</Button>}
     </div>
     {data.proxy && <p className="hint">{t("当前要求中继使用代理，互助线路已暂停。", "Community routes are suspended while a relay proxy is required.")}</p>}
@@ -179,8 +179,12 @@ export function Traffic({ data }: { data: TrafficState }) {
   const regions = [...new Set(hub?.plaza.map(n => n.region).filter(Boolean))].sort()
   return <div className="mx-auto max-w-5xl space-y-5 px-5 py-6 lg:px-8" aria-busy={data.loading}>
     {data.caution && <p role="alert" className="rounded-lg border p-3 text-sm text-destructive wrap-anywhere">{data.caution}</p>}
-    {!data.connected ? <Card title={t("登录查看流量与节点", "Sign in to manage relays")} hint={t("未登录时可在设备页使用局域网直连。", "LAN connections are available from Devices when signed out.")}>
-      <Button onClick={() => void send({ kind: "open", page: "account" })}>{t("登录账号", "Sign in")}</Button>
+    {!data.connected ? <Card title={t("登录查看账号流量与节点", "Sign in for account usage and relays")} hint={t("无需登录即可使用局域网和本机中继。", "LAN and local relays work without signing in.")}>
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={() => void send({ kind: "open", page: "account" })}>{t("登录账号", "Sign in")}</Button>
+        {state.pages.includes("relay") && <Button variant="outline" onClick={() => void send({ kind: "open", page: "relay" })}>
+          {t("自建中继", "Self-hosted relays")}</Button>}
+      </div>
     </Card> : data.deploying ? <NodeDeployment key={state.document?.scope} data={data} /> : <>
       {hub ? <>
         <Wallet hub={hub} locked={locked} />

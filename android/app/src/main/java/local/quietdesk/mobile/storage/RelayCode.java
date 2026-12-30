@@ -1,13 +1,12 @@
 package local.quietdesk.mobile.storage;
 
-import android.util.Base64;
+import java.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /** Offline relay transfer. Never accepted as a connect, sign-in or enrollment URL. */
 public final class RelayCode {
     private static final String PREFIX = "quietdesk-relay:1|";
-    private static final int BASE64 = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
     final String endpoint, name, key, fingerprint, assist;
 
     private RelayCode(String address, String label, String access, String pin, String mode) {
@@ -27,7 +26,7 @@ public final class RelayCode {
         String endpoint = RelayNodeStore.relayURI(fields[0]);
         if (endpoint == null) return null;
         try {
-            String name = new String(Base64.decode(fields[4], BASE64), StandardCharsets.UTF_8);
+            String name = new String(Base64.getUrlDecoder().decode(fields[4]), StandardCharsets.UTF_8);
             if (!validName(name) || !encoded(name).equals(fields[4])) return null;
             return new RelayCode(endpoint, name, fields[1].toLowerCase(Locale.ROOT), fields[2].toLowerCase(Locale.ROOT), fields[3]);
         } catch (IllegalArgumentException malformed) { return null; }
@@ -44,7 +43,7 @@ public final class RelayCode {
     }
 
     private static String encoded(String label) {
-        return Base64.encodeToString(label.getBytes(StandardCharsets.UTF_8), BASE64);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(label.getBytes(StandardCharsets.UTF_8));
     }
 
     static String encode(RelayNodeStore.RelayNode node, String access) {

@@ -217,7 +217,6 @@ final class RelayForm {
         if (destination == null) { address.setError(t(R.string.relay_bad_address)); return; }
         if (!RelayCode.validName(name)) { label.setError(t(R.string.relay_bad_name)); return; }
         RelayNode existing = host.store.find(destination);
-        if (existing != null && !existing.accountRelayID.isEmpty()) { fail(R.string.relay_account_hint); return; }
         if (existing != (sameAddress() ? original : null)) { fail(R.string.relay_replaced); return; }
         if (!offeredPin.isEmpty() || fingerprint.isEmpty() != der.isEmpty() ||
                 (scanned != null && !scanned.fingerprint.equals(RelayCode.normalizedPin(fingerprint)))) {

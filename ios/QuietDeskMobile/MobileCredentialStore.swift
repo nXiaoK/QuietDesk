@@ -385,6 +385,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
         wakeOnLAN: WakeOnLANConfiguration? = nil,
         resetApproval: Bool = false,
         accountRelayID: String? = nil,
+        replaceRelaySource: Bool = false,
         idApproval: MobileIDApproval? = nil,
         replaceIDApproval: Bool = false
     ) throws -> ConnectionRecord {
@@ -457,6 +458,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
                         || current.port != effectivePort
                         || current.relay?.endpoint != relay?.endpoint
                         || current.relay?.deviceID != relay?.deviceID
+                        || (replaceRelaySource && current.accountRelayID != accountRelayID)
                 } ?? false
                 if resetApproval || destinationChanged {
                     retireApproval = true
@@ -480,7 +482,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 if let videoSettings { updated.videoSettings = videoSettings }
                 let existingScope = relay != nil && updated.relay?.endpoint == relay?.endpoint ? updated.accountRelayID : nil
                 updated.relay = relay
-                updated.accountRelayID = existingScope ?? accountRelayID
+                updated.accountRelayID = replaceRelaySource ? accountRelayID : existingScope ?? accountRelayID
                 if let deviceID { updated.deviceID = deviceID }
                 if let wakeOnLAN { updated.wakeOnLAN = wakeOnLAN }
                 next.records[existingIndex] = updated

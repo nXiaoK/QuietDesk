@@ -83,12 +83,8 @@ impl Desk {
                 ));
             }
         }
-        for node in self.relays.available() {
-            items.push((
-                node.id.clone(),
-                node.name.clone(),
-                Address::Relay(node.clone()),
-            ));
+        for (key, node) in self.relays.benchmark_nodes() {
+            items.push((key, node.name.clone(), Address::Relay(node.clone())));
         }
         items
     }

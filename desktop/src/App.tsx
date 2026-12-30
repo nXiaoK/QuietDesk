@@ -43,7 +43,7 @@ export function App({ host }: { host: Host }) {
     content?.kind === "account" ? t("账号与安全", "Account and security") :
     content?.kind === "wall" ? t("屏幕墙", "Screen wall") :
     content?.kind === "files" ? t("文件中心", "File center") :
-    content?.kind === "relay" ? t("中继节点", "Relay nodes") :
+    content?.kind === "relay" ? t("自建中继", "Self-hosted relays") :
     content?.kind === "lines" ? t("流量与节点", "Traffic and relays") :
     content?.kind === "sharing" ? t("本机共享", "Sharing") :
     content?.kind === "identity" ? t("设备 ID 访问", "Device ID access") :

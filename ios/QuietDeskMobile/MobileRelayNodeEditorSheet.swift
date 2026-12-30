@@ -137,7 +137,7 @@ struct MobileRelayNodeEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(QuietDeskText.text(existing == nil ? "添加离线节点" : "编辑节点"))
+            .navigationTitle(QuietDeskText.text(existing == nil ? "添加中继" : "编辑节点"))
             .interactiveDismissDisabled(changed)
             .onDisappear { probing = nil }
             .confirmationDialog(QuietDeskText.text("放弃未保存的更改？"), isPresented: $discard, titleVisibility: .visible) {

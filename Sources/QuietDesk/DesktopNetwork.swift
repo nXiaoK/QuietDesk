@@ -7,11 +7,13 @@ import QuietDeskCore
 final class WorkspaceRelayDraft {
     let originalNodes: [String]
     let originalNames: [String: String]
+    let originalDisabled: Set<String>
     let originalID: String
     let originalEnabled: Bool
     var enabled: Bool
     var nodes: [String]
     var names: [String: String]
+    var disabled: Set<String>
     var deviceID: String
     var editing: String?
     var name = ""
@@ -28,6 +30,8 @@ final class WorkspaceRelayDraft {
         owner = AccountInstallationBinding(snapshot: model.services.account.snapshot)
         originalNodes = model.manualRelayNodes
         originalNames = model.manualRelayNodeNames
+        originalDisabled = model.disabledManualRelayNodes
+        disabled = originalDisabled
         originalID = model.relayDeviceID
         originalEnabled = model.relayEnabled
         enabled = originalEnabled
@@ -39,7 +43,7 @@ final class WorkspaceRelayDraft {
     func current(_ model: DeskModel) -> Bool {
         owner == AccountInstallationBinding(snapshot: model.services.account.snapshot) &&
         originalNodes == model.manualRelayNodes && originalNames == model.manualRelayNodeNames &&
-            originalID == model.relayDeviceID && originalEnabled == model.relayEnabled
+            originalDisabled == model.disabledManualRelayNodes && originalID == model.relayDeviceID && originalEnabled == model.relayEnabled
     }
 
     func cancel() {
@@ -60,6 +64,14 @@ final class WorkspaceRelayDraft {
 }
 
 extension WorkspacePanels {
+    // Row handles must not change which credentials they select after an
+    // account switch, even when two sources advertise the same endpoint.
+    func relayRowID(_ address: String, _ model: DeskModel, synced: AccountRelayConfig? = nil) -> String {
+        let config = synced ?? model.accountRelayNodes.first { (try? $0.endpoint().address) == address }
+        let source = config.flatMap(model.syncedReference) ?? "local"
+        return rowID("relay:" + source + ":" + address)
+    }
+
     func relayState(_ model: DeskModel) -> RPC.RelaySettings {
         let draft = relay ?? WorkspaceRelayDraft(model)
         relay = draft
@@ -69,10 +81,18 @@ extension WorkspacePanels {
             problem = t("配置已变更，请返回后重新打开。", "The configuration changed. Reopen this page.")
         }
         var nodes: [RPC.ConfiguredNode] = []
-        func add(_ address: String, name: String?, synced: Bool) {
+        func add(_ address: String, name: String?, config: AccountRelayConfig? = nil) {
             guard (try? RelayEndpoint(address: address)) != nil else { return }
-            let info = model.relayNodeInfos[address]
-            let sample = model.relayNodeMeasurements[address]
+            let synced = config != nil
+            let shadowed = synced && (draft.nodes.contains(address) || model.manualRelayNodes.contains(address))
+            let inactive = !synced && draft.disabled.contains(address)
+            let saved = synced || model.manualRelayNodes.contains(address)
+            let available = !shadowed && !inactive && saved && model.relayNodes.contains(address)
+            let info = available ? model.relayNodeInfos[address] : nil
+            let sample = available ? model.relayNodeMeasurements[address] : nil
+            let issue = shadowed
+                ? t("本机有相同地址，此节点不参与自动选路和登记。", "A local entry uses this address. Excluded from automatic selection and registration.")
+                : available ? model.relayNodeIssues[address] : nil
             let status: String?
             switch info?.versionStatus {
             case .upToDate: status = "current"
@@ -80,16 +100,18 @@ extension WorkspacePanels {
             case .legacyUnversioned: status = "legacy"
             default: status = nil
             }
-            nodes.append(.init(id: rowID("relay:" + address), name: name ?? address, address: address, synced: synced,
-                               registered: model.registeredRelayNodeAddresses.contains(address),
-                               connect: model.relayEnabled && model.relayNodes.contains(address) && draft.current(model),
+            let id = synced ? relayRowID(address, model, synced: config) : rowID("relay:local:" + address)
+            nodes.append(.init(id: id, name: name ?? address, address: address, synced: synced,
+                               disabled: synced ? nil : inactive, issue: issue,
+                               registered: available && model.registeredRelayNodeAddresses.contains(address),
+                               connect: available && draft.current(model),
                                version: info?.serverVersion, versionStatus: status, capabilities: info?.capabilities.sorted() ?? [],
                                latency: sample?.milliseconds, attempts: sample?.attempts ?? 0, failures: sample?.failures ?? 0))
         }
-        for address in draft.nodes { add(address, name: draft.names[address], synced: false) }
-        for node in model.accountRelayNodes {
-            if let endpoint = try? node.endpoint(), !draft.nodes.contains(endpoint.address) {
-                add(endpoint.address, name: node.name, synced: true)
+        for address in draft.nodes { add(address, name: draft.names[address]) }
+        for node in model.syncedRelayNodes {
+            if let endpoint = try? node.endpoint() {
+                add(endpoint.address, name: node.name, config: node)
             }
         }
         let editor = draft.editing.map { editing in
@@ -98,9 +120,9 @@ extension WorkspacePanels {
                             expires: draft.candidate?.expires.map { Int64($0.timeIntervalSince1970) }, fetching: draft.probe != nil)
         }
         let dirty = draft.enabled != draft.originalEnabled || draft.nodes != draft.originalNodes ||
-            draft.names != draft.originalNames || draft.rotated
+            draft.names != draft.originalNames || draft.disabled != draft.originalDisabled || draft.rotated
         return .init(localId: draft.deviceID, enabled: draft.enabled, canToggle: !locked, editable: true, locked: locked,
-                     changed: dirty, canMeasure: !model.relayNodes.isEmpty && !model.relayProbing, measuring: model.relayProbing,
+                     changed: dirty, canMeasure: !dirty && !model.relayNodes.isEmpty && !model.relayProbing, measuring: model.relayProbing,
                      viewOnly: model.viewerViewOnlyLock, nodes: nodes, editor: editor, manualDial: false)
     }
 
@@ -130,7 +152,7 @@ extension WorkspacePanels {
         }
         guard !view.locked else { throw RPC.Failure(code: "busy") }
         switch operation {
-        case .relayRegistration(let enabled) where draft.editing == nil:
+        case .relayRegistration(let enabled) where draft.editing == nil && enabled.synced != true:
             draft.enabled = enabled.enabled
         case .changeRelay(let input) where draft.editing == nil:
             switch input.action {
@@ -138,7 +160,8 @@ extension WorkspacePanels {
                 if draft.enabled && view.nodes.isEmpty {
                     throw RPC.Failure.invalid("nodes", t("请先添加至少一个节点。", "Add at least one relay first."))
                 }
-                try model.saveRelayConfiguration(enabled: draft.enabled, nodes: draft.nodes, nodeNames: draft.names, deviceID: draft.deviceID)
+                try model.saveRelayConfiguration(enabled: draft.enabled, nodes: draft.nodes, nodeNames: draft.names,
+                                                 deviceID: draft.deviceID, disabled: draft.disabled)
                 relay = nil
                 resetFields()
                 message = t("中继配置已保存。", "Relay configuration saved.")
@@ -148,13 +171,20 @@ extension WorkspacePanels {
             case .add:
                 draft.edit("")
                 resetFields()
-            case .edit, .remove:
+            case .edit, .toggle, .remove:
                 guard let item = view.nodes.first(where: { $0.id == input.id && !$0.synced }) else { throw RPC.Failure.stale }
-                if input.action == .edit { draft.edit(item.address); resetFields() }
-                else {
+                if input.action == .edit { draft.edit(item.address); resetFields(); return }
+                if input.action == .toggle {
+                    if !draft.disabled.insert(item.address).inserted { draft.disabled.remove(item.address) }
+                    message = t("节点状态已更改，请保存中继配置。", "Save the relay configuration to apply this change.")
+                } else {
                     draft.nodes.removeAll { $0 == item.address }
+                    draft.disabled.remove(item.address)
                     draft.names[item.address] = nil
                     message = t("节点已移出草稿，请保存配置。", "Removed from draft. Save to apply.")
+                }
+                if draft.nodes.allSatisfy(draft.disabled.contains) && model.accountRelayNodes.isEmpty {
+                    draft.enabled = false
                 }
             default: throw RPC.Failure.stale
             }
@@ -168,10 +198,10 @@ extension WorkspacePanels {
             guard let value = try? RelayEndpoint(address: input.address) else {
                 throw RPC.Failure.invalid("address", t("请使用域名或 IP 与端口。", "Enter a hostname or IP and port."))
             }
-            guard value.address == draft.editing || !view.nodes.contains(where: { $0.address == value.address }) else {
+            guard value.address == draft.editing || !draft.nodes.contains(value.address) else {
                 throw RPC.Failure.invalid("address", t("此节点已经存在。", "This node already exists."))
             }
-            draft.certificate = try model.relayCertificate(for: value)
+            draft.certificate = try draft.nodes.contains(value.address) ? model.relayCertificate(for: value) : nil
             draft.name = input.name
             draft.address = input.address
             draft.endpoint = value
@@ -180,7 +210,7 @@ extension WorkspacePanels {
             guard let editing = draft.editing, let endpoint = draft.endpoint else { throw RPC.Failure.stale }
             switch operation {
             case .changeRelay(let input): try updateTrust(input, draft, endpoint)
-            case .storeRelay(let secret) where draft.candidate == nil && draft.probe == nil:
+            case .storeRelay(let secret) where draft.candidate == nil && draft.probe == nil && secret.fingerprint == nil:
                 try draft.certificate?.validate(for: endpoint)
                 if !secret.access.isEmpty && (try? PairingKey(code: secret.access.trimmingCharacters(in: .whitespacesAndNewlines))) == nil {
                     throw RPC.Failure.invalid("access", t("请检查中继接入码。", "Check the server access code."))
@@ -190,6 +220,7 @@ extension WorkspacePanels {
                 catch { throw RPC.Failure.invalid("access", t(error.localizedDescription, "Check the server access code and credential store.")) }
                 if let index = draft.nodes.firstIndex(of: editing) {
                     draft.nodes[index] = address
+                    if draft.disabled.remove(editing) != nil { draft.disabled.insert(address) }
                     draft.names[editing] = nil
                 } else { draft.nodes.append(address) }
                 draft.names[address] = RelayNodeNaming.sanitize(draft.name)

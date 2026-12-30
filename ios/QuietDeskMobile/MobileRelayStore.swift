@@ -90,7 +90,14 @@ public final class InMemoryMobileRelaySecretStore: MobileRelaySecretStoring, @un
 }
 
 public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { endpoint.address }
+    public var id: String { Self.selectionID(endpoint.address, accountRelayID) }
+    static func selectionID(_ address: String, _ accountRelayID: String?) -> String {
+        accountRelayID.map { $0 + "|" + address } ?? address
+    }
+
+    // Older records have no disabled field and remain enabled.
+    fileprivate var disabled: Bool?
+    public var isEnabled: Bool { disabled != true }
     public var endpoint: RelayEndpoint
     public var customName: String
     public var pinnedCertificateDER: Data?
@@ -116,7 +123,7 @@ public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable 
 
     public var displayTitle: String {
         let title = customName.isEmpty ? endpoint.address : "\(customName)（\(endpoint.host):\(endpoint.port)）"
-        return accountRelayID == nil ? title : title + " · 来自账号"
+        return title + " · " + QuietDeskText.text(accountRelayID == nil ? "本机中继" : "来自账号")
     }
 
     public var pinnedFingerprint: String? {
@@ -142,6 +149,7 @@ public final class MobileRelayStore: @unchecked Sendable {
     public let secrets: MobileRelaySecretStoring
     private let lock = NSLock()
     private var state: Envelope
+    private var damaged = false
     private struct AccountNode {
         let record: MobileRelayNodeRecord
         let credentials: RelayConfiguredCredentials
@@ -155,12 +163,14 @@ public final class MobileRelayStore: @unchecked Sendable {
         self.fileURL = baseDir.appendingPathComponent("relay_nodes.json")
         self.secrets = secrets
         if let raw = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(Envelope.self, from: raw) {
+           let decoded = try? JSONDecoder().decode(Envelope.self, from: raw),
+           decoded.nodes.allSatisfy({ $0.accountRelayID == nil }),
+           Set(decoded.nodes.map(\.endpoint)).count == decoded.nodes.count {
             self.state = decoded
         } else {
             let empty = Envelope(nodes: [])
             self.state = empty
-            try? persist(empty)
+            damaged = FileManager.default.fileExists(atPath: fileURL.path)
         }
     }
 
@@ -187,14 +197,22 @@ public final class MobileRelayStore: @unchecked Sendable {
 
     public func nodes() -> [MobileRelayNodeRecord] {
         lock.withLock {
-            let manual = Set(state.nodes.map(\.endpoint))
-            return state.nodes + accountNodes.map(\.record).filter { !manual.contains($0.endpoint) }
+            state.nodes + accountNodes.map(\.record)
         }
     }
 
     public func node(for endpoint: RelayEndpoint) -> MobileRelayNodeRecord? {
         lock.withLock {
             state.nodes.first { $0.endpoint == endpoint } ?? accountNodes.first { $0.record.endpoint == endpoint }?.record
+        }
+    }
+
+    public func node(for endpoint: RelayEndpoint, requiring accountRelayID: String?) -> MobileRelayNodeRecord? {
+        lock.withLock {
+            if let accountRelayID {
+                return accountNodes.first { $0.record.endpoint == endpoint && $0.record.accountRelayID == accountRelayID }?.record
+            }
+            return state.nodes.first { $0.endpoint == endpoint }
         }
     }
 
@@ -207,7 +225,8 @@ public final class MobileRelayStore: @unchecked Sendable {
                 }
                 return synced.credentials
             }
-            guard let manual = state.nodes.first(where: { $0.endpoint == endpoint }) else { return synced?.credentials }
+            // A saved manual route must not silently adopt a synced credential.
+            guard let manual = state.nodes.first(where: { $0.endpoint == endpoint }), manual.isEnabled else { return nil }
             guard let key = secrets.loadAccessKey(for: state.keyAccount(for: endpoint)) else { return nil }
             let cert = try manual.pinnedCertificateDER.map { try RelayNodeCertificate(data: $0) }
             try cert?.validate(for: endpoint)
@@ -241,8 +260,7 @@ public final class MobileRelayStore: @unchecked Sendable {
 
     private func revisionLocked(_ endpoint: RelayEndpoint) -> OfflineRevision? {
         let node = state.nodes.first { $0.endpoint == endpoint }
-        guard node?.accountRelayID == nil,
-              node != nil || !accountNodes.contains(where: { $0.record.endpoint == endpoint }) else { return nil }
+        guard !damaged, node?.accountRelayID == nil else { return nil }
         return OfflineRevision(endpoint: endpoint, node: node, version: state.keyVersions?[endpoint.credentialAccount])
     }
 
@@ -278,19 +296,21 @@ public final class MobileRelayStore: @unchecked Sendable {
         if let pinnedCertificate {
             try pinnedCertificate.validate(for: endpoint)
         }
-        let record = MobileRelayNodeRecord(
+        var record = MobileRelayNodeRecord(
             endpoint: endpoint,
             customName: customName,
             pinnedCertificateDER: pinnedCertificate?.der,
             peerAssist: peerAssist
         )
         try lock.withLock {
+            if damaged { throw DeskError.invalid(QuietDeskText.text("无法读取本机中继设置，已保留原文件。")) }
             if let reviewed, reviewed.endpoint != endpoint || revisionLocked(endpoint) != reviewed {
                 throw DeskError.invalid(QuietDeskText.text("节点已变化，请重新选择。"))
             }
             var next = state
             let oldAccount = state.keyAccount(for: endpoint)
             if let idx = next.nodes.firstIndex(where: { $0.endpoint == endpoint }) {
+                record.disabled = next.nodes[idx].disabled
                 next.nodes[idx] = record
             } else {
                 next.nodes.append(record)
@@ -312,12 +332,26 @@ public final class MobileRelayStore: @unchecked Sendable {
         return record
     }
 
+    func setEnabled(_ enabled: Bool, reviewed: OfflineRevision) throws {
+        try lock.withLock {
+            guard reviewed == revisionLocked(reviewed.endpoint),
+                  let index = state.nodes.firstIndex(where: { $0.endpoint == reviewed.endpoint }) else {
+                throw DeskError.invalid(QuietDeskText.text("节点已变化，请重新选择。"))
+            }
+            var next = state
+            next.nodes[index].disabled = enabled ? nil : true
+            try persist(next)
+            state = next
+        }
+    }
+
     public func remove(_ endpoint: RelayEndpoint) throws {
         try remove(endpoint, reviewed: nil)
     }
 
     func remove(_ endpoint: RelayEndpoint, reviewed: OfflineRevision?) throws {
         try lock.withLock {
+            if damaged { throw DeskError.invalid(QuietDeskText.text("无法读取本机中继设置，已保留原文件。")) }
             if let reviewed, reviewed.endpoint != endpoint || revisionLocked(endpoint) != reviewed {
                 throw DeskError.invalid(QuietDeskText.text("节点已变化，请重新选择。"))
             }
@@ -354,10 +388,13 @@ public final class MobileRelayStore: @unchecked Sendable {
         targetDeviceID: UUID? = nil,
         currentAppVersion: String = "0.7.3"
     ) async throws -> (measurement: RelayNodeProbe.Measurement, info: RelayNodeInspector.Info) {
-        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
         guard let credentials = try credentials(for: endpoint, requiring: accountRelayID) else {
             throw RelayServiceError.unauthorized
         }
+        let measurement = await RelayNodeProbe.measure(endpoint, attempts: 2, timeout: 2.5)
+        guard let current = try self.credentials(for: endpoint, requiring: accountRelayID),
+              current.accessKey == credentials.accessKey, current.certificate?.der == credentials.certificate?.der,
+              current.leafPin == credentials.leafPin else { throw RelayServiceError.unauthorized }
         let infoResult = await RelayNodeInspector.inspect(
             endpoint: endpoint,
             credential: .accessKey(credentials.accessKey),

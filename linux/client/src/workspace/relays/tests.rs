@@ -18,6 +18,7 @@ fn address(target: &str) -> Operation {
 fn store(value: &str) -> Operation {
     Operation::StoreRelay(rpc::RelaySecret {
         access: value.into(),
+        fingerprint: None,
     })
 }
 
@@ -28,8 +29,7 @@ fn changing_an_endpoint_or_trust_setting_never_reuses_a_secret() {
     let pin = "bc".repeat(32);
     let source = Node::parse(token(), "Test".into(), target, &access, Some(&pin)).unwrap();
     let mut controller = Relays {
-        offline: true,
-        editor: Some(Editor::new(Some(source.clone()))),
+        editor: Some(Editor::new(Some(source.clone()), false)),
         ..Default::default()
     };
     assert!(
@@ -67,7 +67,7 @@ fn changing_an_endpoint_or_trust_setting_never_reuses_a_secret() {
     });
     inv.state = json!({"phase":"loggedIn","relayConfigs":[{"id":"first","address":target,"accessKey":access,"name":"Synced"}]});
     controller.update(&inv);
-    assert!(!controller.view(false, true).manual_dial);
+    assert!(controller.view(false, true).manual_dial);
     assert_eq!(controller.available().len(), 1);
     assert!(controller.available()[0].id == "first");
     controller.update(&Inventory::offline());
@@ -83,8 +83,7 @@ async fn offline_relay_registration_certificate_gate_pairing_and_shutdown() {
                 let access = fs::read_to_string(dir.join("access.txt")).unwrap();
                 let endpoint = "tls://127.0.0.1:56564";
                 let mut config = Relays {
-                    offline: true,
-                    editor: Some(Editor::new(None)),
+                                editor: Some(Editor::new(None,false)),
                     ..Default::default()
                 };
                 assert!(config.change_editor(address(endpoint), true).is_ok());
@@ -128,16 +127,31 @@ async fn offline_relay_registration_certificate_gate_pairing_and_shutdown() {
                         .is_ok()
                 );
                 assert!(config.change_editor(store(&access), true).is_ok());
-                assert!(config.settings(&dir, None, false).is_ok());
+                assert!(config.settings(&dir, None, false,false).is_ok());
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 config.reconcile(Some(port));
                 assert!(config.live.is_empty());
-                assert!(config.settings(&dir, Some(true), false).is_ok());
+                assert!(config.settings(&dir, Some(true), false,false).is_ok());
                 let mut config = Relays::load(&dir);
-                config.offline = true;
-                let identity = config.current().unwrap().id;
-                let node = config.available()[0].clone();
+                config.enter();
+                let identity = config.identity(false).unwrap().id;
+                let node = config.settings.local[0].clone();
+                // Same raw ID and endpoint, but the account owns a different key and trust.
+                let mut inventory=Inventory::offline();
+                inventory.context.owner=Some(Owner {server:"https://desk.xiaok.eu.org".into(),account:token(),device:Uuid::new_v4()});
+                inventory.state=json!({"phase":"loggedIn","relayConfigs":[{"id":node.id,"name":"Cloud","address":node.address,"accessKey":"1a".repeat(32),"certSHA256":"b2".repeat(32)}]});
+                config.update(&inventory);
+                let page=config.view(false,true);
+                assert!(page.editable && page.enabled && page.synced_enabled==Some(false));
+                assert!(page.nodes.len()==2 && page.nodes[0].id!=page.nodes[1].id);
+                assert!(config.probe(Some(&page.nodes[0].id)).is_ok());
+                while config.pending.is_some(){sleep(Duration::from_millis(20)).await; assert!(config.poll(true).is_none());}
+                assert!(config.probe(Some(&page.nodes[1].id)).is_ok());
+                while config.pending.is_some(){sleep(Duration::from_millis(20)).await; config.poll(true);}
+                let measured=config.view(false,true);
+                assert_eq!(measured.nodes[0].failures,0);
+                assert_eq!(measured.nodes[1].failures,1);
                 let mut wrong = node.clone();
                 wrong.pin = Some("a5".repeat(32));
                 assert!(wrong.inspect(None).await.is_err());
@@ -145,6 +159,11 @@ async fn offline_relay_registration_certificate_gate_pairing_and_shutdown() {
                 while !matches!(config.live[0].host.status(), RelayHostStatus::Online) {
                     sleep(Duration::from_millis(30)).await;
                 }
+                assert_eq!(config.live.len(),1);
+                config.update(&Inventory::offline());
+                config.reconcile(Some(port));
+                assert_eq!(config.live.len(),1);
+                assert!(config.live[0].identity==identity && matches!(config.live[0].host.status(),RelayHostStatus::Online));
                 let check = node.inspect(Some(identity)).await.unwrap();
                 assert!(check.device_online == Some(true) && check.latency_ms > 0.);
                 let key = PairingKey::generate().unwrap();
@@ -217,4 +236,101 @@ async fn offline_relay_registration_certificate_gate_pairing_and_shutdown() {
             .unwrap()
         })
         .await;
+}
+
+#[test]
+fn signed_in_local_edits_persist_without_modifying_account_routes() {
+    let dir = std::env::temp_dir().join(token());
+    fs::create_dir(&dir).unwrap();
+    let mut config = Relays::load(&dir);
+    let mut inventory = Inventory::offline();
+    inventory.context.owner = Some(Owner {
+        server: "https://desk.xiaok.eu.org".into(),
+        account: token(),
+        device: Uuid::new_v4(),
+    });
+    inventory.state = json!({"phase":"loggedIn","relayConfigs":[{"id":"remote","name":"Cloud","address":"tls://relay.invalid:443","accessKey":"ab".repeat(32)}]});
+    config.update(&inventory);
+    config.enter();
+    let access = "12".repeat(32);
+    assert!(
+        modify(
+            &mut config.draft,
+            &mut config.editor,
+            RelayStep::Add,
+            None,
+            false
+        )
+        .is_ok()
+    );
+    assert!(
+        config
+            .change_editor(address("tls://relay.invalid:443"), true)
+            .is_ok()
+    );
+    assert!(config.change_editor(store(&access), true).is_ok());
+    assert!(config.settings(&dir, None, false, false).is_ok());
+    assert!(config.settings(&dir, Some(true), false, true).is_ok());
+    let page = config.view(false, false);
+    assert!(!page.enabled && page.synced_enabled == Some(true) && page.local_id != page.synced_id);
+    let local = &page.nodes[0].id;
+    let target = |node: Node, synced| Endpoint::Relay {
+        node: Box::new(node),
+        id: Uuid::new_v4(),
+        code: String::new(),
+        synced,
+    };
+    let node = config.settings.local[0].clone();
+    assert!(config.saved_local_target(&target(node.clone(), false)));
+    assert!(!config.saved_local_target(&target(node.clone(), true)));
+    let mut one_time = node;
+    one_time.id = token();
+    assert!(!config.saved_local_target(&target(one_time, false)));
+    assert!(config.view(true, false).locked && !config.view(true, false).can_toggle);
+    assert!(
+        modify(
+            &mut config.draft,
+            &mut config.editor,
+            RelayStep::Remove,
+            Some(&page.nodes[1].id),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        modify(
+            &mut config.draft,
+            &mut config.editor,
+            RelayStep::Toggle,
+            Some(local),
+            false
+        )
+        .is_ok()
+    );
+    assert!(config.settings(&dir, None, false, false).is_ok());
+    let mut config = Relays::load(&dir);
+    config.enter();
+    config.update(&inventory);
+    let page = config.view(false, false);
+    assert!(page.nodes[0].disabled == Some(true) && !page.nodes[0].connect);
+    assert!(page.nodes[1].connect && page.nodes[1].disabled.is_none());
+    assert_eq!(config.benchmark_nodes().count(), 1);
+    assert!(!serde_json::to_string(&page).unwrap().contains(&access));
+    assert!(
+        modify(
+            &mut config.draft,
+            &mut config.editor,
+            RelayStep::Remove,
+            Some(local),
+            false
+        )
+        .is_ok()
+    );
+    assert!(config.settings(&dir, None, false, false).is_ok());
+    let mut config = Relays::load(&dir);
+    config.enter();
+    config.update(&inventory);
+    assert!(config.settings.local.is_empty() && config.available().len() == 1);
+    assert_eq!(config.view(false, false).synced_enabled, Some(true));
+    fs::remove_dir_all(&dir).unwrap();
 }

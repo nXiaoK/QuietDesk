@@ -6,6 +6,7 @@ pub mod benchmark;
 pub mod book;
 pub mod browser;
 pub mod journal;
+pub mod local_relay;
 pub mod mappings;
 pub mod plan;
 pub mod proxy;

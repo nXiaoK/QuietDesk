@@ -29,7 +29,7 @@ export type ConsoleSection = "nodes" | "lines" | "plaza" | "billing" | "devices"
 export type RelayMode = "private" | "pending" | "ready" | "blocked" | "paused" | "offline"
 export type RelayCatalog = "platform" | "exchange"
 export type InstallMethod = "docker" | "systemd" | "binary"
-export type RelayStep = "copyId" | "renewId" | "save" | "measure" | "add" | "edit" | "remove" | "cancelEdit" | "returnToAddress" | "importCertificate" | "fetchCertificate" | "stopProbe" | "discardCertificate" | "acceptCertificate" | "systemTrust" | "probe"
+export type RelayStep = "copyId" | "renewId" | "save" | "measure" | "add" | "edit" | "toggle" | "remove" | "cancelEdit" | "returnToAddress" | "importCertificate" | "fetchCertificate" | "stopProbe" | "discardCertificate" | "acceptCertificate" | "systemTrust" | "probe"
 export type FileSide = "local" | "remote"
 export type FileItemType = "file" | "directory" | "volume"
 export type FileNav = "up" | "back" | "refresh" | "enter" | "create" | "location" | "selectRoot"
@@ -1041,6 +1041,9 @@ export interface RelaySettings {
   nodes: ConfiguredNode[]
   editor?: RelayEditor | null
   manualDial: boolean
+  syncedEnabled?: boolean | null
+  syncedId?: string | null
+  canToggleSynced?: boolean | null
 }
 
 export interface ConfiguredNode {
@@ -1048,6 +1051,8 @@ export interface ConfiguredNode {
   name: string
   address: string
   synced: boolean
+  disabled?: boolean | null
+  issue?: string | null
   registered?: boolean | null
   connect: boolean
   version?: string | null
@@ -1067,6 +1072,7 @@ export interface RelayEditor {
   candidate?: string | null
   expires?: number | null
   fetching: boolean
+  manualPin?: boolean | null
 }
 
 export interface RelayChange {
@@ -1081,6 +1087,12 @@ export interface RelayAddress {
 
 export interface RelaySecret {
   access: string
+  fingerprint?: string | null
+}
+
+export interface RelayRegistration {
+  enabled: boolean
+  synced?: boolean | null
 }
 
 export interface RelayConnect {
@@ -1781,7 +1793,7 @@ export type Operation =
   | { kind: "localRelay"; data: LocalRelayChange }
   | { kind: "webTarget"; data: WebTarget }
   | { kind: "changeRelay"; data: RelayChange }
-  | { kind: "relayRegistration"; data: Flag }
+  | { kind: "relayRegistration"; data: RelayRegistration }
   | { kind: "setRelayAddress"; data: RelayAddress }
   | { kind: "storeRelay"; data: RelaySecret }
   | { kind: "dialRelay"; data: RelayConnect }

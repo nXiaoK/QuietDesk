@@ -29,7 +29,7 @@ Launch **QuietDesk** from your desktop menu or run `quietdesk` as your normal us
 | Traffic and nodes | Review available and reserved traffic, daily usage and private nodes. Filter the community list and set favorites or region preferences. |
 | Files | Browse local and remote folders side by side. Sort or filter before choosing a destination. Check the transfer queue and any pending approvals. |
 | Sessions and tools | Return to a session, check a screen wall, inspect diagnostics or disconnect a viewer. |
-| Settings and account | Sign in, review access, edit shortcuts, configure TCP mappings or proxies, or start temporary assistance. Offline manual relays are under the advanced network settings. |
+| Settings and account | Sign in, review access, edit shortcuts, configure TCP mappings or proxies, or start temporary assistance. Open Self-hosted relays to add, check, edit, disable or remove local nodes before or after signing in. Save the configuration to apply changes. Account registrations and local registrations use separate IDs. |
 
 Direct and owner-operated routes take priority. A favorite changes the order of eligible community candidates. File transfers and port mappings over metered routes require a matching quote and approval. Transfers over the threshold and unknown sizes, including long-lived mappings, require a second confirmation. The direct-and-owned-only setting blocks metered use for these operations. Check the route card in the session for current measurements and charges.
 

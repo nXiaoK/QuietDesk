@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="relay_scan">扫码导入中继</string>
-    <string name="relay_scan_hint">扫描另一台设备在“高级中继”中生成的离线节点二维码，或从相册选择图片。</string>
-    <string name="relay_local">离线中继</string>
-    <string name="relay_info">账号节点自动同步。离线节点只保存在本机，可用于手动连接。</string>
-    <string name="relay_manual">高级手动填写</string>
-    <string name="relay_add">添加离线节点</string>
-    <string name="relay_empty">尚未配置离线节点</string>
+    <string name="relay_scan_hint">扫描另一台设备在“自建中继”中生成的二维码，或从相册选择图片。</string>
+    <string name="relay_local">本机中继</string>
+    <string name="relay_info">本机中继只保存在此设备上。接入码不会上传到账号，也不会自动加入互助或计费。通过中继共享本机前，请在连接详情设置配对码并开启共享。</string>
+    <string name="relay_add">添加中继</string>
+    <string name="relay_empty">尚未添加本机中继</string>
     <string name="relay_account">来自账号</string>
     <string name="relay_account_hint">账号节点由服务器管理。需要调整时，请到互助页管理节点。</string>
     <string name="relay_system">使用系统信任证书</string>
@@ -19,7 +18,7 @@
     <string name="relay_probe_failed">无法获取有效证书，请核对节点地址。</string>
     <string name="relay_trust_hint">请通过可信渠道核对指纹。仅此节点会使用该证书。</string>
     <string name="relay_edit">编辑节点</string>
-    <string name="relay_remove">删除离线节点</string>
+    <string name="relay_remove">删除本机中继</string>
     <string name="relay_confirm_remove">确定删除“%1$s”及其本机密钥？依赖它的连接将无法通过该节点建立。</string>
     <string name="relay_name">备注名称（选填）</string>
     <string name="relay_endpoint">节点地址</string>
@@ -35,7 +34,7 @@
     <string name="relay_on">开启</string>
     <string name="relay_off">关闭（纯中继）</string>
     <string name="relay_save">保存节点</string>
-    <string name="relay_saved">已保存离线节点</string>
+    <string name="relay_saved">已保存本机中继</string>
     <string name="relay_storage_error">无法保存更改，请检查本机存储。</string>
     <string name="relay_test">测速与鉴权</string>
     <string name="relay_testing">正在检测节点…</string>
@@ -84,4 +83,7 @@
     <string name="qr_service_error">无法访问相机服务</string>
     <string name="qr_none">当前设备未检测到可用摄像头，请从相册导入二维码图片</string>
     <string name="qr_preview_error">相机预览配置失败</string>
+    <string name="relay_disable">停用本机中继</string>
+    <string name="relay_enable">已停用 · 重新启用</string>
+    <string name="record_relay_local">%1$s · 本机中继</string>
 </resources>

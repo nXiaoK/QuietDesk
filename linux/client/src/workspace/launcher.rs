@@ -323,10 +323,16 @@ impl Desk {
         let sink = self
             .history
             .sink(self.account.context.owner.clone(), record.is_some());
-        let viewer = Viewer::open(self.account.context.clone(), launch, title, record, sink)
-            .map_err(|_| {
-                Failure::reason(self.t("无法启动远程会话", "Unable to open a session."))
-            })?;
+        let saved = self.relays.saved_local_target(&launch.target);
+        let viewer = Viewer::open(
+            self.account.context.clone(),
+            launch,
+            title,
+            record,
+            sink,
+            saved,
+        )
+        .map_err(|_| Failure::reason(self.t("无法启动远程会话", "Unable to open a session.")))?;
         self.viewers.push(viewer);
         Ok(())
     }

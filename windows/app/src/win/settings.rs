@@ -519,12 +519,12 @@ unsafe fn transform(input: &[u8], protect: bool) -> windows::core::Result<Vec<u8
     }
 }
 
-fn protect_bytes(bytes: &[u8], purpose: &str) -> Result<String> {
+pub(super) fn protect_bytes(bytes: &[u8], purpose: &str) -> Result<String> {
     let protected = unsafe { transform(bytes, true) }.map_err(failed(purpose))?;
     Ok(protected.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn unprotect_bytes(stored: &str) -> Option<Vec<u8>> {
+pub(super) fn unprotect_bytes(stored: &str) -> Option<Vec<u8>> {
     let bytes: Option<Vec<u8>> = stored.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()).collect();
     unsafe { transform(&bytes?, false) }.ok()
 }

@@ -461,7 +461,8 @@ impl Target {
                 relay: None,
             }),
             Destination::Relay { node, id, key } => {
-                let (tcp, relay) = node.connect(*id).await?;
+                let (tcp, bridge) = node.connect(*id).await?;
+                let relay = super::relay::Relay::manual(bridge);
                 if apps {
                     let (stream, hello) =
                         quietdesk_desktop_native::applications::open(tcp, key, None, true).await?;

@@ -31,7 +31,7 @@ enum RPC {
     enum RelayMode: String, Codable, Sendable, CaseIterable { case `private`, pending, ready, blocked, paused, offline }
     enum RelayCatalog: String, Codable, Sendable, CaseIterable { case platform, exchange }
     enum InstallMethod: String, Codable, Sendable, CaseIterable { case docker, systemd, binary }
-    enum RelayStep: String, Codable, Sendable, CaseIterable { case copyId, renewId, save, measure, add, edit, remove, cancelEdit, returnToAddress, importCertificate, fetchCertificate, stopProbe, discardCertificate, acceptCertificate, systemTrust, probe }
+    enum RelayStep: String, Codable, Sendable, CaseIterable { case copyId, renewId, save, measure, add, edit, toggle, remove, cancelEdit, returnToAddress, importCertificate, fetchCertificate, stopProbe, discardCertificate, acceptCertificate, systemTrust, probe }
     enum FileSide: String, Codable, Sendable, CaseIterable { case local, remote }
     enum FileItemType: String, Codable, Sendable, CaseIterable { case file, directory, volume }
     enum FileNav: String, Codable, Sendable, CaseIterable { case up, back, refresh, enter, create, location, selectRoot }
@@ -1043,6 +1043,9 @@ enum RPC {
         var nodes: [ConfiguredNode]
         var editor: RelayEditor?
         var manualDial: Bool
+        var syncedEnabled: Bool?
+        var syncedId: String?
+        var canToggleSynced: Bool?
     }
 
     struct ConfiguredNode: Codable, Equatable, Sendable {
@@ -1050,6 +1053,8 @@ enum RPC {
         var name: String
         var address: String
         var synced: Bool
+        var disabled: Bool?
+        var issue: String?
         var registered: Bool?
         var connect: Bool
         var version: String?
@@ -1069,6 +1074,7 @@ enum RPC {
         var candidate: String?
         var expires: Int64?
         var fetching: Bool
+        var manualPin: Bool?
     }
 
     struct RelayChange: Codable, Equatable, Sendable {
@@ -1083,6 +1089,12 @@ enum RPC {
 
     struct RelaySecret: Codable, Equatable, Sendable {
         var access: String
+        var fingerprint: String?
+    }
+
+    struct RelayRegistration: Codable, Equatable, Sendable {
+        var enabled: Bool
+        var synced: Bool?
     }
 
     struct RelayConnect: Codable, Equatable, Sendable {
@@ -1874,7 +1886,7 @@ enum RPC {
         case localRelay(LocalRelayChange)
         case webTarget(WebTarget)
         case changeRelay(RelayChange)
-        case relayRegistration(Flag)
+        case relayRegistration(RelayRegistration)
         case setRelayAddress(RelayAddress)
         case storeRelay(RelaySecret)
         case dialRelay(RelayConnect)
@@ -1990,7 +2002,7 @@ enum RPC {
             case "localRelay": self = .localRelay(try box.decode(LocalRelayChange.self, forKey: .data))
             case "webTarget": self = .webTarget(try box.decode(WebTarget.self, forKey: .data))
             case "changeRelay": self = .changeRelay(try box.decode(RelayChange.self, forKey: .data))
-            case "relayRegistration": self = .relayRegistration(try box.decode(Flag.self, forKey: .data))
+            case "relayRegistration": self = .relayRegistration(try box.decode(RelayRegistration.self, forKey: .data))
             case "setRelayAddress": self = .setRelayAddress(try box.decode(RelayAddress.self, forKey: .data))
             case "storeRelay": self = .storeRelay(try box.decode(RelaySecret.self, forKey: .data))
             case "dialRelay": self = .dialRelay(try box.decode(RelayConnect.self, forKey: .data))

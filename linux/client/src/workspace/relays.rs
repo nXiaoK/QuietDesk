@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use tokio::sync::oneshot;
 
 mod editor;
-use editor::Editor;
+use quietdesk_desktop_native::local_relay::{Editor, modify, row_id};
 const FILE: &str = "local-relays.qdv";
 type Ui<T = ()> = Result<T, Failure>;
 
@@ -50,6 +50,7 @@ struct Live {
     host: RelayHostRegistration,
 }
 struct Sample {
+    synced: bool,
     source: Node,
     measurement: Option<RelayNodeInspection>,
 }
@@ -68,7 +69,6 @@ pub(super) struct Relays {
     settings: Settings,
     synced: Vec<Node>,
     live: Vec<Live>,
-    offline: bool,
     interrupted: bool,
     owner: Option<Owner>,
     draft: Vec<Node>,
@@ -125,39 +125,46 @@ impl Relays {
         self.changed = false;
     }
     pub fn enter(&mut self) {
-        if self.offline {
-            self.draft = self.settings.local.clone();
-        }
+        self.draft = self.settings.local.clone();
     }
-    fn current(&self) -> Option<&Identity> {
+    fn identity(&self, synced: bool) -> Option<&Identity> {
+        let owner = if synced {
+            Some(self.owner.as_ref()?)
+        } else {
+            None
+        };
         self.settings
             .identities
             .iter()
-            .find(|i| i.account == self.owner)
+            .find(|i| i.account.as_ref() == owner)
     }
+    // Launchers and account viewers may only resolve account-owned references.
     pub fn available(&self) -> &[Node] {
-        if self.offline {
-            &self.settings.local
-        } else {
-            &self.synced
-        }
+        &self.synced
     }
-    fn displayed(&self) -> &[Node] {
-        if self.offline {
-            &self.draft
-        } else {
-            &self.synced
-        }
+    pub fn saved_local_target(&self, endpoint: &Endpoint) -> bool {
+        matches!(endpoint,Endpoint::Relay{node,synced:false,..} if self.settings.local.contains(node))
+    }
+
+    pub fn benchmark_nodes(&self) -> impl Iterator<Item = (String, &Node)> {
+        self.settings
+            .local
+            .iter()
+            .filter(|n| !n.disabled)
+            .map(|n| (row_id(&n.id, false), n))
+            .chain(self.synced.iter().map(|n| (row_id(&n.id, true), n)))
+    }
+    fn displayed(&self) -> impl Iterator<Item = (bool, &Node)> {
+        self.draft
+            .iter()
+            .map(|n| (false, n))
+            .chain(self.synced.iter().map(|n| (true, n)))
     }
     pub fn update(&mut self, inventory: &Inventory) {
-        let offline = inventory.state["phase"] == "loggedOut" || inventory.disconnected;
-        if self.owner != inventory.context.owner || offline != self.offline {
-            self.interrupted |= !self.live.is_empty();
-            self.live.clear();
-            self.leave();
+        if self.owner != inventory.context.owner {
+            self.pending = None;
+            self.samples.retain(|_, s| !s.synced);
             self.owner = inventory.context.owner.clone();
-            self.offline = offline;
-            self.enter();
         }
         self.synced = if self.owner.is_some() {
             synced(&inventory.state)
@@ -166,41 +173,56 @@ impl Relays {
         };
     }
     pub fn reconcile(&mut self, port: Option<u16>) {
-        let Some((identity, port)) = self.current().filter(|s| s.enabled).cloned().zip(port) else {
+        let local = self.identity(false).filter(|v| v.enabled).cloned();
+        let account = self
+            .identity(true)
+            .filter(|v| v.enabled && !self.interrupted)
+            .cloned();
+        let Some(port) = port else {
             self.live.clear();
             return;
         };
-        let nodes = if self.offline {
-            &self.settings.local
-        } else {
-            &self.synced
-        };
-        self.live
-            .retain(|r| r.port == port && r.identity == identity.id && nodes.contains(&r.node));
-        for node in nodes {
-            if self.live.iter().any(|r| r.node.id == node.id) {
+        let active = [(local, &self.settings.local), (account, &self.synced)];
+        self.live.retain(|r| {
+            r.port == port
+                && !r.node.disabled
+                && active.iter().any(|(id, nodes)| {
+                    id.as_ref().is_some_and(|i| i.id == r.identity) && nodes.contains(&r.node)
+                })
+        });
+        for (identity, nodes) in active {
+            let Some(identity) = identity else {
                 continue;
+            };
+            for node in nodes.iter().filter(|node| !node.disabled) {
+                if self
+                    .live
+                    .iter()
+                    .any(|r| r.identity == identity.id && r.node.id == node.id)
+                {
+                    continue;
+                }
+                let (Ok(endpoint), Ok(trust)) = (node.endpoint(), node.trust()) else {
+                    continue;
+                };
+                let config = RelayHostConfig {
+                    endpoint,
+                    credential: node.credential(),
+                    trust,
+                    device_id: identity.id,
+                    owner_key: identity.key,
+                    local_port: port,
+                    peer_assist: RelayPeerAssistMode::Off,
+                    on_status: None,
+                    on_peer_path: None,
+                };
+                self.live.push(Live {
+                    identity: identity.id,
+                    port,
+                    node: node.clone(),
+                    host: RelayHostRegistration::start(config),
+                });
             }
-            let (Ok(endpoint), Ok(trust)) = (node.endpoint(), node.trust()) else {
-                continue;
-            };
-            let config = RelayHostConfig {
-                endpoint,
-                credential: node.credential(),
-                trust,
-                device_id: identity.id,
-                owner_key: identity.key,
-                local_port: port,
-                peer_assist: RelayPeerAssistMode::Off,
-                on_status: None,
-                on_peer_path: None,
-            };
-            self.live.push(Live {
-                identity: identity.id,
-                port,
-                node: node.clone(),
-                host: RelayHostRegistration::start(config),
-            });
         }
     }
     fn commit(&mut self, dir: &std::path::Path, next: Settings) -> Ui {
@@ -213,15 +235,25 @@ impl Relays {
         self.samples.clear();
         Ok(())
     }
-    fn settings(&mut self, dir: &std::path::Path, enabled: Option<bool>, renew: bool) -> Ui {
+    fn settings(
+        &mut self,
+        dir: &std::path::Path,
+        enabled: Option<bool>,
+        renew: bool,
+        synced: bool,
+    ) -> Ui {
         let mut next = self.settings.clone();
-        if self.offline {
+        let owner = if synced {
+            Some(self.owner.clone().ok_or("stale")?)
+        } else {
+            None
+        };
+        if !synced {
             next.local = self.draft.clone();
         }
         if renew {
-            next.identities.retain(|v| v.account != self.owner)
+            next.identities.retain(|v| v.account != owner)
         }
-        let owner = self.owner.clone();
         let identity = if let Some(row) = next.identities.iter_mut().find(|s| s.account == owner) {
             row
         } else {
@@ -231,7 +263,12 @@ impl Relays {
         if let Some(value) = enabled {
             identity.enabled = value
         }
-        if self.displayed().is_empty() {
+        let empty = if synced {
+            self.synced.is_empty()
+        } else {
+            next.local.is_empty()
+        };
+        if empty {
             identity.enabled = false
         }
         self.commit(dir, next)
@@ -242,20 +279,21 @@ impl Relays {
         }
         let nodes = self
             .displayed()
-            .iter()
-            .filter(|n| single.is_none_or(|id| n.id == id))
-            .cloned()
+            .filter(|(cloud, n)| {
+                single.map_or(!cloud && !n.disabled, |id| row_id(&n.id, *cloud) == id)
+            })
+            .map(|(cloud, n)| (cloud, n.clone(), self.identity(cloud).map(|i| i.id)))
             .collect::<Vec<_>>();
         if nodes.is_empty() {
             return Err("stale".into());
         }
-        let device = self.current().map(|v| v.id);
         let (tx, receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut samples = vec![];
-            for source in nodes {
+            for (synced, source, device) in nodes {
                 let measurement = source.inspect(device).await.ok();
                 samples.push(Sample {
+                    synced,
                     source,
                     measurement,
                 });
@@ -278,9 +316,12 @@ impl Relays {
         self.pending = None;
         let mut failed = samples.is_empty();
         for row in samples {
-            if self.displayed().contains(&row.source) {
+            if self
+                .displayed()
+                .any(|(s, n)| s == row.synced && n == &row.source)
+            {
                 failed |= row.measurement.is_none();
-                self.samples.insert(row.source.id.clone(), row);
+                self.samples.insert(row_id(&row.source.id, row.synced), row);
             }
         }
         failed.then(|| {
@@ -293,27 +334,33 @@ impl Relays {
         })
     }
     fn view(&self, locked: bool, watch: bool) -> rpc::RelaySettings {
-        let current = self.current();
+        let current = self.identity(false);
         let enabled = current.is_some_and(|v| v.enabled);
+        let account = self.identity(true);
+        let synced_enabled = account.is_some_and(|v| v.enabled);
         let nodes = self
             .displayed()
-            .iter()
-            .map(|n| {
-                let sample = self.samples.get(&n.id).filter(|s| s.source == *n);
+            .map(|(synced, n)| {
+                let id = row_id(&n.id, synced);
+                let sample = self.samples.get(&id).filter(|s| s.source == *n);
                 let info = sample.and_then(|s| s.measurement.as_ref());
                 let registered = self
                     .live
                     .iter()
-                    .find(|s| s.node == *n)
+                    .find(|r| {
+                        r.node == *n && self.identity(synced).is_some_and(|i| i.id == r.identity)
+                    })
                     .map(|s| matches!(s.host.status(), RelayHostStatus::Online))
                     .or_else(|| info.and_then(|v| v.device_online));
                 rpc::ConfiguredNode {
-                    id: n.id.clone(),
+                    id,
                     name: n.name.clone(),
                     address: n.address.clone(),
-                    synced: !self.offline,
+                    synced,
+                    disabled: (!synced).then_some(n.disabled),
+                    issue: None,
                     registered,
-                    connect: !self.changed,
+                    connect: !self.changed && !n.disabled,
                     version: info.and_then(|v| v.server_version.clone()),
                     version_status: None,
                     capabilities: info.map(|v| v.capabilities.clone()).unwrap_or_default(),
@@ -323,21 +370,34 @@ impl Relays {
                 }
             })
             .collect();
-        let editable = self.offline && !self.blocked;
+        let editable = !self.blocked;
         let locked = locked || self.blocked;
         rpc::RelaySettings {
             local_id: current.map(|v| v.id.to_string()),
             enabled,
-            can_toggle: !locked && !self.changed && (enabled || !self.available().is_empty()),
+            can_toggle: !locked
+                && self.pending.is_none()
+                && !self.changed
+                && (enabled || self.settings.local.iter().any(|n| !n.disabled)),
+            synced_id: account.map(|i| i.id.to_string()),
+            synced_enabled: self.owner.as_ref().map(|_| synced_enabled),
+            can_toggle_synced: self.owner.as_ref().map(|_| {
+                !locked
+                    && self.pending.is_none()
+                    && !self.changed
+                    && (synced_enabled || !self.synced.is_empty())
+            }),
             editable,
             locked,
             changed: self.changed,
-            can_measure: editable && !self.draft.is_empty() && self.pending.is_none(),
+            can_measure: editable
+                && self.draft.iter().any(|n| !n.disabled)
+                && self.pending.is_none(),
             measuring: self.pending.is_some(),
             view_only: watch,
             nodes,
             editor: self.editor.as_ref().map(|editor| editor.view.clone()),
-            manual_dial: self.offline,
+            manual_dial: true,
         }
     }
 }
@@ -407,10 +467,7 @@ impl Desk {
         if changed {
             let before = self.relays.owner.clone();
             self.relays.update(&self.account);
-            if (before.is_some() || self.relays.offline)
-                && before != self.relays.owner
-                && self.host.live.read().active()
-            {
+            if before != self.relays.owner && self.host.live.read().active() {
                 self.relays.interrupted = true;
             }
             for viewer in &mut self.viewers {
@@ -428,9 +485,7 @@ impl Desk {
             self.relays.interrupted = false;
         }
         let ip = host.bind.ip();
-        let available = !self.relays.interrupted
-            && !self.account.disconnected
-            && host.active()
+        let available = host.active()
             && ip.is_ipv4()
             && (ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST);
         self.relays.reconcile(available.then(|| host.bind.port()));
@@ -448,14 +503,16 @@ impl Desk {
                 .into(),
             )
         }
-        self.relays
-            .view(self.host.live.read().running(), self.prefs.watch)
+        self.relays.view(
+            self.host.live.read().running()
+                || self.viewers.iter().any(|viewer| viewer.saved_local_relay),
+            self.prefs.watch,
+        )
     }
     pub fn launch_node(&mut self, input: rpc::Dial) -> Ui {
         let owner = self.account.context.owner.clone().ok_or("stale")?;
         if input.kind != rpc::DialKind::Address
             || self.relays.owner.as_ref() != Some(&owner)
-            || self.relays.offline
             || input.remember
             || input.application_only && input.mode != rpc::LaunchMode::Desktop
             || input.binding.as_ref() != Some(&self.scope)
@@ -517,14 +574,29 @@ impl Desk {
     }
     pub fn dial_node(&mut self, request: rpc::RelayConnect) -> Ui {
         let watch = request.view_only;
-        let synced = self.account.context.owner.is_some();
-        if request.id.is_none() && !self.relays.offline || self.relays.changed {
+        if self.relays.changed {
             return Err("stale".into());
         }
-        let node = request
-            .id
-            .as_ref()
-            .and_then(|id| self.relays.available().iter().find(|n| &n.id == id));
+        let mut request = request;
+        let mut synced = false;
+        let node = if let Some(row) = request.id.as_deref() {
+            let (cloud, node) = self
+                .relays
+                .displayed()
+                .find(|(cloud, n)| !n.disabled && row_id(&n.id, *cloud) == row)
+                .ok_or("stale")?;
+            if cloud
+                && (self.account.context.owner.is_none()
+                    || self.account.context.owner != self.relays.owner)
+            {
+                return Err("stale".into());
+            }
+            request.id = Some(node.id.clone());
+            synced = cloud;
+            Some(node)
+        } else {
+            None
+        };
         let (mut endpoint, title) = dial(node, request, self.prefs.english())?;
         if let Endpoint::Relay { synced: bound, .. } = &mut endpoint {
             *bound = synced
@@ -537,7 +609,9 @@ impl Desk {
         let model = self.relay_view();
         let en = self.prefs.english();
         if model.editor.is_some() {
-            if model.locked {
+            if model.locked
+                && !matches!(&op,Operation::ChangeRelay(q) if q.action==RelayStep::CancelEdit)
+            {
                 return Err("busy".into());
             }
             self.relays.change_editor(op, en)?;
@@ -547,42 +621,53 @@ impl Desk {
         match op {
             Operation::DialRelay(input) => return self.dial_node(input),
             Operation::ChangeRelay(q) if q.action == RelayStep::CopyId => {
-                return self.copy(&model.local_id.ok_or("stale")?);
+                return self.copy(
+                    &if q.id.as_deref() == Some("synced") {
+                        model.synced_id
+                    } else {
+                        model.local_id
+                    }
+                    .ok_or("stale")?,
+                );
             }
-            Operation::RelayRegistration(q) if model.can_toggle && model.enabled != q.enabled => {
-                self.relays
-                    .settings(&self.directory, Some(q.enabled), false)?
-            }
-            Operation::ChangeRelay(q)
-                if !model.measuring && q.action == RelayStep::Probe && !model.editable =>
+            Operation::RelayRegistration(q)
+                if q.synced == Some(true)
+                    && model.can_toggle_synced == Some(true)
+                    && model.synced_enabled == Some(!q.enabled) =>
             {
+                self.relays
+                    .settings(&self.directory, Some(q.enabled), false, true)?
+            }
+            Operation::RelayRegistration(q)
+                if q.synced != Some(true) && model.can_toggle && model.enabled != q.enabled =>
+            {
+                self.relays
+                    .settings(&self.directory, Some(q.enabled), false, false)?
+            }
+            Operation::ChangeRelay(q) if !model.measuring && q.action == RelayStep::Probe => {
                 self.relays.probe(Some(q.id.as_deref().ok_or("stale")?))?
+            }
+            Operation::ChangeRelay(q) if q.action == RelayStep::Measure && model.can_measure => {
+                return self.relays.probe(None);
             }
             Operation::ChangeRelay(q) if model.editable && !model.locked && !model.measuring => {
                 match q.action {
-                    RelayStep::Add if self.relays.draft.len() < 8 => {
-                        self.relays.editor = Some(Editor::new(None))
-                    }
-                    RelayStep::Edit | RelayStep::Remove => {
-                        let index = self
-                            .relays
-                            .draft
-                            .iter()
-                            .position(|n| Some(&n.id) == q.id.as_ref())
-                            .ok_or("stale")?;
-                        if q.action == RelayStep::Edit {
-                            self.relays.editor =
-                                Some(Editor::new(Some(self.relays.draft[index].clone())))
-                        } else {
-                            self.relays.draft.remove(index);
+                    RelayStep::Add | RelayStep::Edit | RelayStep::Remove | RelayStep::Toggle => {
+                        if modify(
+                            &mut self.relays.draft,
+                            &mut self.relays.editor,
+                            q.action,
+                            q.id.as_deref(),
+                            false,
+                        )? {
                             self.relays.changed = true;
+                            self.relays.samples.clear();
                         }
                     }
-                    RelayStep::Measure => return self.relays.probe(None),
-                    RelayStep::Save => self.relays.settings(&self.directory, None, false)?,
+                    RelayStep::Save => self.relays.settings(&self.directory, None, false, false)?,
                     RelayStep::RenewId if !model.changed => {
                         self.relays
-                            .settings(&self.directory, Some(model.enabled), true)?
+                            .settings(&self.directory, Some(model.enabled), true, false)?
                     }
                     _ => return Err("stale".into()),
                 }

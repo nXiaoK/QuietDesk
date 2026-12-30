@@ -360,3 +360,58 @@ func TestHeartbeatReportsLoadAndAnnouncesShutdown(t *testing.T) {
 		}
 	}
 }
+
+// Run both forms of authorization on the very same listener and device ID.
+// A local relay must remain independent even when the node also bills tickets.
+func TestPrivateAccessDoesNotConsumeAccountTraffic(t *testing.T) {
+	cfg, hostToken, viewerToken := testMeterTickets(t, 0, true)
+	cfg.UsageKey = randomKey(t)
+	cfg.AccessKey = randomKey(t)
+	var reports atomic.Int32
+	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == UsagePath {
+			reports.Add(1)
+		}
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	t.Cleanup(receiver.Close)
+	cfg.UsageURL, cfg.usageClient = receiver.URL+UsagePath, receiver.Client()
+	f := newFixture(t, cfg)
+	accountHost, registration := registerMeterHost(t, f, hostToken)
+	manualHost, record := f.register(t, ticketHostDevice, randomKey(t))
+	viewer, peer := f.dial(t), f.dial(t)
+	defer viewer.Close()
+	defer peer.Close()
+	write(t, viewer, Message{Op: "connect", DeviceID: ticketHostDevice, AccessKey: f.access})
+	offer := read(t, manualHost, "incoming")
+	write(t, peer, Message{Op: "accept", DeviceID: ticketHostDevice, AccessKey: f.access,
+		Registration: record.Registration, CircuitID: offer.CircuitID})
+	read(t, viewer, "ready")
+	read(t, peer, "ready")
+	send := func(from, to net.Conn, payload string) {
+		t.Helper()
+		if _, err := io.WriteString(from, payload); err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, len(payload))
+		if _, err := io.ReadFull(to, b); err != nil || string(b) != payload {
+			t.Fatal("relay delivery failed")
+		}
+	}
+	send(viewer, peer, "local request")
+	send(peer, viewer, "local reply")
+	if err := f.server.reporter.report(t.Context(), &f.server.meters); err != nil || reports.Load() != 0 {
+		t.Fatal("private access produced a usage report")
+	}
+	metered, remote := openMeterCircuit(t, f, accountHost, registration, hostToken, viewerToken)
+	const paid = "ticket traffic"
+	send(metered, remote, paid)
+	send(viewer, peer, "concurrent private traffic")
+	until(t, func() bool {
+		rows := f.server.meters.snapshot(time.Now())
+		return len(rows) == 1 && rows[0].row.TCP == int64(len(paid))
+	})
+	if err := f.server.reporter.report(t.Context(), &f.server.meters); err != nil || reports.Load() != 1 {
+		t.Fatal("ticket usage was not independently reported")
+	}
+}

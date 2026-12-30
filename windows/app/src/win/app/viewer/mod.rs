@@ -556,7 +556,7 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
                             end = session => end,
                             () = watch_media_path(|| route.direct_media(),sink.as_ref()) => unreachable!(),
                             () = route.withdrawn() => ViewerEnd {
-                                reason: "账号中继配置已撤销或更改".into(), access_problem: None,
+                                reason: "中继配置已停用、撤销或更改".into(), access_problem: None,
                                 host_ended: false, retryable: false, local_stop: false,
                             },
                         };

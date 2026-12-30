@@ -310,7 +310,7 @@ private struct ConnectionOptionsSections: View {
             Divider()
             compactToggleRow("仅使用 TCP 视频", detail: "下次连接生效", isOn: $model.mediaTCPOnly)
 
-            if model.relayEnabled {
+            if model.canDialRelay {
                 Divider()
                 if !model.relayNodes.isEmpty {
                     HStack {

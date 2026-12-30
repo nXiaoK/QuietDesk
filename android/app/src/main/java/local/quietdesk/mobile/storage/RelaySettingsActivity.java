@@ -29,6 +29,7 @@ import local.quietdesk.mobile.host.HostCaptureService;
 import local.quietdesk.mobile.qr.OfflineQr;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.storage.RelayNodeStore.RelayNode;
+import local.quietdesk.mobile.account.AccountManager;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -49,7 +50,16 @@ public final class RelaySettingsActivity extends Activity {
     private TextView heading;
     private RelayForm editor;
     private long revision;
-    private boolean manual;
+    private java.util.List<String> accountRows = java.util.List.of();
+    private final AccountManager.Listener accountListener = (state, error) -> {
+        java.util.List<String> next = new java.util.ArrayList<>();
+        for (var entry : RelayNodeStore.accountNodes(state)) {
+            var node = entry.node;
+            next.add(node.accountRelayID + "|" + node.endpoint + "|" + node.name + "|" + node.fingerprint);
+        }
+        if (!next.equals(accountRows) && editor == null) home();
+        accountRows = next;
+    };
     MobileUi ui;
     RelayNodeStore store;
 
@@ -84,10 +94,12 @@ public final class RelaySettingsActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         HostCaptureService.addListener(sharing);
+        AccountManager.get(this).addListener(accountListener);
     }
 
     @Override protected void onStop() {
         HostCaptureService.removeListener(sharing);
+        AccountManager.get(this).removeListener(accountListener);
         super.onStop();
     }
 
@@ -123,12 +135,10 @@ public final class RelaySettingsActivity extends Activity {
     void home() {
         reset(R.string.profile_advanced);
         hint(body, R.string.relay_info);
-        Button scan = action(body, R.string.relay_scan, true, () -> startActivityForResult(
+        action(body, R.string.relay_add, true, () -> edit(null, null));
+        Button scan = action(body, R.string.relay_scan, false, () -> startActivityForResult(
                 new Intent(this, QrScannerActivity.class).putExtra(QrScannerActivity.EXTRA_RELAY_ONLY, true), SCAN));
-        scan.setCompoundDrawablesRelativeWithIntrinsicBounds(ui.icon(Icon.SCAN, 20, 0xffffffff), null, null, null);
-        Button fold = action(body, R.string.relay_manual, false, () -> { manual = !manual; home(); });
-        fold.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, ui.icon(manual ? Icon.CLOSE : Icon.PLUS, 18, ui.brand), null);
-        if (manual) action(body, R.string.relay_add, false, () -> edit(null, null));
+        scan.setCompoundDrawablesRelativeWithIntrinsicBounds(ui.icon(Icon.SCAN, 20, ui.brand), null, null, null);
         var nodes = store.list();
         for (boolean synced : new boolean[]{false, true}) {
             boolean first = true;
@@ -165,11 +175,18 @@ public final class RelaySettingsActivity extends Activity {
         if (!node.name.isEmpty()) add(box, ui.text(node.endpoint, 14, ui.muted, false), 4);
         if (node.fingerprint.isEmpty()) hint(box, R.string.relay_system);
         else add(box, ui.text(getString(R.string.relay_pin) + "\n" + node.fingerprint, 12, ui.muted, false), 5);
+        if (!synced) {
+            action(box, node.enabled ? R.string.relay_disable : R.string.relay_enable, false, () -> {
+                if (!store.setEnabled(node, !node.enabled)) message(R.string.relay_storage_error);
+                home();
+            });
+        }
         TextView status = ui.text("", 14, ui.muted, false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setVisibility(View.GONE);
         add(box, status, 8);
         Button inspect = ui.button(getString(R.string.relay_test), false);
+        inspect.setEnabled(node.enabled);
         inspect.setOnClickListener(v -> inspect(node, status, inspect));
         add(box, inspect, 10);
     }
@@ -200,7 +217,6 @@ public final class RelaySettingsActivity extends Activity {
         response.removeExtra(QrScannerActivity.EXTRA_RELAY);
         if (code == null) { message(R.string.relay_bad_code); return; }
         RelayNode existing = store.find(code.endpoint);
-        if (existing != null && !existing.accountRelayID.isEmpty()) { message(R.string.relay_account_hint); return; }
         edit(existing, code);
     }
 
@@ -214,10 +230,11 @@ public final class RelaySettingsActivity extends Activity {
             try {
                 var result = store.resolve(node.endpoint, node.accountRelayID);
                 if (result == null || result.node == null || !result.node.accountRelayID.equals(node.accountRelayID) ||
+                        !node.fingerprint.equals(result.node.fingerprint) ||
                         (node.accountRelayID.isEmpty() && result.node != node)) throw new IllegalArgumentException();
                 JSONObject query = new JSONObject().put("endpoint", node.endpoint).put("accessKey", result.accessKey);
                 if (!node.pinnedCertBase64.isEmpty()) query.put("pinnedCert", node.pinnedCertBase64);
-                if (!node.accountRelayID.isEmpty() && !node.fingerprint.isEmpty()) query.put("certSHA256", node.fingerprint);
+                if (!node.fingerprint.isEmpty()) query.put("certSHA256", node.fingerprint);
                 JSONObject response = new JSONObject(NativeBridge.relayInspectNode(query.toString()));
                 if (!response.optBoolean("ok")) throw new IllegalStateException();
                 String report = getString(R.string.relay_online);

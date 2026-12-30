@@ -140,7 +140,7 @@ final class MobileHomeViewModel: ObservableObject {
                 if relayInfo.strategy == .relay && relayCredentials == nil {
                     throw DeskError.invalid("尚未配置中继节点 \(relayInfo.endpoint.address) 的接入密钥")
                 }
-                relayAssist = relayStore.node(for: relayInfo.endpoint)?.peerAssist ?? .automatic
+                relayAssist = relayStore.node(for: relayInfo.endpoint, requiring: record.accountRelayID)?.peerAssist ?? .automatic
             } catch {
                 alertMessage = error.localizedDescription
                 return
@@ -231,6 +231,7 @@ final class MobileHomeViewModel: ObservableObject {
         deviceID: UUID?,
         relayStrategy: RelayConnectionStrategy,
         relayEndpointAddress: String,
+        accountRelayID: String?,
         relayDeviceIDText: String,
         resetApproval: Bool,
         mode: MobileConnectionMode
@@ -285,9 +286,8 @@ final class MobileHomeViewModel: ObservableObject {
         } else {
             wolConfig = nil
         }
-        let accountRelayID = relayInfo.flatMap { relay in
-            let saved = savedRecords.first { $0.id == editingID && $0.relay?.endpoint == relay.endpoint }?.accountRelayID
-            return saved ?? relayStore.node(for: relay.endpoint)?.accountRelayID
+        if let relayInfo, relayStore.node(for: relayInfo.endpoint, requiring: accountRelayID)?.isEnabled != true {
+            throw DeskError.invalid(QuietDeskText.text("节点已变化，请重新选择。"))
         }
         let saved = try store.upsert(
             id: editingID,
@@ -301,7 +301,8 @@ final class MobileHomeViewModel: ObservableObject {
             deviceID: deviceID,
             wakeOnLAN: wolConfig,
             resetApproval: resetApproval,
-            accountRelayID: accountRelayID
+            accountRelayID: relayInfo == nil ? nil : accountRelayID,
+            replaceRelaySource: true
         )
         reload()
         connectSaved(saved, mode: mode)

@@ -11,8 +11,8 @@
     <string name="profile_current">此设备</string>
     <string name="profile_preferences">偏好与维护</string>
     <string name="profile_network">网络与连接</string>
-    <string name="profile_advanced">高级中继</string>
-    <string name="profile_manual">管理离线中继与证书</string>
+    <string name="profile_advanced">自建中继</string>
+    <string name="profile_manual">管理本机中继与证书</string>
     <string name="profile_notes">会后留言</string>
     <string name="profile_login">登录或添加账号</string>
     <string name="profile_details">打开账号详情</string>

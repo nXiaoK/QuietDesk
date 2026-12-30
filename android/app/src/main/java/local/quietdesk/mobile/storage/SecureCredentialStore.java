@@ -26,7 +26,7 @@ import org.json.JSONObject;
  * Hardware-backed AndroidKeyStore AES-GCM 256-bit credential store for TLS-PSK pairing codes.
  * Never persists plaintext pairing keys on disk or includes them in error messages.
  */
-public final class SecureCredentialStore {
+public final class SecureCredentialStore implements RelayNodeStore.Secrets {
     public static final class ApprovedConnection {
         public final String id;
         public final String code;

@@ -4,9 +4,12 @@ import QuietDeskCore
 enum ConnectionStore {
     static func matching(_ records: [ConnectionRecord], address: String, port: UInt16,
                          preferredID: UUID? = nil, relay: RelayConnectionInfo? = nil,
-                         authenticatedDeviceID: UUID? = nil) -> ConnectionRecord? {
+                         accountRelayID: String? = nil, authenticatedDeviceID: UUID? = nil) -> ConnectionRecord? {
         func matches(_ record: ConnectionRecord) -> Bool {
-            if let relay { return record.relay?.endpoint == relay.endpoint && record.relay?.deviceID == relay.deviceID }
+            if let relay {
+                return record.relay?.endpoint == relay.endpoint && record.relay?.deviceID == relay.deviceID
+                    && record.accountRelayID == accountRelayID
+            }
             if let authenticatedDeviceID, let known = record.deviceID, authenticatedDeviceID != known { return false }
             return record.relay == nil && record.matches(address: address, port: port)
         }

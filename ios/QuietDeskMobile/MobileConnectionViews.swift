@@ -259,7 +259,7 @@ struct MobileRootView: View {
                         .padding(.leading, 4)
                     VStack(spacing: 0) {
                         settingsRow(
-                            "高级中继",
+                            "自建中继",
                             subtitle: "节点、证书与线路策略",
                             symbol: "server.rack",
                             item: .relay
@@ -334,6 +334,7 @@ struct MobileRootView: View {
                     deviceID: draft.deviceID,
                     relayStrategy: draft.relayStrategy,
                     relayEndpointAddress: draft.relayEndpointAddress,
+                    accountRelayID: draft.accountRelayID,
                     relayDeviceIDText: draft.relayDeviceIDText,
                     resetApproval: draft.resetApproval, mode: .init(applicationOnly: editorApps)
                 )
@@ -426,7 +427,9 @@ struct MobileRootView: View {
         editorApps = false
         editorDraft = draft
         if editorDraft.relayEndpointAddress.isEmpty {
-            editorDraft.relayEndpointAddress = viewModel.relayNodes.first?.endpoint.address ?? ""
+            let first = viewModel.relayNodes.first(where: \.isEnabled)
+            editorDraft.relayEndpointAddress = first?.endpoint.address ?? ""
+            editorDraft.accountRelayID = first?.accountRelayID
         }
         show(.editor)
     }
@@ -461,6 +464,7 @@ struct MobileRootView: View {
             deviceID: record.deviceID,
             relayStrategy: record.relay?.strategy ?? .direct,
             relayEndpointAddress: record.relay?.endpoint.address ?? "",
+            accountRelayID: record.accountRelayID,
             relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? "",
             hasApprovedConnection: viewModel.store.loadApprovedConnection(for: record.id) != nil
         ))
@@ -526,6 +530,8 @@ private struct ConnectionEditorDraft {
     var deviceID: UUID?
     var relayStrategy: RelayConnectionStrategy = .direct
     var relayEndpointAddress = ""
+    var accountRelayID: String?
+    var relaySelection: String { MobileRelayNodeRecord.selectionID(relayEndpointAddress, accountRelayID) }
     var relayDeviceIDText = ""
     var importSource: String?
     var hasApprovedConnection = false
@@ -776,18 +782,25 @@ private struct ConnectionEditorSheet: View {
                 .font(.subheadline)
 
                 if draft.relayStrategy != .direct {
-                    if relayNodes.isEmpty {
-                        Text(QuietDeskText.text("尚未添加中继节点。可从「我的 → 高级中继」添加。"))
+                    let available = relayNodes.filter(\.isEnabled)
+                    if available.isEmpty {
+                        Text(QuietDeskText.text("暂无可用中继。请在「我的 → 自建中继」添加或启用节点。"))
                             .font(.footnote)
                             .foregroundStyle(MobilePalette.danger)
                     } else {
-                        Picker("中继节点", selection: $draft.relayEndpointAddress) {
-                            if !draft.relayEndpointAddress.isEmpty,
-                               !relayNodes.contains(where: { $0.endpoint.address == draft.relayEndpointAddress }) {
-                                Text(draft.relayEndpointAddress).tag(draft.relayEndpointAddress)
+                        Picker("中继节点", selection: Binding(
+                            get: { draft.relaySelection },
+                            set: { selection in
+                                guard let selected = available.first(where: { $0.id == selection }) else { return }
+                                draft.relayEndpointAddress = selected.endpoint.address
+                                draft.accountRelayID = selected.accountRelayID
                             }
-                            ForEach(relayNodes) { node in
-                                Text(node.displayTitle).tag(node.endpoint.address)
+                        )) {
+                            if !available.contains(where: { $0.id == draft.relaySelection }) {
+                                Text(QuietDeskText.text("当前不可用")).tag(draft.relaySelection)
+                            }
+                            ForEach(available) { node in
+                                Text(node.displayTitle).tag(node.id)
                             }
                         }
                         .font(.subheadline)

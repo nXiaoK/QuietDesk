@@ -99,7 +99,7 @@ struct MobileQRScannerSheet: View {
                     if relayOnly {
                         Label(QuietDeskText.text("扫码导入中继"), systemImage: "qrcode.viewfinder")
                             .font(.title.bold())
-                        Text(QuietDeskText.text("扫描另一台设备在“高级中继”中生成的离线节点二维码，或从相册选择图片。"))
+                        Text(QuietDeskText.text("扫描另一台设备在“自建中继”中生成的二维码，或从相册选择图片。"))
                             .font(.footnote).foregroundStyle(MobilePalette.muted)
                     } else {
                         MobilePageTitle(title: accountOnly ? "扫码登录" : "对准连接二维码")

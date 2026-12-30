@@ -192,6 +192,23 @@ jobs:
           test -s "$RUNNER_TEMP/quietdesk-client/usr/share/doc/quietdesk-client/workspace-licenses.md"
           bash scripts/run-linux-workspace-checks.sh "$RUNNER_TEMP/quietdesk-client/usr/bin/quietdesk"
 
+  desktop-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Verify the shared workspace in jsdom
+        working-directory: desktop
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test -- --maxWorkers=2 --testTimeout=15000
+
   check:
     needs: select-macos
     if: ${{ !cancelled() }}
@@ -230,10 +247,9 @@ jobs:
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Verify the shared workspace
-        run: |
-          (cd desktop && npm ci --ignore-scripts --no-audit --no-fund && npm test)
-          (cd windows && cargo test --locked -p quietdesk-workspace-protocol)
+      - name: Verify the native workspace protocol
+        working-directory: windows
+        run: cargo test --locked -p quietdesk-workspace-protocol
       - name: Verify relay build toolchain
         run: go version
       - name: Run project checks

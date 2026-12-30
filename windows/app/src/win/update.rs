@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io::Write;
+use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
@@ -451,7 +452,7 @@ fn fetch_envelope(config: &UpdateConfig, url: ParsedHttpUrl, cancel: &AtomicBool
     Ok(bytes)
 }
 
-fn selection(config: &UpdateConfig, cancel: &AtomicBool) -> Result<(Option<Target>, u64), String> {
+fn selection(config: &UpdateConfig, cancel: &AtomicBool) -> Result<(Option<Target>, Range<u64>), String> {
     let url = parse_http_url(&Platform::Windows.policy_url(config.channel)).map_err(|e| e.to_string())?;
     let fresh = fetch_envelope(config, url, cancel).ok();
     if cancel.load(Ordering::Acquire) {
@@ -460,14 +461,14 @@ fn selection(config: &UpdateConfig, cancel: &AtomicBool) -> Result<(Option<Targe
     let (policy, seed) =
         rollout::resolve(&updates_directory().join("policy"), &config.public_keys, Platform::Windows, config.channel, now_epoch_secs(), fresh.as_deref())?;
     let target = policy.select(now_epoch_secs(), &seed, &config.current_version, config.current_build)?;
-    Ok((target, policy.expires_at))
+    Ok((target, policy.issued_at..policy.expires_at))
 }
 
-fn revalidate(config: &UpdateConfig, cancel: &AtomicBool) -> Result<u64, String> {
+fn revalidate(config: &UpdateConfig, cancel: &AtomicBool) -> Result<Range<u64>, String> {
     if config.preview_loopback() {
-        return Ok(u64::MAX);
+        return Ok(0..u64::MAX);
     }
-    let (chosen, expires) = selection(config, cancel)?;
+    let (chosen, validity) = selection(config, cancel)?;
     if chosen.is_none() || chosen != config.selected {
         return Err(if english() {
             "This update is paused or has changed. Please check again."
@@ -476,7 +477,7 @@ fn revalidate(config: &UpdateConfig, cancel: &AtomicBool) -> Result<u64, String>
         }
         .into());
     }
-    Ok(expires)
+    Ok(validity)
 }
 
 fn fetch_and_verify_manifest(config: &mut UpdateConfig, cancel: &AtomicBool) -> Result<Option<VerificationResult>, String> {
@@ -486,15 +487,15 @@ fn fetch_and_verify_manifest(config: &mut UpdateConfig, cancel: &AtomicBool) -> 
         let bytes = fetch_envelope(config, url, cancel)?;
         return verify_manifest(&bytes, &config.public_keys, &config.app_id, true, &config.repository).map(Some).map_err(|e| e.to_string());
     }
-    let (chosen, expires) = selection(config, cancel)?;
+    let (chosen, validity) = selection(config, cancel)?;
     let Some(target) = chosen else {
         return Ok(None);
     };
     let url = parse_http_url(&target.manifest_url(Platform::Windows)).map_err(|e| e.to_string())?;
     let bytes = fetch_envelope(config, url, cancel)?;
     let manifest = target.verify_windows(&bytes, &config.public_keys)?;
-    if now_epoch_secs() >= expires {
-        return Err("更新策略已过期，请重新检查。".into());
+    if !validity.contains(&now_epoch_secs()) {
+        return Err("更新策略不在有效期内，请重新检查。".into());
     }
     config.selected = Some(target);
     Ok(Some(VerificationResult::Supported(manifest)))
@@ -1142,7 +1143,7 @@ pub struct WindowUpdateContext {
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
     CheckFinished { manual: bool, checked_epoch_secs: u64, selected: Option<Target>, outcome: Result<Option<VerificationResult>, String> },
-    InstallChecked { automatic: bool, outcome: Result<u64, String> },
+    InstallChecked { automatic: bool, outcome: Result<Range<u64>, String> },
     DownloadProgress { received: u64, total: u64 },
     Verifying,
     StageFinished { automatic: bool, outcome: Result<PreparedUpdate, String> },
@@ -1167,7 +1168,7 @@ pub struct WindowUpdater {
     auto_download_retry_after: Option<Instant>,
     cancel_flag: Option<Arc<AtomicBool>>,
     prepared: Option<PreparedUpdate>,
-    authorization: Option<(bool, Instant, u64)>,
+    authorization: Option<(bool, Instant, Range<u64>)>,
     installation_handed_off: bool,
     pub events: Arc<Mutex<Vec<WorkerEvent>>>,
 }
@@ -1416,8 +1417,9 @@ impl WindowUpdater {
     }
 
     pub fn authorized(&self, automatic: bool) -> bool {
-        self.authorization
-            .is_some_and(|(approved, start, expires)| approved == automatic && start.elapsed() < Duration::from_secs(60) && now_epoch_secs() < expires)
+        self.authorization.as_ref().is_some_and(|(approved, start, validity)| {
+            *approved == automatic && start.elapsed() < Duration::from_secs(60) && validity.contains(&now_epoch_secs())
+        })
     }
 
     pub fn verify_install(&mut self, window: HWND, wm_event: u32, automatic: bool) {
@@ -1523,8 +1525,8 @@ impl WindowUpdater {
             WorkerEvent::InstallChecked { automatic, outcome } => {
                 self.cancel_flag = None;
                 match outcome {
-                    Ok(expires) => {
-                        self.authorization = Some((automatic, Instant::now(), expires));
+                    Ok(validity) => {
+                        self.authorization = Some((automatic, Instant::now(), validity));
                         self.state = UpdaterState::Ready;
                         self.status_text = if english() { "Update verified" } else { "更新已校验" }.into();
                         trigger_immediate_install = !automatic;
@@ -2057,18 +2059,20 @@ mod tests {
         assert_eq!(updater.config.channel, Channel::Stable);
         let previous = updater.events.clone();
         updater.config.selected = Some(Target { version: "0.8.5".into(), build: 273, manifest_sha256: "a".repeat(64) });
-        updater.authorization = Some((false, Instant::now(), u64::MAX));
+        updater.authorization = Some((false, Instant::now(), 0..u64::MAX));
         assert!(updater.authorized(false));
         assert!(!updater.authorized(true));
         updater.set_channel(Channel::Beta);
         assert_eq!(updater.config.channel, Channel::Beta);
         assert!(updater.config.selected.is_none());
         assert!(!updater.authorized(false));
-        previous.lock().unwrap().push(WorkerEvent::InstallChecked { automatic: false, outcome: Ok(u64::MAX) });
+        previous.lock().unwrap().push(WorkerEvent::InstallChecked { automatic: false, outcome: Ok(0..u64::MAX) });
         assert!(updater.events.lock().unwrap().is_empty());
-        updater.authorization = Some((true, Instant::now(), now_epoch_secs()));
+        updater.authorization = Some((true, Instant::now(), 0..now_epoch_secs()));
         assert!(!updater.authorized(true));
-        updater.authorization = Some((false, Instant::now(), u64::MAX));
+        updater.authorization = Some((false, Instant::now(), now_epoch_secs() + 600..u64::MAX));
+        assert!(!updater.authorized(false)); // clock moved back before issuedAt
+        updater.authorization = Some((false, Instant::now(), 0..u64::MAX));
         updater.defer_manual_install();
         assert!(!updater.authorized(false));
     }

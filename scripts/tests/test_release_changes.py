@@ -105,6 +105,7 @@ class PathClassificationTests(unittest.TestCase):
             "scripts/check-android-localization.py",
             "scripts/locate-windows-panic.py",
             "scripts/run-quality-preset-media-checks.py",
+            "scripts/local_package.py",
             "scripts/release-changes.py",
             "scripts/select-macos-runners.py",
             ".github/workflows/ci.yml",

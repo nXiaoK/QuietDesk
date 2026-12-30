@@ -146,6 +146,7 @@ IGNORED_EXACT_FILES = frozenset({
     "scripts/check-rollout.py",
     ".github/workflows/release.yml",
     ".github/workflows/select-macos-runners.yml",
+    "scripts/local_package.py",
     "scripts/release-changes.py",
     "scripts/select-macos-runners.py",
     "scripts/check-update-tool.py",

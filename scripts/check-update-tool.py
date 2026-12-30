@@ -55,12 +55,15 @@ shutil.copyfile(source, args[args.index('--output') + 1])
     environment = {**os.environ, "FIXTURE_RELEASES": str(releases), "PATH": str(root) + os.pathsep + os.environ["PATH"]}
     script = Path(__file__).with_name("prepare-macos-delta.py")
 
-    def prepare(work):
-        proc = subprocess.run(["python3", script, "--tool", tool, "--repository", repo, "--previous-tag", "v0.8.9",
+    def prepare(work, stable_package=f"v{version_a}"):
+        proc = subprocess.run(["python3", script, "--tool", tool, "--repository", repo, "--previous-tag", "v0.8.9", "--stable-package", stable_package,
                                "--metadata", bundles[1], "--archive", archives[1], "--work", work],
                               check=True, capture_output=True, text=True, env=environment)
         return proc.stdout.strip(), proc.stderr
 
+    name, details = prepare(root / "prerelease-base", "v0.8.1")
+    if name or "most recent stable" not in details:
+        raise AssertionError("Unexpected prerelease or stale delta base accepted")
     name, details = prepare(root / "good")
     expected_name = f"QuietDesk-{version_b}-macOS-universal-from-{version_a}-31.qdelta"
     if name != expected_name:

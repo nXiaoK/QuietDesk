@@ -138,7 +138,7 @@ python3 scripts/check-update-tool.py \
 
 ## 检查入口
 
-推送和拉取请求只运行基础检查。可手动启动[跨平台 CI](../.github/workflows/ci.yml)。当前没有自动发布、镜像推送或版本标签创建任务。账号模块使用本地测试服务和共享协议向量。
+推送和拉取请求只运行检查。main 也会执行[跨平台 CI](../.github/workflows/ci.yml)。账号模块使用本地测试服务和共享协议向量。
 
 完整 Mac 回归运行 `./scripts/run-all-checks.sh`。在专用环境中运行，使用临时数据、独立预览标识、命名测试剪贴板和合成输入。不能授予真实权限时保留受限记录。补充检查覆盖下表。
 
@@ -152,3 +152,9 @@ python3 scripts/check-update-tool.py \
 | 工具与依赖 | `python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v`。 `python3 scripts/check-cargo-lock-age.py` 检查 `windows/Cargo.lock` 中注册表版本的默认七天冷却期，需要访问注册表元数据。 `scripts/check-update-tool.py`、`scripts/check-relay-docker.py` 和 `scripts/check-cert-pin.sh` 的用法见上文。 |
 
 涉及网络、权限、硬件媒体、安装和升级的交付记录要写明系统、架构、连接方向、包与提交。按实际运行环境记录静态检查、合成测试、本机回环、Wine、虚拟机、模拟器或物理真机。
+
+## 手动构建公开候选
+
+仅在 main 显式启动 [Build verified public candidate](../.github/workflows/release.yml)。首次选 all，以后 auto 按各端上次稳定附件对应提交选端。版本基值保留 0.8.0 和 25，分配下限为 0.8.4 和 272。包含草稿和预发布的全部三段数字标签占号。失败后仅原运行可重用其尚未公开的标签，保留标签供追溯。正式构建沿用已有签名，macOS 保持 Universal，自签名身份与更新验签公钥独立。
+
+候选仅生成预发布草稿。核对运行摘要中的 QuietDesk-candidate.json 摘要、源码、安装包、更新清单和中继离线镜像。沿用清单指向原稳定附件，不复制旧包。完整历史和手工归档的公开边界检查需要非浅克隆的干净检出。中继构建只使用 relay 目录，离线镜像逐架构加载并核对二进制版本。评审前不得把草稿直接转为 latest。

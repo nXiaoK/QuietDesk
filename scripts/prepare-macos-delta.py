@@ -54,6 +54,8 @@ def prepare(args):
     # and the exact repository, version tag and full Universal archive path before any ZIP download.
     previous = json.loads(subprocess.check_output([tool, "delta-base", "--app", args.metadata, "--manifest", prior]))
     version, build = previous["version"], previous["build"]
+    if f"v{version}" != args.stable_package:
+        raise ValueError("Delta base is not the most recent stable macOS package")
     old_archive = work / f"QuietDesk-{version}-macOS-universal.zip"
     download(f"v{version}", old_archive.name, old_archive)
     expected = previous["archive"]
@@ -91,6 +93,7 @@ def main():
     parser.add_argument("--tool", required=True, type=Path)
     parser.add_argument("--repository", required=True)
     parser.add_argument("--previous-tag", required=True)
+    parser.add_argument("--stable-package", required=True)
     parser.add_argument("--metadata", required=True, type=Path)
     parser.add_argument("--archive", required=True, type=Path)
     parser.add_argument("--work", required=True, type=Path)

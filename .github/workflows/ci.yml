@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -264,3 +266,44 @@ jobs:
           plutil -lint dist/QuietDesk.app/Contents/Info.plist
           xcrun lipo dist/QuietDesk.app/Contents/MacOS/QuietDesk -verify_arch arm64 x86_64
           xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      QUIETDESK_ANDROID_PLATFORM: android-37.0
+      QUIETDESK_ANDROID_BUILD_TOOLS: 36.0.0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Go for the account helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: account-helper/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
+          cache-dependency-path: |
+            account-helper/go.sum
+            scripts/android-toolchain.sh
+            scripts/build-account-helper-mobile.sh
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
+          rustup target add --toolchain "$channel" aarch64-linux-android x86_64-linux-android
+      - name: Prepare Android release SDK and JDK 21
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export JAVA_HOME="$JAVA_HOME_21_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
+              "platforms;$QUIETDESK_ANDROID_PLATFORM" "build-tools;$QUIETDESK_ANDROID_BUILD_TOOLS" 'ndk;27.2.12479018'
+          else
+            JAVA_HOME="$(/usr/libexec/java_home -v 21 -F)"
+          fi
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+      - name: Verify both APK variants with an ephemeral test identity
+        run: |
+          python3 scripts/check-android-localization.py
+          env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT ./scripts/build-android.sh all

@@ -1,0 +1,39 @@
+name: Publish reviewed prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Reviewed candidate tag
+        required: true
+        type: string
+      digest:
+        description: SHA-256 from candidate workflow summary including sha256 prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quietdesk-release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main' && github.repository == 'nXiaoK/QuietDesk'
+    runs-on: ubuntu-24.04
+    environment: public-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check unchanged release inventory and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          REVIEW_DIGEST: ${{ inputs.digest }}
+        run: python3 scripts/promote.py

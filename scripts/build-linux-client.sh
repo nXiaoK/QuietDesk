@@ -85,7 +85,7 @@ fi
 CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C account-helper build -p 2 -mod=readonly -trimpath -buildvcs=false \
     -ldflags '-s -w -buildid=' -o "$package/usr/lib/quietdesk/quietdesk-account-bridge" .
 
-depends=ca-certificates
+depends="ca-certificates, curl"
 recommends=
 description='Command-line account sign-in and authenticated LAN pairing check.'
 if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then

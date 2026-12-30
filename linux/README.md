@@ -16,7 +16,7 @@ sudo apt install "./$package"
 quietdesk --version
 ```
 
-The desktop build uses distribution versions of SDL2, FFmpeg, WebKitGTK, PipeWire and the system tray libraries. Build on your target distribution if the package dependencies cannot be resolved. To upgrade, install the newer package with APT. There is no built-in Linux package updater.
+The desktop build uses distribution versions of SDL2, FFmpeg, WebKitGTK, PipeWire and the system tray libraries. Build on your target distribution if the package dependencies cannot be resolved. To upgrade, install the newer package with APT. Run `quietdesk update check` to query the stable channel. Use `quietdesk update check beta` to opt in to a single beta check. A beta release may be unstable. The next check defaults to stable and never offers a downgrade. The command verifies the signed rollout and release metadata, prints the DEB URL and expected SHA-256 digest for your architecture, and leaves installation to APT. Compare the digest from `sha256sum "$package"` with the signed value before installing.
 
 ## Install and use
 

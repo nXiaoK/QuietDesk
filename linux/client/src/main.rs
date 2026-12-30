@@ -8,6 +8,7 @@ mod session_microphone;
 #[cfg(feature = "desktop")]
 mod share;
 mod telemetry;
+mod updates;
 #[cfg(feature = "desktop")]
 mod workspace;
 
@@ -24,6 +25,7 @@ const USAGE: &str = "\
 QuietDesk for Linux
 
   quietdesk --version
+  quietdesk update check [stable|beta]
   quietdesk lan probe HOST PORT
   quietdesk account login USERNAME
   quietdesk account status
@@ -170,7 +172,10 @@ fn run(args: &[&str]) -> Result<()> {
     #[cfg(feature = "desktop")]
     if !matches!(
         args,
-        ["--version" | "--help" | "-h"] | ["unattended", ..] | ["view", "--workspace-session"]
+        ["--version" | "--help" | "-h"]
+            | ["update", ..]
+            | ["unattended", ..]
+            | ["view", "--workspace-session"]
     ) {
         workspace::install_proxies()?;
     }
@@ -193,6 +198,7 @@ fn run(args: &[&str]) -> Result<()> {
             let version = version();
             println!("QuietDesk {} ({})", version.version, version.build);
         }
+        ["update", "check", options @ ..] => updates::check(options)?,
         ["lan", "probe", host, port] => lan_probe(host, port)?,
         #[cfg(feature = "desktop")]
         ["unattended", args @ ..] => share::unattended::run(args)?,

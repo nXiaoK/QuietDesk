@@ -215,6 +215,28 @@ private struct CredentialStoreChecks {
             try require(try UnattendedGrantStore(directory: folder).load(device)?.restrictFiles == true,
                         "A revoked scope returned to unrestricted file access")
         }
+        run("mobile legacy absolute DNS key survives restart and rotates into the canonical slot") { folder in
+            let endpoint = try RelayEndpoint(address: "relay.example:5909")
+            let old = try testKey("A"), new = try testKey("B")
+            let settings = folder.appendingPathComponent("relay_nodes.json")
+            let secrets = RelaySecretsFixture(rejected: Data())
+            let account = endpoint.credentialAccount(legacyAbsoluteDNS: true)
+            let version = UUID()
+            try secrets.saveAccessKey(old.data, for: account + "." + version.uuidString)
+            let node: [String: Any] = ["endpoint": ["host": "relay.example.", "port": 5909],
+                                       "peerAssist": "automatic", "customName": "Old relay"]
+            try JSONSerialization.data(withJSONObject: ["nodes": [node], "keyVersions": [account: version.uuidString]]).write(to: settings)
+            let store = MobileRelayStore(directory: folder, secrets: secrets)
+            try require(store.loadAccessKeyData(for: endpoint) == old.data, "Old DNS key was lost")
+            try store.setEnabled(false, reviewed: store.offlineRevision(endpoint)!)
+            let reopened = MobileRelayStore(directory: folder, secrets: secrets)
+            try reopened.setEnabled(true, reviewed: reopened.offlineRevision(endpoint)!)
+            try require(reopened.loadAccessKeyData(for: endpoint) == old.data, "Metadata write broke old DNS slot")
+            try reopened.upsert(endpoint: endpoint, accessKeyHex: new.code)
+            try require(secrets.count == 1 && reopened.nodes().count == 1 &&
+                        reopened.loadAccessKeyData(for: endpoint) == new.data, "Old DNS slot did not rotate")
+        }
+
         run("mobile relay key and metadata commit together") { folder in
             struct LegacySettings: Encodable { let nodes: [MobileRelayNodeRecord] }
 

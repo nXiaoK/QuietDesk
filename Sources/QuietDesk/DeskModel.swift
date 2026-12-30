@@ -2667,7 +2667,7 @@ final class DeskModel: ObservableObject, Identifiable {
             return try synced.credentials(scopedTo: relayAccountScope)
         }
         guard activeManualRelayNodes.contains(endpoint.address),
-              let access = try KeyStore.load(account: endpoint.credentialAccount) else { return nil }
+              let access = try KeyStore.load(account: RelayCertificateStore(defaults: .standard).account(for: endpoint)) else { return nil }
         return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint))
     }
 
@@ -2765,10 +2765,10 @@ final class DeskModel: ObservableObject, Identifiable {
         let supplied = accessCode.trimmingCharacters(in: .whitespacesAndNewlines)
         try certificate?.validate(for: endpoint)
         if supplied.isEmpty {
-            guard manualRelayNodes.contains(endpoint.address), try KeyStore.load(account: endpoint.credentialAccount) != nil else {
+            guard manualRelayNodes.contains(endpoint.address), try KeyStore.load(account: RelayCertificateStore(defaults: .standard).account(for: endpoint)) != nil else {
                 throw DeskError.invalid("请填写节点部署者提供的中继接入码，它不是 Mac 配对码")
             }
-        } else { try KeyStore.save(try PairingKey(code: supplied), account: endpoint.credentialAccount) }
+        } else { try KeyStore.save(try PairingKey(code: supplied), account: RelayCertificateStore(defaults: .standard).account(for: endpoint)) }
         try RelayCertificateStore(defaults: .standard).save(certificate, for: endpoint)
         services.invalidateRelayRoutes()
         resetRelayMeasurements()
@@ -2796,14 +2796,15 @@ final class DeskModel: ObservableObject, Identifiable {
             guard !eligible.isEmpty || synced else { throw DeskError.invalid("请至少启用一个自托管中继节点") }
             guard UUID(uuidString: localID) != nil else { throw DeskError.invalid("请先生成本机设备标识") }
         }
-        for endpoint in eligible where try KeyStore.load(account: endpoint.credentialAccount) == nil {
+        for endpoint in eligible where try KeyStore.load(account: RelayCertificateStore(defaults: .standard).account(for: endpoint)) == nil {
             throw DeskError.invalid("节点 \(endpoint.address) 尚未保存接入码")
         }
         let defaults = UserDefaults.standard
         defaults.set(Self.normalizedRelayNodeNames(nodeNames, addresses: Set(endpoints.map(\.address))), forKey: "relayNodeNames")
-        defaults.set(endpoints.map(\.address), forKey: "relayNodes")
+        let storage = RelayCertificateStore(defaults: defaults)
+        defaults.set(endpoints.map(storage.savedAddress(for:)), forKey: "relayNodes")
         defaults.set(inactive.sorted(), forKey: "disabledRelayNodes")
-        defaults.set(eligible.first?.address ?? "", forKey: "relayAddress")
+        defaults.set(eligible.first.map(storage.savedAddress(for:)) ?? "", forKey: "relayAddress")
         defaults.set(localID, forKey: "relayDeviceID")
         defaults.set(enabled, forKey: "relayEnabled")
         if !eligible.contains(where: { $0.address == relayNodeChoice }) { defaults.set("", forKey: "relayNodeChoice") }
@@ -3011,7 +3012,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard let deviceID = UUID(uuidString: relayDeviceID), let credentials = try relayCredentials(for: endpoint) else {
                     throw DeskError.invalid("请先保存中继地址、接入码和本机设备标识")
                 }
-                let account = endpoint.credentialAccount + ".owner." + deviceID.uuidString.lowercased()
+                let account = RelayCertificateStore(defaults: .standard).account(for: endpoint) + ".owner." + deviceID.uuidString.lowercased()
                 let owner: PairingKey
                 if let saved = try KeyStore.load(account: account) { owner = saved }
                 else { owner = try PairingKey.generate(); try KeyStore.save(owner, account: account) }

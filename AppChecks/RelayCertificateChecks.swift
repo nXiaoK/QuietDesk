@@ -107,6 +107,15 @@ private func reject(_ message: String, _ body: () throws -> Void) throws {
                 guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure(message: "Cannot create isolated preferences") }
                 defer { defaults.removePersistentDomain(forName: suite) }
                 let store = RelayCertificateStore(defaults: defaults)
+                let dns = try RelayEndpoint(address: "relay.example.")
+                let legacy = dns.credentialAccount(legacyAbsoluteDNS: true)
+                defaults.set(["tls://relay.example.:443"], forKey: "relayNodes")
+                defaults.set(certificate.der, forKey: legacy + ".certificate")
+                try require(store.account(for: dns) == legacy && store.savedAddress(for: dns) == "tls://relay.example.:443",
+                            "Old DNS slot was lost")
+                try require(try store.load(for: dns) == certificate, "Old certificate was lost")
+                defaults.set([String](), forKey: "relayNodes")
+                try require(try store.load(for: dns) == nil, "Removed node reused the old DNS slot")
                 try require(try store.load(for: endpoint) == nil, "New node had implicit trust")
                 try store.save(certificate, for: endpoint)
                 let reloaded = RelayCertificateStore(defaults: UserDefaults(suiteName: suite)!)

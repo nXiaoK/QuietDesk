@@ -97,6 +97,7 @@ public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable 
 
     // Older records have no disabled field and remain enabled.
     fileprivate var disabled: Bool?
+    fileprivate var legacyAbsoluteDNS: Bool?
     public var isEnabled: Bool { disabled != true }
     public var endpoint: RelayEndpoint
     public var customName: String
@@ -139,8 +140,31 @@ public final class MobileRelayStore: @unchecked Sendable {
         var nodes: [MobileRelayNodeRecord]
         var keyVersions: [String: UUID]?
 
+        // Read the old serialized host before RelayEndpoint drops the final dot.
+        // Preserve that binding across metadata-only writes until key rotation.
+        static func load(_ data: Data) throws -> Self {
+            struct Saved: Decodable {
+                struct Node: Decodable {
+                    struct Endpoint: Decodable { let host: String }
+                    let endpoint: Endpoint
+                }
+                let nodes: [Node]
+            }
+            var state = try JSONDecoder().decode(Self.self, from: data)
+            let saved = try JSONDecoder().decode(Saved.self, from: data)
+            for index in state.nodes.indices where saved.nodes[index].endpoint.host.hasSuffix(".") {
+                state.nodes[index].legacyAbsoluteDNS = true
+            }
+            return state
+        }
+
+        func account(for endpoint: RelayEndpoint) -> String {
+            let manual = nodes.first { $0.endpoint == endpoint }
+            return endpoint.credentialAccount(legacyAbsoluteDNS: manual?.legacyAbsoluteDNS == true)
+        }
+
         func keyAccount(for endpoint: RelayEndpoint) -> String {
-            let account = endpoint.credentialAccount
+            let account = account(for: endpoint)
             return keyVersions?[account].map { account + "." + $0.uuidString } ?? account
         }
     }
@@ -163,7 +187,7 @@ public final class MobileRelayStore: @unchecked Sendable {
         self.fileURL = baseDir.appendingPathComponent("relay_nodes.json")
         self.secrets = secrets
         if let raw = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(Envelope.self, from: raw),
+           let decoded = try? Envelope.load(raw),
            decoded.nodes.allSatisfy({ $0.accountRelayID == nil }),
            Set(decoded.nodes.map(\.endpoint)).count == decoded.nodes.count {
             self.state = decoded
@@ -261,7 +285,7 @@ public final class MobileRelayStore: @unchecked Sendable {
     private func revisionLocked(_ endpoint: RelayEndpoint) -> OfflineRevision? {
         let node = state.nodes.first { $0.endpoint == endpoint }
         guard !damaged, node?.accountRelayID == nil else { return nil }
-        return OfflineRevision(endpoint: endpoint, node: node, version: state.keyVersions?[endpoint.credentialAccount])
+        return OfflineRevision(endpoint: endpoint, node: node, version: state.keyVersions?[state.account(for: endpoint)])
     }
 
     func offlineRevision(_ endpoint: RelayEndpoint) -> OfflineRevision? {
@@ -316,6 +340,7 @@ public final class MobileRelayStore: @unchecked Sendable {
                 next.nodes.append(record)
             }
             var versions = next.keyVersions ?? [:]
+            versions[state.account(for: endpoint)] = nil
             versions[endpoint.credentialAccount] = UUID()
             next.keyVersions = versions
             let newAccount = next.keyAccount(for: endpoint)
@@ -358,7 +383,7 @@ public final class MobileRelayStore: @unchecked Sendable {
             guard state.nodes.contains(where: { $0.endpoint == endpoint }) else { return }
             var next = state
             next.nodes.removeAll { $0.endpoint == endpoint }
-            next.keyVersions?[endpoint.credentialAccount] = nil
+            next.keyVersions?[state.account(for: endpoint)] = nil
             try persist(next)
             let oldAccount = state.keyAccount(for: endpoint)
             state = next

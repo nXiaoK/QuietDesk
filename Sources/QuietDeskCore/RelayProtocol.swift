@@ -9,10 +9,18 @@ public struct RelayEndpoint: Codable, Equatable, Hashable, Sendable {
     public init(address: String) throws {
         let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = text.contains("://") ? text : "tls://" + text
-        guard let parts = URLComponents(string: url), parts.scheme == "tls", parts.user == nil, parts.password == nil,
-              parts.query == nil, parts.fragment == nil, parts.path.isEmpty, let host = parts.host,
-              !host.isEmpty, (1...65_535).contains(parts.port ?? 443) else {
+        guard !url.contains("%"), !url.hasSuffix(":"), let parts = URLComponents(string: url),
+              parts.scheme == "tls", parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil, parts.path.isEmpty, var host = parts.host,
+              !host.isEmpty, (1...65_535).contains(parts.port ?? 443),
+              parts.port != nil || !url.dropFirst(6).contains(":") || url.hasSuffix("]") else {
             throw DeskError.invalid("中继地址应为 tls://IP或域名:端口，不包含路径、账户或密码")
+        }
+        if !host.contains(":") {
+            if host.hasSuffix(".") { host.removeLast() }
+            guard !host.isEmpty, !host.hasPrefix("."), !host.hasSuffix("."), !host.contains("..") else {
+                throw RelayServiceError.invalid
+            }
         }
         let endpoint = try TrafficEndpoint(address: host, port: UInt16(parts.port ?? 443))
         guard !endpoint.address.contains(where: { "/@?#\\%".contains($0) }) else { throw RelayServiceError.invalid }
@@ -27,7 +35,14 @@ public struct RelayEndpoint: Codable, Equatable, Hashable, Sendable {
     }
 
     public var address: String { "tls://\(host.contains(":") ? "[\(host)]" : host):\(port)" }
-    public var credentialAccount: String { "relay." + SHA256.hash(data: Data(address.utf8)).map { String(format: "%02x", $0) }.joined() }
+    public var credentialAccount: String { credentialAccount(legacyAbsoluteDNS: false) }
+
+    // Old releases hashed the final DNS dot into both the key and certificate slot.
+    // Only an existing local record can select that slot, never a newly typed address.
+    public func credentialAccount(legacyAbsoluteDNS: Bool) -> String {
+        let saved = legacyAbsoluteDNS && !host.contains(":") ? "tls://\(host).:\(port)" : address
+        return "relay." + SHA256.hash(data: Data(saved.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }
 
 public enum RelayNodeNaming {

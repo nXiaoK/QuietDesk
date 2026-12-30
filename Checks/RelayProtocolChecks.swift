@@ -8,9 +8,13 @@ func runRelayProtocolChecks() {
         let second = try RelayEndpoint(address: "tls://relay.example.com:443")
         try check(first == second && first.credentialAccount == second.credentialAccount, "Equivalent relay nodes changed credential identity")
         try check(try RelayEndpoint(address: "tls://[::1]:7443").address == "tls://[::1]:7443", "IPv6 relay address changed")
+        let absolute = try RelayEndpoint(address: "tls://RELAY.example.com.:0443")
+        try check(absolute == second && absolute.credentialAccount == second.credentialAccount, "Absolute DNS alias split a relay")
+        try check(try RelayEndpoint(address: "[::ffff:1.2.3.4]").address == "tls://[::ffff:1.2.3.4]:443", "Mapped IPv6 collapsed")
         let encoded = try JSONEncoder().encode(first)
         try check(try JSONDecoder().decode(RelayEndpoint.self, from: encoded) == first, "Saved relay node changed")
-        for address in ["", "http://relay.example.com", "tls://user:secret@relay.example.com", "tls://relay.example.com/path",
+        for address in ["", "host:", "host:+443", "host..", "a..b", ".host", ".", "host:999999999999999999999999999",
+                        "http://relay.example.com", "tls://user:secret@relay.example.com", "tls://relay.example.com/path",
                         "tls://relay.example.com?secret=value", "tls://relay.example.com:0", "tls://relay.example.com:65536",
                         "tls://relay%40other.example.com", "tls://relay%2fother.example.com"] {
             try rejects("Invalid relay endpoint accepted") { _ = try RelayEndpoint(address: address) }

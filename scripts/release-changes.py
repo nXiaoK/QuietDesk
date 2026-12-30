@@ -136,6 +136,7 @@ IGNORED_EXACT_FILES = frozenset({
     "scripts/check-public-archive.py",
     "scripts/candidate.py",
     "scripts/promote.py",
+    "scripts/check-rollout.py",
     ".github/workflows/release.yml",
     ".github/workflows/select-macos-runners.yml",
     "scripts/release-changes.py",
@@ -437,7 +438,7 @@ def verify_signature(platform: str, path: Path, config_path: Path):
         raise ValueError("Expected a 32-byte Ed25519 public key and a signature of 64 bytes")
 
     # Same domain separation and raw payload bytes as the native update tool.
-    prefix = CLIENT_MANIFEST_NAMES[platform].replace(".json", "-v1\n").encode("ascii")
+    prefix = b"QuietDesk-rollout-policy-v1\n" if platform == "policy" else CLIENT_MANIFEST_NAMES[platform].replace(".json", "-v1\n").encode("ascii")
     with tempfile.TemporaryDirectory() as tmp:
         public, sig, message = (Path(tmp) / name for name in ("public", "sig", "message"))
         public.write_bytes(bytes.fromhex("302a300506032b6570032100") + key)  # RFC 8410 SubjectPublicKeyInfo

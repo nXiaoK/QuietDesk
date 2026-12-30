@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -260,12 +261,12 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
             "publicKeys": [{"id": "fixture", "key": base64.b64encode(public[-32:]).decode("ascii")}],
         }))
 
-    def manifest(self, platform):
+    def manifest(self, platform, sha="a" * 64):
         payload = {"schema": 1, "version": "0.8.5", "build": 273,
                    "releaseNotesURL": f"https://github.com/{REPOSITORY}/releases/tag/v0.8.5"}
 
         def entry(suffix):
-            return {"size": 1234, "sha256": "a" * 64,
+            return {"size": 1234, "sha256": sha,
                     "url": f"https://github.com/{REPOSITORY}/releases/download/v0.8.5/QuietDesk-0.8.5-{suffix}"}
 
         if platform == "macos":
@@ -357,6 +358,77 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
             rc.render_release_notes("0.8.7", "v0.8.7", REPOSITORY, list(rc.ALL_TARGETS - {"linux"}),
                                     previous_tag="v0.8.5", releases_json_path=path)
 
+    def test_offline_transition_and_full_release_require_every_platform(self):
+        import candidate
+        import runpy
+        gate = runpy.run_path(str(ROOT / "scripts/check-rollout.py"))
+        folder = self.root / "attachments"
+        folder.mkdir()
+        policies = self.root / "stable"
+        policies.mkdir()
+        listing = self.root / "history.json"
+        env = dict(GITHUB_SHA="c"*40, RELEASE_TAG="v0.8.5", PREVIOUS_TAG="", RELEASE_BUILD="273",
+                   BUILT_TARGETS=",".join(rc.TARGETS))
+        for names in PACKAGES.values():
+            for name in names:
+                (folder / name.replace("@", "0.8.5")).write_bytes(bytes(1234))
+        for platform in rc.CLIENT_TARGETS:
+            path = self.manifest(platform, hashlib.sha256(bytes(1234)).hexdigest())
+            path.rename(folder / path.name)
+        index = folder / candidate.INDEX
+
+        def inventory_files():
+            inputs = [f for f in folder.iterdir() if f != index]
+            record = candidate.inventory(inputs, env)
+            index.write_text(json.dumps(record))
+            return dict(tag_name=record["tag"], draft=False, prerelease=True,
+                        assets=[dict(name=f.name, size=f.stat().st_size, digest=candidate.digest(f))
+                                for f in folder.iterdir()])
+
+        def issue(platform, **kwargs):
+            name = rc.CLIENT_MANIFEST_NAMES[platform]
+            target = dict(version="0.8.5", build=273, manifestSHA256=candidate.digest(folder / name)[7:])
+            policy = dict(schema=1, channel="stable", platform=platform, candidate=target,
+                          paused=False, percent=100, blocked=[], sequence=7, issuedAt=10, expiresAt=100)
+            payload = json.dumps({**policy, **kwargs}).encode()
+            message = self.root / "message"
+            message.write_bytes(b"QuietDesk-rollout-policy-v1\n" + payload)
+            sig = subprocess.check_output([rc.openssl(), "pkeyutl", "-sign", "-rawin", "-inkey", self.secret, "-in", message])
+            (policies / (platform + ".json")).write_text(json.dumps(
+                dict(format=1, keyID="fixture", payload=base64.b64encode(payload).decode(),
+                     signature=base64.b64encode(sig).decode())))
+
+        def review(stage="transition"):
+            return gate["review"](folder, policies, listing, candidate.digest(index), stage, self.config, 90)
+
+        first = inventory_files()
+        listing.write_text(json.dumps([first]))
+        for platform in rc.CLIENT_TARGETS:
+            issue(platform)
+        self.assertEqual(len(review()["platforms"]), 5)
+        with self.assertRaises(ValueError):
+            review("stable")
+        for change in [dict(percent=5), dict(percent=25), dict(paused=True), dict(channel="beta"),
+                       dict(blocked=["0.8.5"]), dict(sequence=0), dict(expiresAt=90),
+                       dict(candidate=dict(version="0.8.5", build=273, manifestSHA256="0"*64))]:
+            with self.subTest(change=change):
+                issue("android", **change)
+                with self.assertRaises(ValueError):
+                    review()
+        issue("android")
+        first["prerelease"] = False
+        for f in folder.iterdir():
+            if f.suffix not in (".json",):
+                f.unlink()
+        (folder / "QuietDesk-Relay-0.8.6-linux-arm64.tar.gz").write_bytes(b"synthetic")
+        env.update(RELEASE_TAG="v0.8.6", PREVIOUS_TAG="v0.8.5", RELEASE_BUILD="274", BUILT_TARGETS="relay")
+        listing.write_text(json.dumps([first, inventory_files()]))
+        self.assertEqual(review("stable")["platforms"]["android"]["version"], "0.8.5")
+        with self.assertRaises(ValueError):
+            review()
+        (folder / rc.CLIENT_MANIFEST_NAMES["windows"]).write_bytes(b"altered")
+        with self.assertRaises(ValueError):
+            review("stable")
 
 if __name__ == "__main__":
     unittest.main()

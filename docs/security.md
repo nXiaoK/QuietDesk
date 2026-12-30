@@ -116,7 +116,7 @@
 
 ## 应用内更新
 
-macOS、Windows、iOS 和 Android 客户端各使用受信任的内置 Ed25519 公钥，签名时通过不同的域分隔前缀覆盖清单内容。下表中 `\n` 表示一个换行字节。客户端在信任清单内的版本和下载信息前验证签名。更新安装还受系统签名与权限管理。
+五端客户端先验证[签名渠道策略](update-rollout.md)，按平台和版本核对签名清单的完整文件摘要。各端使用受信任的内置 Ed25519 公钥，签名时通过不同的域分隔前缀覆盖清单内容。下表中 `\n` 表示一个换行字节。客户端在信任清单内的版本和下载信息前验证签名。更新安装还受系统签名与权限管理。
 
 | 平台 | 发布清单 | Ed25519 域分隔前缀 | 更新路径 |
 | --- | --- | --- | --- |
@@ -124,7 +124,8 @@ macOS、Windows、iOS 和 Android 客户端各使用受信任的内置 Ed25519 �
 | Windows | `QuietDesk-windows-update.json` | `QuietDesk-windows-update-v1\n` | 核对架构、包大小和 SHA-256，应用与安装方式匹配的更新包 |
 | iOS / iPadOS | `QuietDesk-ios-update.json` | `QuietDesk-ios-update-v1\n` | 验证清单并显示无签名 IPA 下载地址与摘要。由用户核对下载并用选定工具安装或重签 |
 | Android | `QuietDesk-android-update.json` | `QuietDesk-android-update-v1\n` | 核对签名清单、APK 大小与 SHA-256，在会话空闲时提交系统安装确认。Android 安装器校验升级包与已安装应用的签名兼容性 |
+| Linux | `QuietDesk-linux-update.json` | `QuietDesk-linux-update-v1\n` | 展示已签名的 DEB 地址、大小和 SHA-256，手工校验并通过 APT 升级 |
 
-Linux 桌面通过系统包管理器升级，可核对包及同版本摘要。独立节点的安装与更新详见和[中继运维](../relay/README.md)。
+独立节点的安装与更新详见[中继运维](../relay/README.md)。
 
 这些校验保护更新链路和资产完整性。安装前仍需信任当前系统账户、安装工具和发布签名身份。Mac 更新后应复查系统实际授权。自行构建使用稳定签名也要核对 bundle ID、签名身份和系统识别结果。[更新使用](usage.md#应用内更新) · [开发与签名配置](development.md#更新签名与发布)

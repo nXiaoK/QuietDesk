@@ -116,7 +116,7 @@ python3 scripts/package-relay.py outputs/relay
 
 ## 更新签名与发布
 
-系统代码签名、安装包校验与更新清单验签分别检查平台签名身份、下载字节和更新元数据。[QuietDeskUpdateTool](../Sources/QuietDeskUpdateTool/main.swift) 用 Ed25519 签发更新清单，并用版本、构建号、包大小和 SHA-256 等元数据核对归档。四个平台的签名上下文各自独立。
+系统代码签名、安装包校验与更新清单验签分别检查平台签名身份、下载字节和更新元数据。[QuietDeskUpdateTool](../Sources/QuietDeskUpdateTool/main.swift) 用 Ed25519 签发更新清单，并用版本、构建号、包大小和 SHA-256 等元数据核对归档。五个平台的签名上下文各自独立。渠道策略签发、兼容过渡版及全量验收见[分批更新](update-rollout.md)。
 
 | 目标 | 生成与复验 | 清单 |
 | --- | --- | --- |
@@ -124,6 +124,7 @@ python3 scripts/package-relay.py outputs/relay
 | Windows | `sign-windows` / `verify-windows`，按架构输入便携 ZIP 与安装程序 | `QuietDesk-windows-update.json` |
 | iOS | `sign-ios` / `verify-ios`，输入 `--ipa` | `QuietDesk-ios-update.json` |
 | Android | `sign-android` / `verify-android`，按 APK 变体输入归档 | `QuietDesk-android-update.json` |
+| Linux | `sign-linux` / `verify-linux`，输入 `--amd64-deb` 和 `--arm64-deb` | `QuietDesk-linux-update.json` |
 
 macOS 发布会读取上一份已验签的 macOS 清单，以其指向的 Universal ZIP 为基准生成补丁。只有补丁比完整 ZIP 小，且实际还原的应用通过逐文件比对和代码签名校验时，发布流程才会上传补丁并将其写入清单的可选 `delta` 字段。完整 ZIP 仍写入 `archive`，旧客户端可以继续使用。
 

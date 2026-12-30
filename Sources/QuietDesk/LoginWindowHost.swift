@@ -170,7 +170,11 @@ enum LoginWindowHost {
             let archive = directory.deletingLastPathComponent()
                 .appendingPathComponent("\(directory.lastPathComponent).isolated-\(UUID().uuidString)")
             try files.moveItem(at: directory, to: archive)
-            try files.removeItem(at: archive.appendingPathComponent("Account/kernel.state"))
+            do {
+                try files.removeItem(at: archive.appendingPathComponent("Account/kernel.state"))
+            } catch CocoaError.fileNoSuchFile {
+                // The previous profile may have been isolated before a new login was saved.
+            }
         } else {
             try files.removeItem(at: directory)
         }

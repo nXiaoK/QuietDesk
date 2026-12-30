@@ -249,7 +249,15 @@ struct WorkspaceDomainChecks {
         precondition(!files.fileExists(atPath: archive.appendingPathComponent("Account/kernel.state").path))
         precondition(files.contents(atPath: archive.appendingPathComponent("Account/kernel.state.previous-origin-test").path) == saved)
         precondition(files.contents(atPath: archive.appendingPathComponent("synthetic-storage").path) == saved)
-        print("PASS synthetic login-window profile keeps isolated account files and clears the active sign-in")
+        try files.createDirectory(at: profile.appendingPathComponent("Account"), withIntermediateDirectories: true)
+        try saved.write(to: profile.appendingPathComponent("Account/kernel.state.corrupt-test"))
+        try LoginWindowHost.retireProfile(at: profile)
+        let retired = try files.contentsOfDirectory(at: fixture, includingPropertiesForKeys: nil)
+        precondition(retired.count == 2 && !files.fileExists(atPath: profile.path))
+        precondition(retired.contains {
+            files.contents(atPath: $0.appendingPathComponent("Account/kernel.state.corrupt-test").path) == saved
+        })
+        print("PASS synthetic login-window profile preserves isolated files with or without active sign-in")
         panels.open("benchmark")
         let target = ConnectionRecord(address: "192.0.2.12", port: 5908, name: "Synthetic plan")
         panels.benchmark = RouteQualityBenchmarkRunner(model: viewer, record: target)

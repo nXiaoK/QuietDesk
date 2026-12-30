@@ -39,6 +39,24 @@ public struct SignedUpdateEnvelope: Codable, Equatable, Sendable {
     public init(format: Int = 1, keyID: String, payload: String, signature: String) {
         self.format = format; self.keyID = keyID; self.payload = payload; self.signature = signature
     }
+
+    public static func authenticate(_ data: Data, publicKeys: [UpdatePublicKey], prefix: Data) throws -> Data {
+        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
+        let envelope: SignedUpdateEnvelope
+        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
+        catch { throw UpdateManifestError.malformedEnvelope }
+        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
+        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
+        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
+        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
+              let payload = Data(base64Encoded: envelope.payload),
+              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
+              publicKey.isValidSignature(signature, for: prefix + payload) else {
+            throw UpdateManifestError.invalidSignature
+        }
+        return payload
+    }
 }
 
 // Compare decimal components as strings so valid versions cannot overflow a machine integer.
@@ -208,20 +226,7 @@ public enum WindowsUpdateManifestVerifier {
                               appId: String = WindowsUpdateManifest.productionAppID,
                               allowLoopbackForTesting: Bool = false,
                               repository: String = "nXiaoK/QuietDesk") throws -> WindowsUpdateManifestVerificationResult {
-        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
-        let envelope: SignedUpdateEnvelope
-        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
-        catch { throw UpdateManifestError.malformedEnvelope }
-        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
-        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
-        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
-        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
-              let payload = Data(base64Encoded: envelope.payload),
-              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
-              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
-            throw UpdateManifestError.invalidSignature
-        }
+        let payload = try SignedUpdateEnvelope.authenticate(data, publicKeys: publicKeys, prefix: signingPrefix)
         struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
         let header: Header
         do { header = try JSONDecoder().decode(Header.self, from: payload) }
@@ -322,20 +327,7 @@ public enum IOSUpdateManifestVerifier {
                               bundleIdentifier: String = IOSUpdateManifest.productionBundleIdentifier,
                               allowLoopbackForTesting: Bool = false,
                               repository: String = "nXiaoK/QuietDesk") throws -> IOSUpdateManifestVerificationResult {
-        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
-        let envelope: SignedUpdateEnvelope
-        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
-        catch { throw UpdateManifestError.malformedEnvelope }
-        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
-        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
-        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
-        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
-              let payload = Data(base64Encoded: envelope.payload),
-              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
-              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
-            throw UpdateManifestError.invalidSignature
-        }
+        let payload = try SignedUpdateEnvelope.authenticate(data, publicKeys: publicKeys, prefix: signingPrefix)
         struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
         let header: Header
         do { header = try JSONDecoder().decode(Header.self, from: payload) }
@@ -438,20 +430,7 @@ public enum AndroidUpdateManifestVerifier {
                               packageName: String = AndroidUpdateManifest.productionPackageName,
                               allowLoopbackForTesting: Bool = false,
                               repository: String = "nXiaoK/QuietDesk") throws -> AndroidUpdateManifestVerificationResult {
-        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
-        let envelope: SignedUpdateEnvelope
-        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
-        catch { throw UpdateManifestError.malformedEnvelope }
-        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
-        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
-        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
-        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
-              let payload = Data(base64Encoded: envelope.payload),
-              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
-              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
-            throw UpdateManifestError.invalidSignature
-        }
+        let payload = try SignedUpdateEnvelope.authenticate(data, publicKeys: publicKeys, prefix: signingPrefix)
         struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
         let header: Header
         do { header = try JSONDecoder().decode(Header.self, from: payload) }
@@ -570,20 +549,7 @@ public enum UpdateManifestVerifier {
     public static func verify(_ data: Data, publicKeys: [UpdatePublicKey], bundleIdentifier: String,
                               allowLoopbackForTesting: Bool = false,
                               repository: String = "nXiaoK/QuietDesk") throws -> UpdateManifestVerificationResult {
-        guard data.count <= maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
-        let envelope: SignedUpdateEnvelope
-        do { envelope = try JSONDecoder().decode(SignedUpdateEnvelope.self, from: data) }
-        catch { throw UpdateManifestError.malformedEnvelope }
-        guard envelope.format == 1 else { throw UpdateManifestError.unsupportedFormat }
-        let matchingKeys = publicKeys.filter { $0.id == envelope.keyID }
-        guard matchingKeys.count == 1, let configuredKey = matchingKeys.first else { throw UpdateManifestError.unknownKey }
-        guard let keyBytes = Data(base64Encoded: configuredKey.key), keyBytes.count == 32,
-              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: keyBytes),
-              let payload = Data(base64Encoded: envelope.payload),
-              let signature = Data(base64Encoded: envelope.signature), signature.count == 64,
-              publicKey.isValidSignature(signature, for: signingPrefix + payload) else {
-            throw UpdateManifestError.invalidSignature
-        }
+        let payload = try SignedUpdateEnvelope.authenticate(data, publicKeys: publicKeys, prefix: signingPrefix)
         // Payload bytes remain opaque until the signature above has authenticated them.
         struct Header: Decodable { let schema: Int; let releaseNotesURL: URL }
         let header: Header

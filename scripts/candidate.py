@@ -51,9 +51,9 @@ def inventory(paths, env):
             "previous": previous, "targets": targets, "assets": hashes}
 
 
-def match_release(release, record, index_digest, draft):
+def match_release(release, record, index_digest, draft, *, prerelease=True):
     if (release["tag_name"] != record["tag"] or release["draft"] is not draft
-            or release["prerelease"] is not True):
+            or release["prerelease"] is not prerelease):
         raise ValueError("Unexpected release state")
     expected = {**record["assets"], INDEX: index_digest}
     actual = {item["name"]: item["digest"] for item in release["assets"]}
@@ -66,8 +66,11 @@ def release_history(repo):
     # where the formatted release view omits it.
     pages = json.loads(subprocess.check_output(
         ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"]))
-    # Both callers expect a candidate that has already been created. Reject
-    # missing or malformed pages even if another page contains that candidate.
+    return parse_history(pages)
+
+
+def parse_history(pages):
+    # A candidate must already exist here. Do not accept missing or malformed pages.
     if not isinstance(pages, list) or not pages:
         raise ValueError("Missing release pages")
     releases = []

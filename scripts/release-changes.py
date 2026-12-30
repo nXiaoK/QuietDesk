@@ -43,6 +43,13 @@ CLIENT_MANIFEST_NAMES = {
     "linux": "QuietDesk-linux-update.json",
 }
 
+CLIENT_IDENTITIES = {
+    "macos": ("bundleIdentifier", "local.quietdesk.app"),
+    "ios": ("bundleIdentifier", "local.quietdesk.mobile"),
+    "windows": ("appId", "QuietDesk.Windows"),
+    "android": ("packageName", "local.quietdesk.mobile"),
+}
+
 # Installation packages mark the last actual build of each target. Every
 # stable release also carries manifests, even when the packages did not change.
 ASSET_PATTERNS = {
@@ -460,6 +467,10 @@ def inspect_manifest(platform: str, manifest_path: Path, repository: str, invent
     key_id, payload = verify_signature(platform, manifest_path, config_path)
     if not isinstance(payload, dict) or type(payload.get("schema")) is not int or payload["schema"] != 1:
         raise ValueError("Unexpected manifest schema")
+    if platform != "linux":
+        field, expected = CLIENT_IDENTITIES[platform]
+        if payload.get(field) != expected:
+            raise ValueError(f"Invalid {platform} manifest {field}")
     version = payload.get("version")
     parse_version(version)
     build = payload.get("build")

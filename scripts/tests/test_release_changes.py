@@ -261,7 +261,7 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
             "publicKeys": [{"id": "fixture", "key": base64.b64encode(public[-32:]).decode("ascii")}],
         }))
 
-    def manifest(self, platform, sha="a" * 64):
+    def manifest(self, platform, sha="a" * 64, **overrides):
         payload = {"schema": 1, "version": "0.8.5", "build": 273,
                    "releaseNotesURL": f"https://github.com/{REPOSITORY}/releases/tag/v0.8.5"}
 
@@ -270,19 +270,24 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
                     "url": f"https://github.com/{REPOSITORY}/releases/download/v0.8.5/QuietDesk-0.8.5-{suffix}"}
 
         if platform == "macos":
+            payload["bundleIdentifier"] = "local.quietdesk.app"
             payload["archive"] = entry("macOS-universal.zip")
         elif platform == "windows":
+            payload["appId"] = "QuietDesk.Windows"
             payload["packages"] = {arch: {"portable": entry(f"Windows-{arch}.zip"),
                                           "installer": entry(f"Windows-{arch}-Setup.exe")}
                                    for arch in ("arm64", "x64")}
         elif platform == "ios":
+            payload["bundleIdentifier"] = "local.quietdesk.mobile"
             payload["ipa"] = entry("iOS-unsigned.ipa")
         elif platform == "linux":
             payload.pop("releaseNotesURL")
             payload["packages"] = {a: dict(entry(""), url=f"https://github.com/{REPOSITORY}/releases/download/v0.8.5/quietdesk-client_0.8.5-273_{a}.deb")
                                    for a in ("amd64", "arm64")}
         elif platform == "android":
+            payload["packageName"] = "local.quietdesk.mobile"
             payload["packages"] = {abi: entry(f"Android-{abi}.apk") for abi in ("universal", "arm64-v8a")}
+        payload.update(overrides)
         data = json.dumps(payload).encode()
         message = self.root / "message"
         label = "" if platform == "macos" else f"-{platform}"
@@ -304,6 +309,14 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
                 forged["signature"] = base64.b64encode(bytes(64)).decode()
                 path.write_text(json.dumps(forged))
                 with self.assertRaisesRegex(ValueError, "signature"):
+                    rc.inspect_manifest(platform, path, REPOSITORY, inventory(), self.config)
+
+    def test_signed_preview_identity_is_not_a_production_manifest(self):
+        for platform, field in (("macos", "bundleIdentifier"), ("ios", "bundleIdentifier"),
+                                ("windows", "appId"), ("android", "packageName")):
+            with self.subTest(platform=platform):
+                path = self.manifest(platform, **{field: "local.quietdesk.preview"})
+                with self.assertRaisesRegex(ValueError, field):
                     rc.inspect_manifest(platform, path, REPOSITORY, inventory(), self.config)
 
     def test_rejects_cross_platform_or_wrong_origin_and_changed_assets(self):

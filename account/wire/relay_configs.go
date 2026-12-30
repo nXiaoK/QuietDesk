@@ -67,7 +67,8 @@ func NormalizeRelayAddress(value string) (string, error) {
 		}) {
 		return "", ErrFormat
 	} else {
-		for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		host = strings.TrimSuffix(host, ".")
+		for _, label := range strings.Split(host, ".") {
 			if label == "" {
 				return "", ErrFormat
 			}
@@ -97,12 +98,15 @@ func (reply RelayConfigsResponse) Valid() bool {
 	ids, addresses := make(map[string]bool), make(map[string]bool)
 	for _, item := range reply.Nodes {
 		address, err := NormalizeRelayAddress(item.Address)
-		if err != nil || address != item.Address || !ValidRelayConfigID(item.ID) || !ValidRelayConfigName(item.Name) ||
+		// Earlier servers persisted absolute DNS names. Accept exactly that
+		// legacy spelling, but use the canonical endpoint for uniqueness.
+		legacyDNS := !strings.Contains(address, "[") && strings.Replace(item.Address, ".:", ":", 1) == address
+		if err != nil || (address != item.Address && !legacyDNS) || !ValidRelayConfigID(item.ID) || !ValidRelayConfigName(item.Name) ||
 			!ValidRelaySHA256(item.AccessKey) || item.CertSHA256 != "" && !ValidRelaySHA256(item.CertSHA256) ||
-			ids[item.ID] || addresses[item.Address] {
+			ids[item.ID] || addresses[address] {
 			return false
 		}
-		ids[item.ID], addresses[item.Address] = true, true
+		ids[item.ID], addresses[address] = true, true
 	}
 	return true
 }

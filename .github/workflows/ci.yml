@@ -26,7 +26,10 @@ jobs:
   windows-cross:
     needs: select-macos
     if: ${{ !cancelled() }}
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross || 'macos-26' }}
+    # Split the two hosted jobs across pools. A rerun tries the other architecture.
+    runs-on: >-
+      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross
+          || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
     # Cold hosted builds compile both Windows architectures after Clippy and interop.
     timeout-minutes: 90
     steps:
@@ -192,7 +195,9 @@ jobs:
   check:
     needs: select-macos
     if: ${{ !cancelled() }}
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check || 'macos-26' }}
+    runs-on: >-
+      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check
+          || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
     # The full native suite runs before the iOS simulator and Universal builds.
     timeout-minutes: 90
     steps:

@@ -50,7 +50,6 @@ public final class AndroidUpdater {
     private static final String KEY_AUTO_CHECK = "auto_check_enabled";
     private static final String KEY_LAST_CHECK_MS = "last_check_epoch_ms";
     private static final String KEY_LAST_FAIL_MS = "last_fail_epoch_ms";
-    private static final String KEY_SKIPPED_VERSION = "skipped_version";
 
     private static final int MAX_ENVELOPE_BYTES = 64 * 1024;
     private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
@@ -254,7 +253,7 @@ public final class AndroidUpdater {
 
             if (!"available".equals(availability)) throw AndroidRollout.changed();
             String newVer = res.getString("version");
-            String skipped = prefs.getString(KEY_SKIPPED_VERSION, "");
+            String skipped = prefs.getString(selection.skippedVersionKey(), "");
             if (!manual && newVer.equals(skipped)) {
                 return;
             }
@@ -263,7 +262,7 @@ public final class AndroidUpdater {
             } else if (isIdleForUpdate()) {
                 activity.runOnUiThread(() -> {
                     if (selection.channel().equals(AndroidRollout.channel(prefs))) {
-                        promptIdleUpdateFound(activity, prefs, res);
+                        promptIdleUpdateFound(activity, prefs, res, selection);
                     }
                 });
             }
@@ -316,13 +315,13 @@ public final class AndroidUpdater {
         Button skipBtn = new Button(activity);
         skipBtn.setText(activity.getString(R.string.updater_skip));
         skipBtn.setOnClickListener(v -> {
-            prefs.edit().putString(KEY_SKIPPED_VERSION, ver).apply();
+            prefs.edit().putString(selection.skippedVersionKey(), ver).apply();
             Toast.makeText(activity, activity.getString(R.string.updater_skipped, ver), Toast.LENGTH_SHORT).show();
         });
         actionBox.addView(skipBtn);
     }
 
-    private static void promptIdleUpdateFound(Activity activity, SharedPreferences prefs, JSONObject info) {
+    private static void promptIdleUpdateFound(Activity activity, SharedPreferences prefs, JSONObject info, AndroidRollout.Selection selection) {
         if (activity.isFinishing() || !isIdleForUpdate()) {
             return;
         }
@@ -331,7 +330,8 @@ public final class AndroidUpdater {
         MobileUi.alert(activity)
                 .setTitle(activity.getString(R.string.updater_found, ver))
                 .setMessage(notes.isEmpty() ? activity.getString(R.string.updater_verified_prompt) : notes)
-                .setNegativeButton(activity.getString(R.string.updater_skip_prompt), (d, w) -> prefs.edit().putString(KEY_SKIPPED_VERSION, ver).apply())
+                .setNegativeButton(activity.getString(R.string.updater_skip_prompt),
+                        (d, w) -> prefs.edit().putString(selection.skippedVersionKey(), ver).apply())
                 .setNeutralButton(activity.getString(R.string.updater_later), null)
                 .setPositiveButton(activity.getString(R.string.updater_view), (d, w) -> showUpdateDialog(activity))
                 .show();

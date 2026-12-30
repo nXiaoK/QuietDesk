@@ -23,6 +23,11 @@ final class AndroidRollout {
     }
 
     record Selection(String channel, long sequence, long expiresAt, boolean paused, UpdateTarget target) {
+        String skippedVersionKey() {
+            // Keep the pre-channel preference for stable clients.
+            return "stable".equals(channel) ? "skipped_version" : channel + ".skipped_version";
+        }
+
         void requireCurrent(SharedPreferences prefs) {
             if (!channel.equals(AndroidRollout.channel(prefs))
                     || prefs.getLong(channel + ".sequence", 0) != sequence

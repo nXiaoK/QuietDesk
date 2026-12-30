@@ -1594,7 +1594,11 @@ mod tests {
         }
         let (_, seed) = cache(None, 101).unwrap();
         doc["paused"] = true.into();
-        assert!(!cache(Some(&sign(&doc)), 101).unwrap().0.paused); // same sequence, conflicting payload
+        assert!(cache(Some(&sign(&doc)), 101).is_err()); // same sequence, conflicting payload
+        assert!(!cache(None, 101).unwrap().0.paused); // conflict did not overwrite valid cache
+        doc["paused"] = false.into();
+        assert!(!cache(Some(&sign(&doc)), 101).unwrap().0.paused);
+        doc["paused"] = true.into();
         doc["sequence"] = 101.into();
         assert!(cache(Some(&sign(&doc)), 101).unwrap().0.select(101, &seed, "0.8.5", 273).unwrap().is_none());
         for data in [Some(base.as_slice()), Some(b"invalid".as_slice()), None] {

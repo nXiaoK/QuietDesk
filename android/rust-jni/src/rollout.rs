@@ -25,33 +25,40 @@ struct Request {
 impl Request {
     fn evaluate(&self, keys: &[UpdatePublicKey], now: u64) -> Option<Value> {
         let seed: [u8; 32] = decode_base64_strict(&self.seed)?.try_into().ok()?;
-        let verify = |encoded: &str, cached: bool| {
+        let verify = |encoded: &str| {
             let bytes = decode_base64_strict(encoded)?;
             let policy = Policy::verify(&bytes, keys, Platform::Android, self.channel).ok()?;
-            // Only a fresh, valid policy may advance the high-water mark.
-            // Re-validate a cached envelope and require an exact state match.
-            let same =
-                policy.sequence == self.sequence && policy.payload_sha256 == self.payload_sha256;
-            if !same && (cached || policy.sequence <= self.sequence) {
+            (policy.issued_at..policy.expires_at)
+                .contains(&now)
+                .then_some(policy)
+        };
+        // Only a valid response may advance the high-water mark. A signed
+        // conflict stops this check instead of silently using the cache.
+        let (policy, cached) = if let Some(policy) = self.fresh.as_deref().and_then(verify)
+            && policy
+                .accepts_revision(self.sequence, &self.payload_sha256)
+                .ok()?
+        {
+            (policy, false)
+        } else {
+            let policy = verify(self.cached.as_deref()?)?;
+            if policy.sequence != self.sequence || policy.payload_sha256 != self.payload_sha256 {
                 return None;
             }
-            let target = policy
-                .select(now, &seed, &self.current_version, self.current_build)
-                .ok()?;
-            Some(json!({
-                "ok": true,
-                "cached": cached,
-                "sequence": policy.sequence,
-                "payloadSHA256": policy.payload_sha256,
-                "expiresAt": policy.expires_at,
-                "paused": policy.paused,
-                "target": target,
-            }))
+            (policy, true)
         };
-        self.fresh
-            .as_deref()
-            .and_then(|body| verify(body, false))
-            .or_else(|| self.cached.as_deref().and_then(|body| verify(body, true)))
+        let target = policy
+            .select(now, &seed, &self.current_version, self.current_build)
+            .ok()?;
+        Some(json!({
+            "ok": true,
+            "cached": cached,
+            "sequence": policy.sequence,
+            "payloadSHA256": policy.payload_sha256,
+            "expiresAt": policy.expires_at,
+            "paused": policy.paused,
+            "target": target,
+        }))
     }
 }
 
@@ -118,12 +125,12 @@ mod tests {
         assert_eq!(initial["target"]["version"], "0.8.6");
         request.sequence = 12;
         request.payload_sha256 = hash;
-        for invalid in [
-            None,
-            Some("malformed".into()),
-            Some(signed(11, false).0),
-            Some(signed(12, true).0),
-        ] {
+        request.fresh = Some(signed(12, true).0);
+        request.cached = Some(body.clone());
+        assert!(request.evaluate(&keys, 100).is_none());
+        request.fresh = Some(body.clone());
+        assert_eq!(request.evaluate(&keys, 100).unwrap()["cached"], false);
+        for invalid in [None, Some("malformed".into()), Some(signed(11, false).0)] {
             request.fresh = invalid;
             request.cached = None;
             assert!(request.evaluate(&keys, 100).is_none());

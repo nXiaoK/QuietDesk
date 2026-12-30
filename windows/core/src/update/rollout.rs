@@ -123,6 +123,15 @@ impl Policy {
         Ok(policy)
     }
 
+    /// Call only for an authentic, currently active response. A signed conflict must
+    /// stop this check, even when a usable cached envelope exists.
+    pub fn accepts_revision(&self, sequence: u64, payload_sha256: &str) -> Result<bool, String> {
+        if self.sequence == sequence && self.payload_sha256 != payload_sha256 {
+            return Err("Conflicting rollout policy sequence".into());
+        }
+        Ok(self.sequence >= sequence)
+    }
+
     pub fn select(&self, now: u64, seed: &[u8; 32], current_version: &str, current_build: u64) -> Result<Option<Target>, String> {
         if !(self.issued_at..self.expires_at).contains(&now) {
             return Err("Rollout policy outside its validity period".into());
@@ -212,7 +221,7 @@ pub fn resolve(
     let same = |old: &StoredPolicy, p: &Policy| p.sequence == old.sequence && p.payload_sha256 == old.payload_sha256;
     if let Some(bytes) = fresh
         && let Some(policy) = verify(bytes)
-        && cached.as_ref().is_none_or(|old| policy.sequence > old.sequence || same(old, &policy))
+        && policy.accepts_revision(cached.as_ref().map_or(0, |old| old.sequence), cached.as_ref().map_or("", |old| old.payload_sha256.as_str()))?
     {
         let next = StoredPolicy {
             sequence: policy.sequence,

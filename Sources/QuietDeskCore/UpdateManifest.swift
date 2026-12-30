@@ -665,8 +665,8 @@ public enum UpdateURLPolicy {
     public static func allowsRedirect(to url: URL, bundleIdentifier: String,
                                       allowLoopbackForTesting: Bool = false) -> Bool {
         isHTTPS(url)
-            || isAllowedLoopback(url, bundleIdentifier: bundleIdentifier, enabled: allowLoopbackForTesting)
-            || isAllowedMobileLoopback(url, id: bundleIdentifier, productionID: IOSUpdateManifest.productionBundleIdentifier, enabled: allowLoopbackForTesting)
+            || (bundleIdentifier != IOSUpdateManifest.productionBundleIdentifier
+                && isAllowedLoopback(url, bundleIdentifier: bundleIdentifier, enabled: allowLoopbackForTesting))
     }
 
     private static func isHTTPS(_ url: URL) -> Bool {

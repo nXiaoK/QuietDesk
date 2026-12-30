@@ -13,7 +13,7 @@ build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 check_app="$check_root/UpdateControllerChecks.app"
 mkdir -p "$check_app/Contents/MacOS"
-swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+swiftc -D QUIETDESK_FIXTURE -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/DiagnosticLog.swift \
     ios/QuietDeskMobile/MobileUpdateManager.swift \

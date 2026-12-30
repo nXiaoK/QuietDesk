@@ -5,6 +5,23 @@ import Foundation
 import QuietDeskCore
 import Security
 
+enum UpdateTransport {
+    #if QUIETDESK_FIXTURE
+    static let permitsLoopback = true
+    #else
+    static let permitsLoopback = false
+    #endif
+
+    static func redirect(_ request: URLRequest, from source: URL?, bundleIdentifier: String) -> URLRequest? {
+        guard let url = request.url, UpdateURLPolicy.allowsRedirect(to: url, bundleIdentifier: bundleIdentifier,
+              allowLoopbackForTesting: permitsLoopback && source?.scheme?.lowercased() == "http") else { return nil }
+        var stripped = request
+        stripped.setValue(nil, forHTTPHeaderField: "Authorization")
+        stripped.setValue(nil, forHTTPHeaderField: "Cookie")
+        return stripped
+    }
+}
+
 final class UpdateInstaller: @unchecked Sendable {
     struct Expectation: Codable, Equatable, Sendable {
         let bundleIdentifier: String
@@ -136,7 +153,7 @@ final class UpdateInstaller: @unchecked Sendable {
         guard let delta = expectation.delta,
               (try? delta.validate(targetVersion: expectation.version, targetBuild: expectation.build,
                                    fullArchiveSize: expectation.archiveSize, bundleIdentifier: expectation.bundleIdentifier,
-                                   allowLoopbackForTesting: true, repository: expectation.repository)) != nil,
+                                   allowLoopbackForTesting: UpdateTransport.permitsLoopback, repository: expectation.repository)) != nil,
               let data = try? Data(contentsOf: applicationURL.appendingPathComponent("Contents/Info.plist")),
               let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               info["CFBundleIdentifier"] as? String == expectation.bundleIdentifier,
@@ -625,7 +642,7 @@ final class UpdateInstaller: @unchecked Sendable {
               value.sha256.utf8.count == 64, value.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               systemSupports(value.minimumSystemVersion), !value.bundleIdentifier.isEmpty else { throw Failure.invalid("更新清单字段无效。") }
         try UpdateURLPolicy.validateArchiveURL(value.archiveURL, bundleIdentifier: value.bundleIdentifier,
-                                              allowLoopbackForTesting: true, repository: value.repository)
+                                              allowLoopbackForTesting: UpdateTransport.permitsLoopback, repository: value.repository)
     }
 
     private static func systemSupports(_ string: String) -> Bool {
@@ -850,6 +867,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
             }
             file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCredentialStorage = nil
             configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
             configuration.urlCache = nil; configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
             configuration.timeoutIntervalForRequest = 30; configuration.timeoutIntervalForResource = 300
@@ -868,12 +886,11 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, UpdateURLPolicy.allowsRedirect(to: url, bundleIdentifier: bundleIdentifier,
-                                                                   allowLoopbackForTesting: true) else {
+        guard let safe = UpdateTransport.redirect(request, from: artifact.url, bundleIdentifier: bundleIdentifier) else {
             failure = UpdateInstaller.Failure.invalid("更新下载被重定向到不安全地址。")
             completionHandler(nil); task.cancel(); return
         }
-        completionHandler(request)
+        completionHandler(safe)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,

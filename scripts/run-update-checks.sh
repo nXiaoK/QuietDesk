@@ -28,7 +28,7 @@ cat > "$check_app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
-swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+swiftc -D QUIETDESK_FIXTURE -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$check_root/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/UpdateInstaller.swift \
     AppChecks/UpdateInstallerChecks.swift -o "$check_app/Contents/MacOS/UpdateInstallerChecks"

@@ -156,7 +156,7 @@ final class UpdateController: ObservableObject {
         let candidate = (info["QuietDeskUpdateFeedURL"] as? String).flatMap(URL.init(string:))
         let identifier = bundleIdentifier
         let safeURL = candidate.map { (try? UpdateURLPolicy.validateFeedURL($0, bundleIdentifier: identifier,
-            allowLoopbackForTesting: true)) != nil } ?? false
+            allowLoopbackForTesting: UpdateTransport.permitsLoopback)) != nil } ?? false
         repository = "nXiaoK/QuietDesk"
         // The legacy feed remains a packaging marker. Production requests
         // are made only to the version selected by a signed policy.
@@ -1082,10 +1082,8 @@ enum UpdateFeedError: LocalizedError {
 }
 
 private final class UpdateFeedLoader: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let allowsLoopback: Bool
-    init(allowsLoopback: Bool) { self.allowsLoopback = allowsLoopback }
     static func fetch(_ url: URL, _ version: String) async throws -> Data {
-        let policy = UpdateFeedLoader(allowsLoopback: url.scheme == "http")
+        let policy = UpdateFeedLoader()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCredentialStorage = nil; configuration.httpCookieStorage = nil; configuration.urlCache = nil; configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 15
@@ -1107,9 +1105,7 @@ private final class UpdateFeedLoader: NSObject, URLSessionTaskDelegate, @uncheck
     }
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, url.user == nil, url.password == nil,
-              url.scheme == "https" || (allowsLoopback && url.scheme == "http" && ["localhost", "127.0.0.1"].contains(url.host ?? ""))
-        else { completionHandler(nil); return }
-        completionHandler(request)
+        completionHandler(UpdateTransport.redirect(request, from: task.originalRequest?.url,
+                                                     bundleIdentifier: Bundle.main.bundleIdentifier ?? ""))
     }
 }

@@ -197,6 +197,25 @@ private struct UpdateInstallerChecks {
     }
 
     static func runChecks() async throws {
+        let cdn = URL(string: "https://release-assets.githubusercontent.com/archive")!
+        var request = URLRequest(url: cdn)
+        request.setValue("synthetic", forHTTPHeaderField: "Authorization")
+        request.setValue("synthetic", forHTTPHeaderField: "Cookie")
+        let safe = UpdateTransport.redirect(request, from: cdn, bundleIdentifier: UpdateURLPolicy.productionBundleIdentifier)
+        try require(safe?.url == cdn && safe?.value(forHTTPHeaderField: "Cookie") == nil &&
+                    safe?.value(forHTTPHeaderField: "Authorization") == nil, "Unsafe CDN request")
+        for host in ["127.0.0.1", "localhost"] {
+            let local = URL(string: "http://\(host):8080/archive")!
+            for id in [UpdateURLPolicy.productionBundleIdentifier, IOSUpdateManifest.productionBundleIdentifier] {
+                try require(!UpdateURLPolicy.allowsRedirect(to: local, bundleIdentifier: id, allowLoopbackForTesting: true),
+                            "Production redirect allowed HTTP")
+            }
+            try require(UpdateTransport.redirect(URLRequest(url: local), from: cdn, bundleIdentifier: bundleID) == nil,
+                        "Fixture allowed an HTTPS downgrade")
+            try require(UpdateTransport.redirect(URLRequest(url: local), from: local, bundleIdentifier: bundleID) != nil,
+                        "Loopback fixture redirect failed")
+        }
+        print("PASS production redirect isolation, no HTTPS downgrade or forwarding credentials")
         print("Update checks use synthetic ad-hoc apps and temporary Applications under work/update-checks; no production app, permissions or user data are touched.")
         let environment = ProcessInfo.processInfo.environment
         let root = URL(fileURLWithPath: environment["QUIETDESK_UPDATE_CHECK_ROOT"]!).resolvingSymlinksInPath()

@@ -211,7 +211,7 @@ public final class RelayNodeStore {
         // A disabled local node cannot suppress an independently granted account node.
         for (RelayNode node : nodes) {
             if (!node.enabled) continue;
-            manual.add(comparableEndpoint(node.endpoint));
+            if (!manual.add(comparableEndpoint(node.endpoint))) continue;
             String key = secrets.loadRelayAccessKey(node.keyAccount());
             if (key != null && !key.isEmpty()) result.add(new Resolved(node, key));
         }
@@ -246,10 +246,12 @@ public final class RelayNodeStore {
 
     private RelayNode manualNode(String endpoint) {
         String normalized = comparableEndpoint(endpoint);
+        RelayNode match = null;
         for (RelayNode node : nodes) {
-            if (normalized.equals(comparableEndpoint(node.endpoint))) return node;
+            if (node.endpoint.equals(endpoint)) return node;
+            if (match == null && normalized.equals(comparableEndpoint(node.endpoint))) match = node;
         }
-        return null;
+        return match;
     }
 
     private Resolved accountNode(String endpoint) {
@@ -311,16 +313,16 @@ public final class RelayNodeStore {
             if (authority.startsWith("[")) {
                 int close = authority.indexOf(']');
                 if (close < 0 || !authority.substring(1, close).contains(":")) return null;
-                String numeric = InetAddresses.parseNumericAddress(authority.substring(1, close)).getHostAddress();
-                host = numeric.contains(":") ? "[" + numeric + "]" : numeric;
+                byte[] numeric = InetAddresses.parseNumericAddress(authority.substring(1, close)).getAddress();
+                host = "[" + canonicalIPv6(numeric) + "]";
                 if (close + 1 < authority.length() && authority.charAt(close + 1) != ':') return null;
                 portText = authority.substring(close + 1);
             } else {
                 int colon = authority.indexOf(':');
                 host = colon < 0 ? authority : authority.substring(0, colon);
                 portText = colon < 0 ? "" : authority.substring(colon);
-                String domain = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
-                if (domain.isEmpty() || domain.startsWith(".") || domain.endsWith(".") || domain.contains("..")
+                if (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+                if (host.isEmpty() || host.startsWith(".") || host.endsWith(".") || host.contains("..")
                         || !host.codePoints().allMatch(c -> c == '.' || c == '-' || c == '_' || Character.isLetterOrDigit(c))) {
                     return null;
                 }
@@ -334,6 +336,40 @@ public final class RelayNodeStore {
         }
     }
 
+    // Only called for bracketed IPv6 literals. Android can return four bytes
+    // for a mapped IPv6 address. Keep that identity distinct from bare IPv4.
+    static String canonicalIPv6(byte[] bytes) {
+        if (bytes.length != 4 && bytes.length != 16) throw new IllegalArgumentException("Invalid IPv6");
+        int tail = bytes.length - 4;
+        boolean mapped = bytes.length == 4 || (bytes[10] == -1 && bytes[11] == -1);
+        for (int i = 0; mapped && i < tail - 2; i++) mapped = bytes[i] == 0;
+        if (mapped) return "::ffff:" + (bytes[tail] & 255) + "." + (bytes[tail + 1] & 255)
+                + "." + (bytes[tail + 2] & 255) + "." + (bytes[tail + 3] & 255);
+
+        // RFC 5952 compresses the first longest run of at least two zero words.
+        int[] words = new int[8];
+        int start = -1, longest = 1, zeros = 0;
+        for (int i = 0; i < words.length; i++) {
+            words[i] = ((bytes[2 * i] & 255) << 8) | (bytes[2 * i + 1] & 255);
+            zeros = words[i] == 0 ? zeros + 1 : 0;
+            if (zeros > longest) {
+                longest = zeros;
+                start = i + 1 - zeros;
+            }
+        }
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < words.length; i++) {
+            if (i == start) {
+                result.append("::");
+                i += longest - 1;
+            } else {
+                if (i > 0 && i != start + longest) result.append(':');
+                result.append(Integer.toHexString(words[i]));
+            }
+        }
+        return result.toString();
+    }
+
     public synchronized RelayNode upsert(
             String rawEndpoint,
             String name,
@@ -342,9 +378,9 @@ public final class RelayNodeStore {
             String fingerprint,
             String peerAssist) throws Exception {
         if (damaged) throw new IOException("Saved relays could not be read");
-        String normalized = normalizeEndpoint(rawEndpoint);
-        if (relayURI(normalized) == null) throw new IllegalArgumentException("Invalid relay endpoint");
-        RelayNode previous = manualNode(normalized);
+        String normalized = relayURI(rawEndpoint);
+        if (normalized == null) throw new IllegalArgumentException("Invalid relay endpoint");
+        RelayNode previous = manualNode(normalizeEndpoint(rawEndpoint));
         if (previous != null) normalized = previous.endpoint;
         RelayNode updated = new RelayNode(normalized, name, pinnedCertBase64, fingerprint, peerAssist,
                 "", UUID.randomUUID().toString(), previous == null || previous.enabled);

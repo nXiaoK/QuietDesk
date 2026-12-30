@@ -25,6 +25,18 @@ public final class RelayNodeStoreTest {
         Path file = directory.resolve("relay_nodes.json");
         Memory keys = new Memory();
         String endpoint = "tls://relay.example.invalid:443";
+        check(endpoint.equals(RelayNodeStore.relayURI("RELAY.Example.invalid.:0443")), "DNS root dot");
+        for (String bad : new String[]{"host..", "a..b", ".host", ".", "a b", "host:+443"}) {
+            check(RelayNodeStore.relayURI(bad) == null, "bad endpoint " + bad);
+        }
+        check("::ffff:1.2.3.4".equals(RelayNodeStore.canonicalIPv6(new byte[]{1, 2, 3, 4})), "mapped IPv4");
+        check("::ffff:1.2.3.4".equals(RelayNodeStore.canonicalIPv6(
+                new byte[]{0,0,0,0,0,0,0,0,0,0,-1,-1,1,2,3,4})), "mapped IPv6");
+        check("2001:db8::1".equals(RelayNodeStore.canonicalIPv6(
+                new byte[]{32,1,13,-72,0,0,0,0,0,0,0,0,0,0,0,1})), "compressed IPv6");
+        check("1::2:0:0:3:4".equals(RelayNodeStore.canonicalIPv6(
+                new byte[]{0,1,0,0,0,0,0,2,0,0,0,0,0,3,0,4})), "first equal run");
+        check("::".equals(RelayNodeStore.canonicalIPv6(new byte[16])), "IPv6 unspecified");
         String access = "a".repeat(64), synced = "b".repeat(64), pin = "c".repeat(64);
         JSONObject row = new JSONObject().put("id", "rc_abcdefghijklmnopqrstuv").put("name", "Account")
                 .put("address", endpoint).put("accessKey", synced).put("certSHA256", pin);
@@ -32,7 +44,8 @@ public final class RelayNodeStoreTest {
                 .put("server", new JSONObject().put("url", "https://desk.xiaok.eu.org"))
                 .put("account", new JSONObject().put("id", "owner")).put("relayConfigs", new JSONArray().put(row));
         RelayNodeStore store = new RelayNodeStore(directory.toFile(), keys, () -> state);
-        var first = store.upsert(endpoint, "Local", access, "", "", "off");
+        var first = store.upsert("RELAY.example.invalid.", "Local", access, "", "", "off");
+        check(endpoint.equals(first.endpoint) && store.find("relay.example.invalid.") == first, "saved DNS alias");
         String grouped = String.join("-", java.util.Collections.nCopies(8, "AAAAAAAA"));
         keys.entries.replaceAll((slot, old) -> grouped);
         String registrationKey = store.resolvedNodes().get(0).hostRegistration().getString("accessKeyBase64");
@@ -57,7 +70,8 @@ public final class RelayNodeStoreTest {
         store = new RelayNodeStore(directory.toFile(), keys, () -> state);
         check(store.resolve(endpoint, "") == null && store.selectableNodes().size() == 1 &&
                 synced.equals(store.resolvedNodes().get(0).accessKey), "disabled local stole synced route");
-        var edited = store.upsert(endpoint, "Edited", access, "", "", "automatic");
+        var edited = store.upsert("tls://RELAY.example.invalid.:443", "Edited", access, "", "", "automatic");
+        check(store.list().size() == 2 && keys.entries.size() == 1, "duplicate DNS alias");
         check(!edited.enabled && store.setEnabled(edited, true), "edit or re-enable");
         check(store.remove(endpoint) && store.resolve(endpoint, "") == null && keys.entries.isEmpty(), "removed key fallback");
         store.upsert(endpoint, "Restored", access, "", "", "on");

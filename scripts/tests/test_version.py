@@ -58,7 +58,7 @@ class GitVersionTests(unittest.TestCase):
     def git(self, *arguments):
         return subprocess.check_output(["git", "-C", str(self.root), *arguments], text=True, stderr=subprocess.DEVNULL).strip()
 
-    def tag(self, name="v0.5.0", run="100", build=7):
+    def tag(self, name="v0.8.5", run="100", build=273):
         self.git("tag", "-a", name, "-m", f"QuietDesk {name}\n\nWorkflow-Run: {run}\nBuild-Number: {build}")
 
     def test_tag_resolves_actual_release_metadata(self):
@@ -68,27 +68,53 @@ class GitVersionTests(unittest.TestCase):
 
     def test_run_retries_reuse_tag_and_build_but_new_run_increments(self):
         first = plan_release(self.root, "auto", "100", "1")
-        self.assertEqual((first["version"], first["build"]), ("0.5.0", 7))
+        self.assertEqual((first["version"], first["build"]), ("0.8.5", 273))
         self.tag()
         retry = plan_release(self.root, "auto", "100", "1")
         self.assertTrue(retry["reused"])
-        self.assertEqual((retry["version"], retry["build"]), ("0.5.0", 7))
+        self.assertEqual((retry["version"], retry["build"]), ("0.8.5", 273))
         subsequent = plan_release(self.root, "auto", "101", "2")
-        self.assertEqual((subsequent["version"], subsequent["build"]), ("0.5.1", 8))
-        self.assertEqual(plan_release(self.root, "minor", "102", "3")["version"], "0.6.0")
+        self.assertEqual((subsequent["version"], subsequent["build"]), ("0.8.6", 274))
+        self.assertEqual(plan_release(self.root, "minor", "102", "3")["version"], "0.9.0")
+
+    def test_migration_floors_apply_only_to_release_planning_and_cannot_be_lowered(self):
+        self.assertEqual(current(self.root, {}), {"version": "0.5.0", "build": 6})
+        first = plan_release(self.root, "auto", "100", "3", "0.1.0", 1)
+        self.assertEqual((first["version"], first["build"]), ("0.8.5", 275))
+        higher = plan_release(self.root, "auto", "101", "1", "0.9.4", "550")
+        self.assertEqual((higher["version"], higher["build"]), ("0.9.5", 551))
+        self.assertEqual(current(self.root, {}), {"version": "0.5.0", "build": 6})
+
+    def test_prerelease_and_lightweight_tags_reserve_versions_even_after_counter_reset(self):
+        self.tag("v0.8.6", build=600)
+        self.git("commit", "--allow-empty", "-m", "New main")
+        self.tag("v0.8.7", run="101", build=580)
+        self.git("tag", "v0.8.10")
+        self.git("tag", "v8.8.8-beta")
+        result = plan_release(self.root, "auto", "102", "1")
+        self.assertEqual((result["version"], result["build"]), ("0.8.11", 601))
+
+    def test_retry_rejects_ambiguous_or_pre_migration_tag(self):
+        self.tag("v0.8.4", build=272)
+        with self.assertRaises(ValueError):
+            plan_release(self.root, "auto", "100", "1")
+        self.tag("v0.8.5", run="101")
+        self.tag("v0.8.6", run="101", build=274)
+        with self.assertRaises(ValueError):
+            plan_release(self.root, "auto", "101", "1")
 
     def test_old_tag_cannot_reuse_version_for_another_commit(self):
         self.tag()
         self.git("commit", "--allow-empty", "-m", "Next fixture")
         result = plan_release(self.root, "auto", "100", "1")
         self.assertFalse(result["reused"])
-        self.assertEqual(result["version"], "0.5.1")
+        self.assertEqual(result["version"], "0.8.6")
 
     def test_retrying_older_release_does_not_mark_it_latest(self):
         self.tag()
-        self.tag("v0.6.0", run="101", build=8)
+        self.tag("v0.9.0", run="101", build=274)
         result = plan_release(self.root, "auto", "100", "1")
-        self.assertEqual(result["version"], "0.5.0")
+        self.assertEqual(result["version"], "0.8.5")
         self.assertFalse(result["latest"])
 
 

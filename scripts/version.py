@@ -12,6 +12,12 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
+# The public repository was rebuilt without legacy tags or workflow counters.
+# Keep these immutable lower bounds separate from local version.json metadata.
+PUBLISHED_VERSION = "0.8.4"
+PUBLISHED_BUILD = 272
+
+
 def parse_version(value):
     if not isinstance(value, str) or not VERSION_PATTERN.fullmatch(value):
         raise ValueError("Version must contain three non-negative integers, e.g. 0.5.0")
@@ -86,23 +92,46 @@ def next_version(base, tags, increment="auto"):
     return f"{major}.{minor}.{patch}"
 
 
-def plan_release(root, increment, run_id, run_number):
+def plan_release(root, increment, run_id, run_number, version_floor=PUBLISHED_VERSION, build_floor=PUBLISHED_BUILD):
     if not re.fullmatch(r"[0-9]+", run_id):
         raise ValueError("Missing or invalid GitHub run ID")
     config = configuration(root)
-    git(root, "rev-parse", "HEAD")
-    tags = version_tags(root)
-    for tag in sorted(version_tags(root, "HEAD"), key=lambda item: parse_version(item[1:]), reverse=True):
-        message = annotation(root, tag)
-        if f"Workflow-Run: {run_id}" in message.splitlines():
-            match = re.search(r"^Build-Number: ([1-9][0-9]*)$", message, re.MULTILINE)
-            if not match:
-                raise ValueError("Existing release tag has no build number")
-            return {"version": tag[1:], "build": build_number(match[1]), "tag": tag, "reused": True,
-                    "latest": parse_version(tag[1:]) >= max(parse_version(item[1:]) for item in tags)}
+    run_number = build_number(run_number)
+    version_floor = max((PUBLISHED_VERSION, version_floor), key=parse_version)
+    build_floor = max(PUBLISHED_BUILD, build_number(build_floor))
+
+    # All semantic tags reserve numbers, including prereleases and drafts. A
+    # missing repository or failed listing must not look like an empty history.
+    head = git(root, "rev-parse", "HEAD")
+    records = git(root, "for-each-ref", "--format=%(refname:strip=2)%00%(objecttype)%00%(*objectname)%00%(contents)%00",
+                  "refs/tags/v*")
+    fields = records.split("\0")
+    tags = ["v" + version_floor]
+    previous_build = build_floor
+    retry = None
+    for i in range(0, len(fields) - 1, 4):
+        name, kind, commit, message = fields[i:i + 4]
+        tag = name.strip()
+        if not tag.startswith("v") or not VERSION_PATTERN.fullmatch(tag[1:]):
+            continue
+        tags.append(tag)
+        if kind != "tag":
+            continue
+        match = re.search(r"^Build-Number: ([1-9][0-9]*)$", message, re.MULTILINE)
+        if match:
+            previous_build = max(previous_build, build_number(match[1]))
+        if commit == head and f"Workflow-Run: {run_id}" in message.splitlines():
+            if retry or not match or parse_version(tag[1:]) <= parse_version(version_floor) or int(match[1]) <= build_floor:
+                raise ValueError("Ambiguous or invalid existing release tag or build number")
+            retry = {"version": tag[1:], "build": int(match[1]), "tag": tag, "reused": True}
+    if retry:
+        retry["latest"] = (parse_version(retry["version"]) == max(parse_version(tag[1:]) for tag in tags)
+                           and retry["build"] == previous_build)
+        return retry
+
     version = next_version(config["version"], tags, increment)
-    return {"version": version, "build": config["build"] + build_number(run_number),
-            "tag": "v" + version, "reused": False, "latest": True}
+    build = max(max(config["build"], PUBLISHED_BUILD) + run_number, previous_build + 1)
+    return {"version": version, "build": build, "tag": "v" + version, "reused": False, "latest": True}
 
 
 def main():
@@ -111,6 +140,8 @@ def main():
     commands.add_parser("current")
     release = commands.add_parser("next")
     release.add_argument("--increment", choices=["auto", "patch", "minor", "major"], default="auto")
+    release.add_argument("--version-floor", default=PUBLISHED_VERSION, help="Highest already used version, without v")
+    release.add_argument("--build-floor", default=PUBLISHED_BUILD, help="Highest already used build number")
     release.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
     try:
@@ -119,7 +150,8 @@ def main():
             print(value["version"])
             print(value["build"])
         else:
-            value = plan_release(ROOT, args.increment, os.environ.get("GITHUB_RUN_ID", ""), os.environ.get("GITHUB_RUN_NUMBER", ""))
+            value = plan_release(ROOT, args.increment, os.environ.get("GITHUB_RUN_ID", ""),
+                                 os.environ.get("GITHUB_RUN_NUMBER", ""), args.version_floor, args.build_floor)
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a") as output:
                     for key, item in value.items():

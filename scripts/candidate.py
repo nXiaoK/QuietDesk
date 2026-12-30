@@ -61,12 +61,31 @@ def match_release(release, record, index_digest, draft):
         raise ValueError("Release inventory or digests differ from reviewed packages")
 
 
-def release_metadata(repo, tag):
+def release_history(repo):
     # The REST response includes the per-asset digest, even on gh versions
     # where the formatted release view omits it.
     pages = json.loads(subprocess.check_output(
         ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"]))
-    matches = [item for page in pages for item in page if item["tag_name"] == tag]
+    # Both callers expect a candidate that has already been created. Reject
+    # missing or malformed pages even if another page contains that candidate.
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Missing release pages")
+    releases = []
+    for page in pages:
+        if not isinstance(page, list) or not page:
+            raise ValueError("Empty or malformed release page")
+        for entry in page:
+            if (not isinstance(entry, dict) or not isinstance(entry.get("tag_name"), str)
+                    or type(entry.get("id")) is not int or entry["id"] < 1
+                    or type(entry.get("draft")) is not bool or type(entry.get("prerelease")) is not bool
+                    or not isinstance(entry.get("assets"), list)):
+                raise ValueError("Malformed release metadata")
+            releases.append(entry)
+    return releases
+
+
+def release_metadata(repo, tag):
+    matches = [item for item in release_history(repo) if item["tag_name"] == tag]
     if len(matches) != 1:
         raise ValueError("Missing or ambiguous candidate release")
     return matches[0]

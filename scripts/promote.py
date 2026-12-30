@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from candidate import INDEX, TARGETS, baseline, digest, match_release
+from candidate import INDEX, TARGETS, baseline, digest, match_release, release_history
 from version import ROOT, VERSION_PATTERN, annotation, git, parse_version
 
 
@@ -40,9 +40,7 @@ def main():
     if digest(path) != expected:
         raise ValueError("Reviewed inventory digest mismatch")
     record = json.loads(path.read_text())
-    pages = json.loads(subprocess.check_output(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"]))
-    releases = [r for page in pages for r in page]
+    releases = release_history(repo)
     release_id = validate(record, releases, tag, revision, annotation(ROOT, tag), expected, True)
     subprocess.run(["gh", "api", "--silent", "-X", "PATCH", f"repos/{repo}/releases/{release_id}",
                     "-F", "draft=false", "-F", "prerelease=true", "-f", "make_latest=false"], check=True)

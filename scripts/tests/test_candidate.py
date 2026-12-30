@@ -1,7 +1,9 @@
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -19,6 +21,21 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(candidate.baseline(releases), "v0.8.10")
         with self.assertRaises(ValueError):
             candidate.baseline({})
+
+    @patch("candidate.subprocess.check_output")
+    def test_candidate_pages_must_contain_only_arrays_of_releases(self, query):
+        draft = dict(id=1, tag_name="v0.8.6", draft=True, prerelease=True, assets=[])
+        stable = dict(id=2, tag_name="v0.8.5", draft=False, prerelease=False, assets=[])
+
+        def find(pages):
+            query.return_value = json.dumps(pages).encode()
+            return candidate.release_metadata("nXiaoK/QuietDesk", "v0.8.6")
+
+        self.assertEqual(find([[stable], [draft]]), draft)
+        for result in (None, {}, [], [[]], [draft], [[], [draft]], [[draft], {}], [[draft], [False]],
+                       [[draft], [dict(stable, draft="false")]], [[draft], [draft]]):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                find(result)
 
     def test_draft_integrity(self):
         env = dict(GITHUB_SHA="c"*40, RELEASE_TAG="v0.8.6", PREVIOUS_TAG="v0.8.5",

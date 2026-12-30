@@ -1967,6 +1967,16 @@ private struct RemoteCanvasChecks {
                 override var occlusionState: NSWindow.OcclusionState { [.visible] }
                 override var isVisible: Bool { true }
             }
+            // Wait for the enqueued work itself, without generating another display tick.
+            @MainActor func drainPresentationQueue() throws {
+                var drained = false
+                DispatchQueue.main.async { drained = true }
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !drained && ContinuousClock.now < deadline {
+                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+                }
+                try require(drained, "The main queue did not drain during canvas reattachment")
+            }
             let bounds = NSRect(x: 0, y: 0, width: 320, height: 240)
             let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
             let packets = try (1...4).map { try mediaFrame(stream: stream, id: UInt64($0), keyFrame: $0 == 1).packet }
@@ -1996,11 +2006,12 @@ private struct RemoteCanvasChecks {
                     destination.contentView = canvas
                     canvas.layout()
                 }
-                drainCanvasDisplay()
+                try drainPresentationQueue()
+                try require(canvas.window === destination, "Canvas did not move to the destination window")
                 try require(layer.displayedImage === frames[count - 1], "Window replacement stranded the last frame")
                 receive(packets[3]) {}
                 decoder.finish(4, .success(frames[3]))
-                drainCanvasDisplay()
+                try drainPresentationQueue()
                 try require(layer.displayedImage === frames[3], "Window replacement stranded subsequent frames")
             }
         }

@@ -167,7 +167,7 @@ impl Panels {
                     UpdateStep::Skip => {
                         let release = main.updater.manifest.as_ref().ok_or("stale")?;
                         let mut next = main.settings.clone();
-                        next.skipped_update_version = Some(release.version.clone());
+                        next.skip_version(main.updater.config.channel, release.version.clone());
                         next.save().map_err(|_| "failed")?;
                         main.settings = next;
                         main.updater.manifest = None;

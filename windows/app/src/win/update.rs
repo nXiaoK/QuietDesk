@@ -1571,7 +1571,7 @@ impl WindowUpdater {
                         let arch = self.config.arch.unwrap_or(TargetArch::X64);
                         match manifest.assess(&self.config.current_version, self.config.current_build, arch) {
                             Ok(UpdateAvailability::Available) => {
-                                if !policy::should_offer(&manifest.version, settings.skipped_update_version.as_deref(), manual) {
+                                if !policy::should_offer(&manifest.version, settings.skipped_version(self.config.channel), manual) {
                                     self.manifest = None;
                                     self.state = UpdaterState::Idle;
                                     self.status_text = if english() {
@@ -2019,6 +2019,20 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn skips_are_scoped_to_the_channel_with_legacy_stable_preserved() {
+        use crate::win::settings::Settings;
+        let mut settings: Settings = serde_json::from_str(r#"{"skippedUpdateVersion":"0.8.6"}"#).unwrap();
+        assert!(!policy::should_offer("0.8.6", settings.skipped_version(Channel::Stable), false));
+        assert!(policy::should_offer("0.8.6", settings.skipped_version(Channel::Beta), false));
+        settings.skip_version(Channel::Beta, "0.8.7".into());
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(policy::should_offer("0.8.7", restored.skipped_version(Channel::Stable), false));
+        assert!(!policy::should_offer("0.8.7", restored.skipped_version(Channel::Beta), false));
+        assert!(policy::should_offer("0.8.7", restored.skipped_version(Channel::Beta), true));
+        assert_eq!(restored.skipped_version(Channel::Stable), Some("0.8.6"));
     }
 
     #[test]

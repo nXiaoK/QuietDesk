@@ -10,6 +10,7 @@ use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::keymap::{MacModifierMapping, PcModifierMapping};
 use quietdesk_core::messages::StreamSettings;
 use quietdesk_core::tls::CredentialScope;
+use quietdesk_core::update::rollout::Channel as UpdateChannel;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::io::{self, Read, Write};
@@ -187,11 +188,13 @@ pub struct Settings {
     pub caps_forwarding: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
-    pub update_channel: quietdesk_core::update::rollout::Channel,
+    pub update_channel: UpdateChannel,
     #[serde(default)]
     pub auto_install_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped_update_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_beta_update_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_update_check: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,6 +252,7 @@ impl Default for Settings {
             update_channel: Default::default(),
             auto_install_updates: false,
             skipped_update_version: None,
+            skipped_beta_update_version: None,
             last_update_check: None,
             last_failed_update_check: None,
             mac_modifiers: MacModifierMapping::default(),
@@ -348,6 +352,20 @@ pub(super) fn existing_device_id() -> Option<Uuid> {
 }
 
 impl Settings {
+    pub(super) fn skipped_version(&self, channel: UpdateChannel) -> Option<&str> {
+        match channel {
+            UpdateChannel::Stable => self.skipped_update_version.as_deref(),
+            UpdateChannel::Beta => self.skipped_beta_update_version.as_deref(),
+        }
+    }
+
+    pub(super) fn skip_version(&mut self, channel: UpdateChannel, version: String) {
+        match channel {
+            UpdateChannel::Stable => self.skipped_update_version = Some(version),
+            UpdateChannel::Beta => self.skipped_beta_update_version = Some(version),
+        }
+    }
+
     fn path() -> PathBuf {
         data_directory().join("settings.json")
     }

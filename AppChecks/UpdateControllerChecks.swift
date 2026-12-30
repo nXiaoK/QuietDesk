@@ -107,6 +107,27 @@ private final class CheckGate: @unchecked Sendable {
     }
 }
 
+private actor RolloutProbe {
+    let directory: URL
+    let platform: String
+    let key: UpdatePublicKey
+    private var responses: [Data?]
+
+    init(directory: URL, platform: String, key: UpdatePublicKey, responses: [Data?]) {
+        self.directory = directory
+        self.platform = platform
+        self.key = key
+        self.responses = responses
+    }
+
+    func select(_ channel: UpdateChannel) throws -> RolloutTarget? {
+        guard !responses.isEmpty else { throw UpdateControllerCheckFailure("Unexpected policy request") }
+        return try UpdateRollout.resolve(response: responses.removeFirst(), platform: platform, channel: channel,
+                                         directory: directory, keys: [key], currentVersion: "0.7.0",
+                                         currentBuild: 30, now: 150)
+    }
+}
+
 private actor UpdateCheckFeed {
     enum Response: Sendable {
         case data(Data)
@@ -115,9 +136,11 @@ private actor UpdateCheckFeed {
     }
     private var responses: [Response]
     private(set) var requests = 0
+    private(set) var addresses: [URL] = []
     init(_ responses: [Response]) { self.responses = responses }
     func fetch(_ url: URL, _ version: String) async throws -> Data {
         requests += 1
+        addresses.append(url)
         guard !responses.isEmpty else { throw URLError(.resourceUnavailable) }
         switch responses.removeFirst() {
         case .data(let data): return data
@@ -193,13 +216,13 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
     func downloadAndStage(expectation: UpdateInstaller.Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
                           onVerifying: @escaping @Sendable () -> Void,
-                          onFallbackToFull: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate {
+                          onFallbackToFull: @escaping @Sendable () async throws -> Void) async throws -> UpdateInstaller.PreparedUpdate {
         lock.withLock { downloads += 1; verifying = onVerifying }
         var checkpoints = progressCheckpoints?.makeAsyncIterator()
         if let delta = expectation.delta {
             progress(delta.archive.size, delta.archive.size)
             onVerifying()
-            onFallbackToFull()
+            try await onFallbackToFull()
         }
         progress(8, nil)
         let entry = lock.withLock { downloadGates.isEmpty ? nil : downloadGates.removeFirst() }
@@ -266,6 +289,155 @@ private struct UpdateControllerChecks {
             try requireUpdate(Bundle.main.bundleIdentifier == "local.quietdesk.checks.updater", "Checks did not use their independent bundle identifier")
             let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             try requireUpdate(library.path.hasPrefix(root.path + "/home/"), "Checks did not isolate Foundation data paths")
+        }
+
+        await run("Rollout pause and invalid policy do not request latest or offer an old package") { directory in
+            let data = try signedManifest()
+            let fixture = try Fixture(directory: directory, responses: [.data(data)])
+            let policy = rollout(directory, [Data("invalid".utf8), try policyData(data),
+                                              try policyData(data, sequence: 2, paused: true)])
+            let controller = fixture.controller(rollout: policy)
+            defer { controller.shutdown() }
+            controller.check(manual: false)
+            try await settled(controller)
+            try requireUpdate(controller.state == .failed && controller.manifest == nil, "Invalid policy was accepted")
+            controller.check(manual: true, presentWindow: false)
+            try await settled(controller)
+            try requireUpdate(controller.channel == .stable && controller.manifest?.version == "0.8.0", "Stable offer missing")
+            controller.check(manual: false)
+            try await settled(controller)
+            try requireUpdate(controller.manifest == nil && controller.state == .upToDate, "Pause retained a stale offer")
+            let addresses = await fixture.feed.addresses
+            try requireUpdate(addresses.map(\.absoluteString) == ["https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-update.json"],
+                              "A paused or untrusted policy used an unversioned feed")
+        }
+
+        await run("Rollout requires the signed target digest, package path, build and manifest signature") { directory in
+            let valid = try signedManifest()
+            let broken = [try signedManifest(build: 35), try signedManifest(archiveName: "other.zip"),
+                          try signedManifest(key: Curve25519.Signing.PrivateKey()), valid + Data([0x20])]
+            for (i, data) in broken.enumerated() {
+                let fixture = try Fixture(directory: directory, responses: [.data(data)])
+                let selection = try policyData(i == broken.count - 1 ? valid : data, sequence: i + 1)
+                let controller = fixture.controller(rollout: rollout(directory, [selection]))
+                controller.check(manual: false)
+                try await settled(controller)
+                try requireUpdate(controller.state == .failed && controller.manifest == nil, "Accepted mismatch \(i)")
+                controller.shutdown()
+            }
+        }
+
+        await run("A newer pause stops downloads and revokes a staged update before installation") { directory in
+            let data = try signedManifest()
+            let fixture = try Fixture(directory: directory, responses: [.data(data), .data(data)])
+            let installer = UpdateCheckInstaller(directory: directory)
+            let policy = rollout(directory, [try policyData(data), try policyData(data, sequence: 2, paused: true),
+                                              try policyData(data, sequence: 3), nil, try policyData(data, sequence: 4, paused: true)])
+            let controller = fixture.controller(installer: installer, rollout: policy)
+            defer { controller.shutdown() }
+            controller.check(manual: false)
+            try await settled(controller)
+            controller.download()
+            try await settled(controller)
+            try requireUpdate(controller.manifest == nil && installer.downloadCount == 0, "Downloaded a paused version")
+            controller.check(manual: false)
+            try await settled(controller)
+            controller.download()
+            try await settled(controller)
+            try requireUpdate(controller.state == .ready, "Trusted cached policy was not reused")
+            controller.install()
+            try await settled(controller)
+            try requireUpdate(installer.discardCount == 1 && installer.launchCount == 0 && controller.manifest == nil,
+                              "Staged application escaped a later pause")
+        }
+
+        await run("Rollout revocation blocks background installation and fallback to a full download") { directory in
+            let url = URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-macOS-universal-from-0.7.0-30.qdelta")!
+            let delta = UpdateDelta(fromVersion: "0.7.0", fromBuild: 30,
+                                    archive: .init(url: url, size: 8, sha256: String(repeating: "a", count: 64)))
+            for (i, patch) in [nil, delta].enumerated() {
+                let data = try signedManifest(delta: patch)
+                let runDirectory = directory.appendingPathComponent(String(i))
+                try FileManager.default.createDirectory(at: runDirectory, withIntermediateDirectories: true)
+                let fixture = try Fixture(directory: runDirectory, responses: [.data(data)])
+                let installer = UpdateCheckInstaller(directory: directory)
+                let policy = rollout(runDirectory, [try policyData(data), nil, try policyData(data, sequence: 2, paused: true)])
+                let controller = fixture.controller(installer: installer, rollout: policy)
+                controller.setAutomaticInstall(true, checkImmediatelyIfIdle: false)
+                controller.tick(now: fixture.now)
+                try await settled(controller)
+                try requireUpdate(installer.launchCount == 0 && installer.downloadCount == 1 && controller.manifest == nil
+                                  && installer.discardCount == (patch == nil ? 1 : 0), "Auto install or fallback ignored pause")
+                controller.shutdown()
+            }
+        }
+
+        await run("Switching channels cancels an outstanding check, persists opt-in and excludes beta deltas") { directory in
+            let url = URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-macOS-universal-from-0.7.0-30.qdelta")!
+            let delta = UpdateDelta(fromVersion: "0.7.0", fromBuild: 30,
+                                    archive: .init(url: url, size: 8, sha256: String(repeating: "a", count: 64)))
+            let data = try signedManifest(delta: delta)
+            let gate = CheckGate()
+            defer { gate.release() }
+            let fixture = try Fixture(directory: directory, responses: [.gated(data, gate), .data(data)])
+            let policy = rollout(directory, [try policyData(data), try policyData(data, channel: .beta)])
+            let controller = fixture.controller(rollout: policy)
+            defer { controller.shutdown() }
+            controller.check(manual: false)
+            try await gate.waitUntilEntered(message: "Missing in-flight stable request")
+            controller.setChannel(.beta)
+            controller.check(manual: false)
+            try await settled(controller)
+            guard let offer = controller.manifest else { throw UpdateControllerCheckFailure("Missing beta offer") }
+            try requireUpdate(controller.downloadSize(for: offer) == offer.archive.size, "Beta used a stable delta")
+            let restored = fixture.controller(defaults: UpdateCheckDefaults(file: directory.appendingPathComponent("defaults.plist")),
+                                               rollout: policy)
+            try requireUpdate(restored.channel == .beta, "Lost beta opt-in after restart")
+            restored.setChannel(.stable)
+            try requireUpdate(restored.manifest == nil && restored.channel == .stable, "Stable retained beta state")
+            restored.shutdown()
+        }
+
+        await run("iOS persists voluntary beta entry and rechecks the exact IPA before opening it") { directory in
+            let ipa = URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-0.8.0-iOS-unsigned.ipa")!
+            let data = try signedIOSManifest(ipa)
+            try Data(#"{"autoCheckEnabled":false,"skippedVersion":"0.8.0"}"#.utf8)
+                .write(to: directory.appendingPathComponent("update_state.json"))
+            let feed = UpdateCheckFeed([.data(data), .data(data)])
+            let policy = rollout(directory, [try policyData(data, platform: "ios", channel: .beta), nil,
+                                              try policyData(data, platform: "ios", channel: .beta, sequence: 2, paused: true)],
+                                 platform: "ios")
+            let first = mobile(directory, policy, feed)
+            try requireUpdate(first.channel == .stable && !first.autoCheckEnabled, "Old iOS preferences were not preserved")
+            first.setChannel(.beta)
+            let manager = mobile(directory, policy, feed)
+            try requireUpdate(manager.channel == .beta, "iOS did not restore explicit beta opt-in")
+            await manager.checkForUpdates(manual: false)
+            let allowed = await manager.confirmLink(ipa)
+            let revoked = await manager.confirmLink(ipa)
+            try requireUpdate(allowed && !revoked, "iOS failed to recheck the IPA")
+            let urls = await feed.addresses
+            try requireUpdate(urls.count == 2 && urls.allSatisfy { $0.absoluteString == "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/QuietDesk-ios-update.json" },
+                              "iOS requested a different feed or ignored a pause")
+            manager.setChannel(.stable)
+            try requireUpdate(mobile(directory, policy, feed).channel == .stable, "iOS failed to leave the beta")
+        }
+
+        await run("iOS cancels stale feed responses and rejects a signed but mismatched IPA path") { directory in
+            let wrong = try signedIOSManifest(URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/other.ipa")!)
+            let gate = CheckGate()
+            defer { gate.release() }
+            let feed = UpdateCheckFeed([.gated(wrong, gate), .data(wrong)])
+            let policy = rollout(directory, [try policyData(wrong, platform: "ios"),
+                                              try policyData(wrong, platform: "ios", channel: .beta)], platform: "ios")
+            let manager = mobile(directory, policy, feed)
+            let old = Task { await manager.checkForUpdates(manual: false) }
+            try await gate.waitUntilEntered(message: "No iOS stable request")
+            manager.setChannel(.beta)
+            await old.value
+            try requireUpdate(manager.status == .idle, "Cancelled iOS request changed state")
+            await manager.checkForUpdates(manual: true)
+            guard case .failed = manager.status else { throw UpdateControllerCheckFailure("Signed wrong IPA was accepted") }
         }
 
         await run("Unasked update consent sends no automatic requests and manual checks preserve it") { directory in
@@ -1033,35 +1205,76 @@ private struct UpdateControllerChecks {
             defaults = UpdateCheckDefaults(file: directory.appendingPathComponent("defaults.plist"))
             feed = UpdateCheckFeed(responses)
             info = ["CFBundleIdentifier": identifier, "CFBundleShortVersionString": "0.7.0", "CFBundleVersion": "30",
-                "QuietDeskUpdateFeedURL": "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-update.json",
+                "QuietDeskUpdateFeedURL": "http://127.0.0.1:1234/QuietDesk-update.json",
                 "QuietDeskUpdatePublicKeys": [["id": "checks", "key": signingKey.publicKey.rawRepresentation.base64EncodedString()]]]
         }
         func controller(defaults otherDefaults: UserDefaults? = nil, info otherInfo: [String: Any]? = nil,
                         context: @escaping () -> UpdateSessionContext = { .init() },
                         installer: any UpdateInstalling = UpdateInstaller(), terminate: @escaping () -> Void = {},
-                        window: NSWindow? = nil) -> UpdateController {
-            UpdateController(info: otherInfo ?? info, defaults: otherDefaults ?? defaults,
+                        window: NSWindow? = nil, rollout: RolloutProbe? = nil) -> UpdateController {
+            var metadata = otherInfo ?? info
+            if rollout != nil {
+                metadata["QuietDeskUpdateFeedURL"] = "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-update.json"
+            }
+            return UpdateController(info: metadata, defaults: otherDefaults ?? defaults,
                 launchedAt: now.addingTimeInterval(-120), sessionContext: context, mainWindow: { window },
                 installer: installer, terminateApplication: terminate,
+                resolveTarget: { channel in
+                    guard let rollout else { throw UpdateControllerCheckFailure("Unexpected policy fetch") }
+                    return try await rollout.select(channel)
+                },
                 loadFeed: { [feed] url, version in try await feed.fetch(url, version) })
         }
+    }
+
+    private static func rollout(_ directory: URL, _ responses: [Data?], platform: String = "macos") -> RolloutProbe {
+        RolloutProbe(directory: directory, platform: platform, key: .init(
+            id: "checks", key: signingKey.publicKey.rawRepresentation.base64EncodedString()), responses: responses)
+    }
+
+    private static func mobile(_ directory: URL, _ policy: RolloutProbe, _ feed: UpdateCheckFeed) -> MobileUpdateManager {
+        MobileUpdateManager(directory: directory, bundleIdentifier: identifier, currentVersion: "0.7.0",
+                            currentBuild: 30, systemVersion: "17.0", publicKeys: [policy.key],
+                            resolveTarget: { try await policy.select($0) },
+                            loadFeed: { try await feed.fetch($0, "0.7.0") })
+    }
+
+    private static func policyData(_ manifest: Data, platform: String = "macos", channel: UpdateChannel = .stable,
+                                   sequence: Int = 1, paused: Bool = false) throws -> Data {
+        let body: [String: Any] = [
+            "schema": 1, "platform": platform, "channel": channel.rawValue, "sequence": sequence,
+            "issuedAt": 100, "expiresAt": 200, "percent": 100, "paused": paused, "blocked": [String](),
+            "candidate": ["version": "0.8.0", "build": 31,
+                          "manifestSHA256": SHA256.hash(data: manifest).map { String(format: "%02x", $0) }.joined()]
+        ]
+        return try signedPayload(JSONSerialization.data(withJSONObject: body), prefix: RolloutPolicy.signingPrefix)
+    }
+
+    private static func signedIOSManifest(_ url: URL) throws -> Data {
+        let manifest = IOSUpdateManifest(bundleIdentifier: identifier, version: "0.8.0", build: 31,
+            publishedAt: "2026-10-19T08:00:00Z", revision: "",
+            releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.8.0")!,
+            ipa: UpdateArchive(url: url, size: 16, sha256: String(repeating: "a", count: 64)))
+        return try signedPayload(JSONEncoder().encode(manifest), prefix: IOSUpdateManifestVerifier.signingPrefix)
     }
 
     private static func signedManifest(version: String = "0.8.0", build: Int = 31,
                                        minimumSystemVersion: String = "14.0",
                                        delta: UpdateDelta? = nil,
+                                       archiveName: String? = nil,
                                        key: Curve25519.Signing.PrivateKey? = nil) throws -> Data {
+        let file = archiveName ?? "QuietDesk-\(version)-macOS-universal.zip"
         let manifest = UpdateManifest(bundleIdentifier: identifier, version: version, build: build,
             minimumSystemVersion: minimumSystemVersion, publishedAt: "2026-10-19T08:00:00Z", revision: "",
             releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v\(version)")!, notes: "合成状态，仅用于更新器检查。",
-            archive: UpdateArchive(url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v\(version)/QuietDesk.zip")!,
+            archive: UpdateArchive(url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v\(version)/\(file)")!,
                                    size: 16, sha256: String(repeating: "a", count: 64)), delta: delta)
         return try signedPayload(JSONEncoder().encode(manifest), key: key)
     }
-    private static func signedPayload(_ payload: Data, key: Curve25519.Signing.PrivateKey? = nil) throws -> Data {
+    private static func signedPayload(_ payload: Data, prefix: Data = UpdateManifestVerifier.signingPrefix, key: Curve25519.Signing.PrivateKey? = nil) throws -> Data {
         let signing = key ?? signingKey
         return try JSONEncoder().encode(SignedUpdateEnvelope(keyID: "checks", payload: payload.base64EncodedString(),
-            signature: signing.signature(for: UpdateManifestVerifier.signingPrefix + payload).base64EncodedString()))
+            signature: signing.signature(for: prefix + payload).base64EncodedString()))
     }
     private static func drain() async { try? await Task.sleep(for: .milliseconds(30)) }
 

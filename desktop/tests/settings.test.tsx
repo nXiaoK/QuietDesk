@@ -115,3 +115,24 @@ it("keeps a dirty page intact on rejected menu navigation and returns only the n
   await user.click(await screen.findByRole("button", { name: "放弃修改" }))
   expect(call).toHaveBeenLastCalledWith({ kind: "open", page: "files" })
 })
+
+it("asks before opting in to beta, preserves the channel on cancel and sends the live target", async () => {
+  const initial = settings()
+  initial.pages = ["updates"]
+  initial.document = { scope: "scope2", content: { kind: "updates", data: {
+    target: "live1", channel: "stable", connected: false, details: "0.8.5", steps: ["apply", "useBeta"],
+    restarts: false, automatic: { check: true, install: false },
+  } } }
+  const call = vi.fn(async (action: Action) => action.kind === "refresh" ? initial : undefined)
+  render(<App host={{ call, presented: async () => {}, subscribe: async () => () => {} }} />)
+  const user = userEvent.setup({ writeToClipboard: false })
+  const join = await screen.findByRole("button", { name: "加入测试渠道" })
+  await user.click(join)
+  expect(screen.getByRole("dialog").textContent).toContain("不会自动降级")
+  await user.click(screen.getByRole("button", { name: "取消" }))
+  expect(call).toHaveBeenCalledTimes(1)
+  await user.click(join)
+  await user.click(screen.getByRole("button", { name: "确认加入" }))
+  expect(call).toHaveBeenLastCalledWith({ kind: "command", scope: "scope2",
+    operation: { kind: "updateApp", data: { step: "useBeta", target: "live1" } } })
+})

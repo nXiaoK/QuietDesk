@@ -2,7 +2,7 @@
 import Foundation
 
 enum RPC {
-    enum UpdateStep: String, Codable, Sendable, CaseIterable { case check, cancel, openRelease, skip, later, reveal, download, install, apply }
+    enum UpdateStep: String, Codable, Sendable, CaseIterable { case check, cancel, openRelease, skip, later, reveal, download, install, apply, useStable, useBeta }
     enum Effect: String, Codable, Sendable, CaseIterable { case mute, curtain, dim, lock }
     enum KeyPolicy: String, Codable, Sendable, CaseIterable { case inherit, forward, local }
     enum DialKind: String, Codable, Sendable, CaseIterable { case address, invitation, deviceId }
@@ -215,6 +215,7 @@ enum RPC {
         var primary: String?
         var restarts: Bool
         var automatic: AutoUpdate
+        var channel: String?
     }
 
     struct Nearby: Codable, Equatable, Sendable {

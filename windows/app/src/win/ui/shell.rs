@@ -205,6 +205,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
         crate::win::outbound_proxy::install(&settings);
         crate::win::account_routes::set_prefer_lan_direct(settings.prefer_lan_direct);
         let mut updater = crate::win::update::WindowUpdater::new();
+        updater.config.channel = settings.update_channel;
         let post_update_options = updater.apply_startup_result();
         let host_activity = Arc::new(HostActivity::default());
         host_activity.set_lock_on_disconnect(settings.lock_on_disconnect);

@@ -100,7 +100,7 @@ final class UpdateInstaller: @unchecked Sendable {
     func downloadAndStage(expectation: Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
                           onVerifying: @escaping @Sendable () -> Void = {},
-                          onFallbackToFull: @escaping @Sendable () -> Void = {}) async throws -> PreparedUpdate {
+                          onFallbackToFull: @escaping @Sendable () async throws -> Void = {}) async throws -> PreparedUpdate {
         try begin()
         defer { end() }
         try Self.validateExpectation(expectation)
@@ -124,7 +124,7 @@ final class UpdateInstaller: @unchecked Sendable {
         }
         if expectation.delta != nil {
             try checkCancellation()
-            onFallbackToFull()
+            try await onFallbackToFull()
             progress(0, nil)
         }
         let fullArchive = UpdateArchive(url: expectation.archiveURL, size: expectation.archiveSize, sha256: expectation.sha256)

@@ -187,6 +187,7 @@ pub struct Settings {
     pub caps_forwarding: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    pub update_channel: quietdesk_core::update::rollout::Channel,
     #[serde(default)]
     pub auto_install_updates: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -245,6 +246,7 @@ impl Default for Settings {
             auto_reconnect: true,
             caps_forwarding: false,
             auto_check_updates: true,
+            update_channel: Default::default(),
             auto_install_updates: false,
             skipped_update_version: None,
             last_update_check: None,

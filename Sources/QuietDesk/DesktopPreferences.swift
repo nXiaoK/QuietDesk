@@ -98,7 +98,7 @@ extension WorkspacePanels {
                              "This build is ad hoc signed. Check screen recording and accessibility permissions after updating."))
         }
         if [.checking, .downloading, .verifying, .ready].contains(updates.state) { steps.append(.cancel) }
-        if updates.manifest != nil || updates.manualReleaseURL != nil { steps.append(.openRelease) }
+        if !updates.busy, updates.manifest != nil || updates.manualReleaseURL != nil { steps.append(.openRelease) }
         let version = updates.manifest?.version
         if !updates.busy, version != nil {
             steps.append(.later)
@@ -109,11 +109,13 @@ extension WorkspacePanels {
                 steps.append(.install)
             }
         } else if !updates.busy && updates.enabled { steps.append(.check) }
+        if updates.canChangeChannel { steps.append(updates.channel == .stable ? .useBeta : .useStable) }
         let connected = updates.session.hasHostConnection
-        let target = rowID("update:\(version ?? ""):\(updates.state):\(String(describing: updates.session.hostConnectionID)):\(connected)")
+        let target = rowID("update:\(updates.channel.rawValue):\(version ?? ""):\(updates.state):\(String(describing: updates.session.hostConnectionID)):\(connected)")
         return .init(target: target, version: version, details: details.joined(separator: "\n"), connected: connected,
                      steps: steps, restarts: steps.contains(.install),
-                     automatic: .init(check: updates.autoCheckPreference == true, install: updates.autoInstallPreference))
+                     automatic: .init(check: updates.autoCheckPreference == true, install: updates.autoInstallPreference),
+                     channel: updates.channel.rawValue)
     }
 
     func changeUpdates(_ operation: RPC.Operation, _ updates: UpdateController) throws {
@@ -126,6 +128,8 @@ extension WorkspacePanels {
             let live = updateState(updates)
             guard live.target == action.target, live.steps.contains(action.step) else { throw RPC.Failure.stale }
             switch action.step {
+            case .useBeta: updates.setChannel(.beta)
+            case .useStable: updates.setChannel(.stable)
             case .cancel: updates.cancel()
             case .openRelease: updates.openRelease()
             case .later: updates.later(); dismiss()

@@ -13,6 +13,8 @@ pub enum UpdateStep {
     Download,
     Install,
     Apply,
+    UseStable,
+    UseBeta,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -798,6 +800,8 @@ pub struct UpdateState {
     pub primary: Option<String>,
     pub restarts: bool,
     pub automatic: AutoUpdate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]

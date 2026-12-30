@@ -30,6 +30,10 @@ impl Main {
         if self.host_activity.connected() {
             return self.alert("这台电脑正被远程控制。为避免远端失联，请先停止共享或等待会话结束后安装更新。");
         }
+        if !self.updater.authorized(false) {
+            self.updater.verify_install(self.window, WM_UPDATE_EVENT, false);
+            return;
+        }
         if !self.viewers.is_empty() || !self.settings.auto_install_updates {
             let mut prompt = String::from("QuietDesk 将退出、安装更新并自动重新启动。");
             if !self.viewers.is_empty() {
@@ -43,6 +47,7 @@ impl Main {
                 unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&prompt).as_ptr()), w!("安装更新并重新启动"), MB_OKCANCEL | MB_ICONQUESTION) };
             self.modal_prompt_open.store(false, Ordering::Release);
             if choice != IDOK {
+                self.updater.defer_manual_install();
                 return;
             }
         }

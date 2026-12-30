@@ -75,11 +75,17 @@ export function Updates({ data }: { data: UpdateState }) {
   const { t, run, state, pending, confirm } = useDesktop()
   const { value, change, dirty, clear } = useDraft(data.automatic)
   const labels: Record<UpdateStep, string> = {
+    useBeta: t("加入测试渠道", "Join beta"), useStable: t("切回稳定渠道", "Switch to stable"),
     check: t("重新检查", "Check again"), cancel: t("取消更新", "Cancel update"), openRelease: t("发布页", "Release page"),
     skip: t("跳过此版本", "Skip version"), later: t("稍后", "Later"), reveal: t("在访达中显示", "Show in Finder"),
     download: t("仅下载", "Download only"), install: t("安装并重启", "Install and restart"), apply: data.primary || t("更新", "Update"),
   }
+  const channelStep = data.channel === "stable" ? "useBeta" : data.channel === "beta" ? "useStable" : undefined
   async function perform(step: UpdateStep) {
+    if (step === "useBeta" && !await confirm(t("加入测试渠道？", "Join the beta channel?"),
+      t("测试版可能不稳定，已有的自动更新设置也会应用到测试版。切回稳定渠道不会自动降级。",
+        "Beta releases may be unstable. Your automatic update settings will also apply to beta releases. Switching back to stable will not downgrade the app."),
+      t("确认加入", "Join beta"))) return
     if (data.restarts && (step === "apply" || step === "install") && !await confirm(t("安装并重启 QuietDesk？", "Install and restart QuietDesk?"),
       data.connected ? t("这将断开当前共享连接，请先保存工作。", "The active sharing session will disconnect. Save your work first.") :
         t("请先保存正在进行的工作。", "Save your work first."))) return
@@ -88,10 +94,18 @@ export function Updates({ data }: { data: UpdateState }) {
   return <div className="page">
     <Card title={"QuietDesk " + (data.version ?? state.version)} hint={t("当前版本", "Current version") + " " + state.version + " (" + state.build + ")"}>
       <div className="max-h-80 select-text overflow-auto whitespace-pre-wrap wrap-anywhere">{data.details}</div>
-      <div className="flex flex-wrap gap-2">{data.steps.map(step =>
+      <div className="flex flex-wrap gap-2">{data.steps.filter(step => step !== "useBeta" && step !== "useStable").map(step =>
         <Button key={step} disabled={pending} variant={["install", "apply", "check"].includes(step) ? "default" : "outline"}
           onClick={() => void perform(step)}>{labels[step]}</Button>)}</div>
     </Card>
+    {channelStep && <Card title={t("更新渠道", "Update channel")}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span>{data.channel === "stable" ? t("稳定版", "Stable") : t("测试版", "Beta")}</span>
+        <Button variant="outline" disabled={pending || !data.steps.includes(channelStep)}
+          onClick={() => void perform(channelStep)}>{labels[channelStep]}</Button>
+      </div>
+      {data.channel === "beta" && <p className="text-sm text-muted-foreground">{t("切回稳定渠道后，将等待更高版本的稳定版。", "After switching back, you’ll receive the next stable release newer than your installed version.")}</p>}
+    </Card>}
     <Card title={t("自动更新", "Automatic updates")}>
       <Toggle label={t("自动检查更新", "Check automatically")} checked={value.check}
         onChange={check => change(check ? { check } : { check, install: false })} />

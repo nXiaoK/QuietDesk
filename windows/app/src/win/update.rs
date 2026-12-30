@@ -10,6 +10,11 @@ use quietdesk_core::update::{
     UpdateAvailability, UpdatePublicKey, VerificationResult, WindowsUpdateManifest, allows_redirect, extract_portable_zip, policy, repository_from_feed_url,
     validate_feed_url, validate_package_url, validate_pe_executable, validate_pe_installer, validate_release_notes_url, verify_manifest,
 };
+use quietdesk_core::update::{
+    parse_http_url,
+    rollout::{self, Channel, Platform, Target},
+    sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -47,6 +52,8 @@ pub struct UpdateConfig {
     pub current_build: u64,
     pub arch: Option<TargetArch>,
     pub allow_loopback: bool,
+    pub channel: Channel,
+    selected: Option<Target>,
 }
 
 impl UpdateConfig {
@@ -58,7 +65,24 @@ impl UpdateConfig {
         let current_build = env!("QUIETDESK_BUILD_NUMBER").parse::<u64>().unwrap_or(0);
         let allow_loopback = app_id != PRODUCTION_APP_ID && !app_id.is_empty();
         let repository = repository_from_feed_url(&feed_url).unwrap_or_else(|| "nXiaoK/QuietDesk".to_string());
-        Self { app_id, feed_url, repository, public_keys, current_version, current_build, arch: TargetArch::current(), allow_loopback }
+        Self {
+            app_id,
+            feed_url,
+            repository,
+            public_keys,
+            current_version,
+            current_build,
+            arch: TargetArch::current(),
+            allow_loopback,
+            channel: Channel::Stable,
+            selected: None,
+        }
+    }
+
+    fn preview_loopback(&self) -> bool {
+        self.allow_loopback
+            && self.app_id != PRODUCTION_APP_ID
+            && parse_http_url(&self.feed_url).is_ok_and(|url| url.scheme == "http" && matches!(url.host.as_str(), "127.0.0.1" | "localhost"))
     }
 
     pub fn enabled(&self) -> bool {
@@ -127,9 +151,24 @@ pub struct PreparedUpdate {
     pub build: u64,
     pub arch: TargetArch,
     pub kind: PreparedUpdateKind,
+    executable_digest: String,
 }
 
 impl PreparedUpdate {
+    fn check_staged_file(&self) -> Result<(), String> {
+        let path = match &self.kind {
+            PreparedUpdateKind::PortableSwap { staged_exe, .. } => staged_exe,
+            PreparedUpdateKind::InnoSetupSilent { installer_exe, .. } | PreparedUpdateKind::ElevatedInstaller { installer_exe, .. } => installer_exe,
+        };
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, quietdesk_core::update::MAX_EXTRACTED_BYTES + 1), &mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > quietdesk_core::update::MAX_EXTRACTED_BYTES || sha256_hex(&bytes) != self.executable_digest {
+            return Err("更新文件已更改，请重新检查更新。".into());
+        }
+        Ok(())
+    }
+
     pub fn requires_elevation(&self) -> bool {
         matches!(self.kind, PreparedUpdateKind::ElevatedInstaller { .. })
     }
@@ -299,6 +338,7 @@ fn stream_http_get(
     let session = WinHttpHandle(session_ptr);
     let _ = unsafe { WinHttpSetTimeouts(session.0, 15_000, 15_000, 15_000, 30_000) };
 
+    let may_redirect = initial_url.host == "github.com" || is_loopback;
     let mut current = initial_url;
     for _ in 0..=MAX_REDIRECTS {
         if cancel.load(Ordering::Acquire) {
@@ -321,13 +361,16 @@ fn stream_http_get(
         let request = WinHttpHandle(request_ptr);
 
         let disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
-        let _ = unsafe { WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disabled.to_ne_bytes())) };
+        unsafe { WinHttpSetOption(Some(request.0), WINHTTP_OPTION_DISABLE_FEATURE, Some(&disabled.to_ne_bytes())) }.map_err(|_| "无法禁用自动重定向")?;
 
         unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }.map_err(|_| "无法连接更新服务器，请检查网络后重试".to_string())?;
         unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.map_err(|_| "更新服务器未返回有效响应，请稍后重试".to_string())?;
 
         let status = query_status_code(request.0)?;
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if !may_redirect {
+                return Err("更新策略不允许重定向".into());
+            }
             let location = query_header_string(request.0, WINHTTP_QUERY_LOCATION).ok_or_else(|| "更新重定向缺少目标地址".to_string())?;
             current = allows_redirect(&location, app_id, allow_loopback).map_err(|_| "更新重定向包含不安全的下载地址".to_string())?;
             continue;
@@ -371,22 +414,66 @@ fn stream_http_get(
     Err("更新下载地址重定向次数过多".into())
 }
 
-pub fn fetch_and_verify_manifest(config: &UpdateConfig, cancel: &AtomicBool) -> Result<VerificationResult, String> {
-    let url = validate_feed_url(&config.feed_url, &config.app_id, config.allow_loopback).map_err(|e| e.to_string())?;
+fn fetch_envelope(config: &UpdateConfig, url: ParsedHttpUrl, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let agent = format!("QuietDesk/{} (Windows)", config.current_version);
     let mut bytes = Vec::new();
     let status = stream_http_get(url, &config.app_id, config.allow_loopback, &agent, MAX_ENVELOPE_BYTES as u64, cancel, |chunk, _| {
         bytes.extend_from_slice(chunk);
         Ok(())
     })?;
-    if status == 404 {
-        return Err("暂无 Windows 更新信息，请稍后重试".into());
-    }
     if status != 200 {
         return Err(format!("获取更新信息失败（HTTP {status}）"));
     }
-    verify_manifest(&bytes, &config.public_keys, &config.app_id, config.allow_loopback, &config.repository)
-        .map_err(|e| format!("{e}，请稍后重试或前往 GitHub 下载"))
+    Ok(bytes)
+}
+
+fn selection(config: &UpdateConfig, cancel: &AtomicBool) -> Result<(Option<Target>, u64), String> {
+    let url = parse_http_url(&Platform::Windows.policy_url(config.channel)).map_err(|e| e.to_string())?;
+    let fresh = fetch_envelope(config, url, cancel).ok();
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消".into());
+    }
+    let (policy, seed) =
+        rollout::resolve(&updates_directory().join("policy"), &config.public_keys, Platform::Windows, config.channel, now_epoch_secs(), fresh.as_deref())?;
+    let target = policy.select(now_epoch_secs(), &seed, &config.current_version, config.current_build)?;
+    Ok((target, policy.expires_at))
+}
+
+fn revalidate(config: &UpdateConfig, cancel: &AtomicBool) -> Result<u64, String> {
+    if config.preview_loopback() {
+        return Ok(u64::MAX);
+    }
+    let (chosen, expires) = selection(config, cancel)?;
+    if chosen.is_none() || chosen != config.selected {
+        return Err(if english() {
+            "This update is paused or has changed. Please check again."
+        } else {
+            "此版本更新已暂停或发生变化，请重新检查。"
+        }
+        .into());
+    }
+    Ok(expires)
+}
+
+fn fetch_and_verify_manifest(config: &mut UpdateConfig, cancel: &AtomicBool) -> Result<Option<VerificationResult>, String> {
+    config.selected = None;
+    if config.preview_loopback() {
+        let url = validate_feed_url(&config.feed_url, &config.app_id, true).map_err(|e| e.to_string())?;
+        let bytes = fetch_envelope(config, url, cancel)?;
+        return verify_manifest(&bytes, &config.public_keys, &config.app_id, true, &config.repository).map(Some).map_err(|e| e.to_string());
+    }
+    let (chosen, expires) = selection(config, cancel)?;
+    let Some(target) = chosen else {
+        return Ok(None);
+    };
+    let url = parse_http_url(&target.manifest_url(Platform::Windows)).map_err(|e| e.to_string())?;
+    let bytes = fetch_envelope(config, url, cancel)?;
+    let manifest = target.verify_windows(&bytes, &config.public_keys)?;
+    if now_epoch_secs() >= expires {
+        return Err("更新策略已过期，请重新检查。".into());
+    }
+    config.selected = Some(target);
+    Ok(Some(VerificationResult::Supported(manifest)))
 }
 
 fn download_verified_file(
@@ -458,6 +545,7 @@ pub fn stage_update(
     mut on_progress: impl FnMut(u64, u64),
     mut on_verifying: impl FnMut(),
 ) -> Result<PreparedUpdate, String> {
+    revalidate(config, cancel)?;
     let arch = config.arch.ok_or_else(|| "当前处理器架构暂不支持自动更新".to_string())?;
     let pkg = manifest.package_for(arch).ok_or_else(|| format!("更新清单未包含 {} 架构安装包", arch.as_str()))?;
     let install_dir = application_exe.parent().ok_or_else(|| "无法确定当前程序所在目录".to_string())?.to_path_buf();
@@ -495,6 +583,7 @@ pub fn stage_update(
             version: manifest.version.clone(),
             build: manifest.build,
             arch,
+            executable_digest: installer_meta.sha256.clone(),
             kind: PreparedUpdateKind::ElevatedInstaller { installer_exe, staging_dir, install_dir },
         });
     }
@@ -523,6 +612,7 @@ pub fn stage_update(
             version: manifest.version.clone(),
             build: manifest.build,
             arch,
+            executable_digest: installer_meta.sha256.clone(),
             kind: PreparedUpdateKind::InnoSetupSilent { installer_exe, helper_exe, staging_dir, install_dir },
         });
     }
@@ -563,7 +653,13 @@ pub fn stage_update(
         cleanup_staging(&staging_dir);
         return Err(format!("暂存新版程序失败：{e}"));
     }
-    Ok(PreparedUpdate { version: manifest.version.clone(), build: manifest.build, arch, kind: PreparedUpdateKind::PortableSwap { staged_exe, staging_dir } })
+    Ok(PreparedUpdate {
+        version: manifest.version.clone(),
+        build: manifest.build,
+        arch,
+        executable_digest: sha256_hex(&executable),
+        kind: PreparedUpdateKind::PortableSwap { staged_exe, staging_dir },
+    })
 }
 
 pub struct PendingInstallerProcess {
@@ -997,7 +1093,8 @@ pub struct WindowUpdateContext {
 
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
-    CheckFinished { manual: bool, checked_epoch_secs: u64, outcome: Result<VerificationResult, String> },
+    CheckFinished { manual: bool, checked_epoch_secs: u64, selected: Option<Target>, outcome: Result<Option<VerificationResult>, String> },
+    InstallChecked { automatic: bool, outcome: Result<u64, String> },
     DownloadProgress { received: u64, total: u64 },
     Verifying,
     StageFinished { automatic: bool, outcome: Result<PreparedUpdate, String> },
@@ -1022,6 +1119,7 @@ pub struct WindowUpdater {
     auto_download_retry_after: Option<Instant>,
     cancel_flag: Option<Arc<AtomicBool>>,
     prepared: Option<PreparedUpdate>,
+    authorization: Option<(bool, Instant, u64)>,
     installation_handed_off: bool,
     pub events: Arc<Mutex<Vec<WorkerEvent>>>,
 }
@@ -1059,9 +1157,20 @@ impl WindowUpdater {
             auto_download_retry_after: None,
             cancel_flag: None,
             prepared: None,
+            authorization: None,
             installation_handed_off: false,
             events: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn set_channel(&mut self, channel: Channel) {
+        self.cancel();
+        self.config.channel = channel;
+        self.config.selected = None;
+        self.manifest = None;
+        self.manual_release_url = None;
+        self.deferred_version = None;
+        self.state = UpdaterState::Idle;
     }
 
     pub fn busy(&self) -> bool {
@@ -1128,6 +1237,9 @@ impl WindowUpdater {
             self.deferred_version = Some(version);
         }
         self.pending_immediate_install_version = None;
+        self.authorization = None;
+        // A worker finishing after cancellation may only publish into its old queue.
+        self.events = Arc::new(Mutex::new(Vec::new()));
         self.current_download_automatic = false;
         if let Some(cancel) = self.cancel_flag.take() {
             cancel.store(true, Ordering::Release);
@@ -1165,14 +1277,14 @@ impl WindowUpdater {
         self.completion_notice = None;
         self.status_text = L::update_checking.text().into();
 
-        let config = self.config.clone();
+        let mut config = self.config.clone();
         let events = self.events.clone();
         let hwnd_val = window.0 as isize;
         let checked_epoch_secs = now_epoch_secs();
         std::thread::spawn(move || {
-            let outcome = fetch_and_verify_manifest(&config, &cancel);
+            let outcome = fetch_and_verify_manifest(&mut config, &cancel);
             if !cancel.load(Ordering::Acquire) {
-                events.lock().unwrap().push(WorkerEvent::CheckFinished { manual, checked_epoch_secs, outcome });
+                events.lock().unwrap().push(WorkerEvent::CheckFinished { manual, checked_epoch_secs, selected: config.selected, outcome });
                 let _ = unsafe { PostMessageW(Some(HWND(hwnd_val as _)), wm_event, WPARAM(0), LPARAM(0)) };
             }
         });
@@ -1195,6 +1307,7 @@ impl WindowUpdater {
             self.auto_download_failures = 0;
             self.auto_download_retry_after = None;
         }
+        self.authorization = None;
         self.pending_immediate_install_version = immediate_install.then(|| manifest.version.clone());
         self.current_download_automatic = automatic;
         self.received_bytes = 0;
@@ -1240,6 +1353,42 @@ impl WindowUpdater {
             if !cancel.load(Ordering::Acquire) {
                 events.lock().unwrap().push(WorkerEvent::StageFinished { automatic, outcome });
                 let _ = unsafe { PostMessageW(Some(HWND(hwnd_val as _)), wm_event, WPARAM(0), LPARAM(0)) };
+            } else if let Ok(prepared) = outcome {
+                prepared.discard();
+            }
+        });
+    }
+
+    pub fn defer_manual_install(&mut self) {
+        self.authorization = None;
+        self.deferred_version = self.manifest.as_ref().map(|manifest| manifest.version.clone());
+    }
+
+    pub fn authorized(&self, automatic: bool) -> bool {
+        self.authorization
+            .is_some_and(|(approved, start, expires)| approved == automatic && start.elapsed() < Duration::from_secs(60) && now_epoch_secs() < expires)
+    }
+
+    pub fn verify_install(&mut self, window: HWND, wm_event: u32, automatic: bool) {
+        if self.busy() || self.state != UpdaterState::Ready {
+            return;
+        }
+        let Some(prepared) = self.prepared.clone() else {
+            return;
+        };
+        self.state = UpdaterState::Verifying;
+        self.authorization = None;
+        self.status_text = L::update_verifying.text().into();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        let config = self.config.clone();
+        let events = self.events.clone();
+        let hwnd = window.0 as isize;
+        std::thread::spawn(move || {
+            let outcome = prepared.check_staged_file().and_then(|()| revalidate(&config, &cancel));
+            if !cancel.load(Ordering::Acquire) {
+                events.lock().unwrap().push(WorkerEvent::InstallChecked { automatic, outcome });
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), wm_event, WPARAM(0), LPARAM(0)) };
             }
         });
     }
@@ -1249,6 +1398,10 @@ impl WindowUpdater {
         if self.state != UpdaterState::Ready || self.busy() {
             return Ok(false);
         }
+        if !self.authorized(automatic) {
+            return Err("更新确认已过期，请重试。".into());
+        }
+        self.authorization = None;
         let Some(prepared) = self.prepared.as_ref() else {
             return Ok(false);
         };
@@ -1316,10 +1469,41 @@ impl WindowUpdater {
         let mut save_settings = false;
         let mut trigger_immediate_install = false;
         match event {
-            WorkerEvent::CheckFinished { manual, checked_epoch_secs, outcome } => {
+            WorkerEvent::InstallChecked { automatic, outcome } => {
                 self.cancel_flag = None;
                 match outcome {
-                    Ok(VerificationResult::RequiresManualUpdate { release_notes_url, .. }) => {
+                    Ok(expires) => {
+                        self.authorization = Some((automatic, Instant::now(), expires));
+                        self.state = UpdaterState::Ready;
+                        self.status_text = if english() { "Update verified" } else { "更新已校验" }.into();
+                        trigger_immediate_install = !automatic;
+                    }
+                    Err(error) => {
+                        if let Some(prepared) = self.prepared.take() {
+                            prepared.discard();
+                        }
+                        self.manifest = None;
+                        self.state = UpdaterState::Failed;
+                        self.status_text = error;
+                    }
+                }
+            }
+            WorkerEvent::CheckFinished { manual, checked_epoch_secs, selected, outcome } => {
+                self.cancel_flag = None;
+                self.config.selected = selected;
+                match outcome {
+                    Ok(None) => {
+                        if !manual {
+                            settings.last_update_check = Some(checked_epoch_secs);
+                            settings.last_failed_update_check = None;
+                            save_settings = true;
+                        }
+                        self.manifest = None;
+                        self.manual_release_url = None;
+                        self.state = UpdaterState::UpToDate;
+                        self.status_text = if english() { "No update available in this channel." } else { "当前渠道暂无可用更新。" }.into();
+                    }
+                    Ok(Some(VerificationResult::RequiresManualUpdate { release_notes_url, .. })) => {
                         if !manual {
                             settings.last_update_check = Some(checked_epoch_secs);
                             settings.last_failed_update_check = None;
@@ -1330,7 +1514,7 @@ impl WindowUpdater {
                         self.state = UpdaterState::Available;
                         self.status_text = L::update_manual.text().into();
                     }
-                    Ok(VerificationResult::Supported(manifest)) => {
+                    Ok(Some(VerificationResult::Supported(manifest))) => {
                         if !manual {
                             settings.last_update_check = Some(checked_epoch_secs);
                             settings.last_failed_update_check = None;
@@ -1384,6 +1568,8 @@ impl WindowUpdater {
                             settings.last_failed_update_check = Some(checked_epoch_secs);
                             save_settings = true;
                         }
+                        self.manifest = None;
+                        self.manual_release_url = None;
                         self.state = UpdaterState::Failed;
                         self.status_text = err;
                     }
@@ -1485,7 +1671,12 @@ impl WindowUpdater {
         match self.evaluate_auto_decision(settings.auto_install_updates, ctx.has_host_connection, ctx.viewer_count, ctx.has_blocking_prompt) {
             policy::AutoInstallDecision::Proceed => {
                 if self.state == UpdaterState::Ready {
-                    self.execute_install(true, ctx, host).unwrap_or(false)
+                    if self.authorized(true) {
+                        self.execute_install(true, ctx, host).unwrap_or(false)
+                    } else {
+                        self.verify_install(window, wm_event, true);
+                        false
+                    }
                 } else {
                     self.start_download_and_stage(window, wm_event, true, false);
                     false
@@ -1644,7 +1835,7 @@ mod tests {
             }
         });
 
-        let config = UpdateConfig {
+        let mut config = UpdateConfig {
             app_id: "QuietDesk.Windows.Checks".into(),
             feed_url: format!("http://127.0.0.1:{port}/QuietDesk-windows-update.json"),
             repository: "nXiaoK/QuietDesk".into(),
@@ -1653,11 +1844,13 @@ mod tests {
             current_build: 25,
             arch: Some(arch),
             allow_loopback: true,
+            channel: Channel::Stable,
+            selected: None,
         };
         assert!(config.enabled());
 
         let cancel = AtomicBool::new(false);
-        let verified = fetch_and_verify_manifest(&config, &cancel).expect("WinHTTP fetch and Ed25519 verify");
+        let verified = fetch_and_verify_manifest(&mut config, &cancel).expect("WinHTTP fetch and Ed25519 verify").unwrap();
         let VerificationResult::Supported(fetched_manifest) = verified else {
             panic!("expected supported manifest");
         };
@@ -1692,6 +1885,7 @@ mod tests {
         )
         .expect("stage update over WinHTTP with 302 redirect");
         assert!(saw_progress && saw_verifying);
+        prepared.check_staged_file().unwrap();
 
         // Spawn a short-lived dummy process so wait_for_process_exit observes an exited parent PID.
         let mut dummy = Command::new("cmd.exe").args(["/C", "exit", "0"]).creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
@@ -1705,6 +1899,7 @@ mod tests {
         // Corrupt staged file first to verify automatic rollback leaves v1 untouched.
         let good_staged = fs::read(staged_exe).unwrap();
         fs::write(staged_exe, b"corrupt-not-pe").unwrap();
+        assert!(prepared.check_staged_file().is_err());
         let bad_plan_path = updates_dir.join("install-plan.json");
         let bad_plan = InstallPlan {
             parent_pid: dummy_pid,
@@ -1766,6 +1961,28 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn changing_channels_invalidates_install_checks_and_old_events() {
+        let mut updater = WindowUpdater::new();
+        assert_eq!(updater.config.channel, Channel::Stable);
+        let previous = updater.events.clone();
+        updater.config.selected = Some(Target { version: "0.8.5".into(), build: 273, manifest_sha256: "a".repeat(64) });
+        updater.authorization = Some((false, Instant::now(), u64::MAX));
+        assert!(updater.authorized(false));
+        assert!(!updater.authorized(true));
+        updater.set_channel(Channel::Beta);
+        assert_eq!(updater.config.channel, Channel::Beta);
+        assert!(updater.config.selected.is_none());
+        assert!(!updater.authorized(false));
+        previous.lock().unwrap().push(WorkerEvent::InstallChecked { automatic: false, outcome: Ok(u64::MAX) });
+        assert!(updater.events.lock().unwrap().is_empty());
+        updater.authorization = Some((true, Instant::now(), now_epoch_secs()));
+        assert!(!updater.authorized(true));
+        updater.authorization = Some((false, Instant::now(), u64::MAX));
+        updater.defer_manual_install();
+        assert!(!updater.authorized(false));
     }
 
     #[test]

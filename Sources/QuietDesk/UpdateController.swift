@@ -27,7 +27,7 @@ protocol UpdateInstalling: Sendable {
     func downloadAndStage(expectation: UpdateInstaller.Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
                           onVerifying: @escaping @Sendable () -> Void,
-                          onFallbackToFull: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate
+                          onFallbackToFull: @escaping @Sendable () async throws -> Void) async throws -> UpdateInstaller.PreparedUpdate
     func installationAvailability() -> String?
     func launchInstaller(for prepared: UpdateInstaller.PreparedUpdate) async throws
     func launchInstaller(for prepared: UpdateInstaller.PreparedUpdate, options: UpdateInstaller.LaunchOptions) async throws
@@ -49,6 +49,10 @@ final class UpdateController: ObservableObject {
     enum State { case idle, checking, upToDate, available, failed, downloading, verifying, ready, installing }
     @Published private(set) var state: State = .idle
     @Published private(set) var manifest: UpdateManifest?
+    @Published private(set) var channel: UpdateChannel
+    private let resolveTarget: @Sendable (UpdateChannel) async throws -> RolloutTarget?
+    private var offeredTarget: RolloutTarget?
+    private var usesLoopbackFixture: Bool { feedURL?.scheme?.lowercased() == "http" }
     @Published private(set) var message = ""
     @Published private(set) var bannerDismissed = false
     @Published private(set) var autoCheckPreference: Bool?
@@ -124,6 +128,7 @@ final class UpdateController: ObservableObject {
          contextChanges: AnyPublisher<Void, Never>? = nil,
          installer: any UpdateInstalling = UpdateInstaller(),
          terminateApplication: @escaping @MainActor () -> Void = { NSApp.terminate(nil) },
+         resolveTarget: (@Sendable (UpdateChannel) async throws -> RolloutTarget?)? = nil,
          loadFeed: @escaping @Sendable (URL, String) async throws -> Data = { try await UpdateFeedLoader.fetch($0, $1) }) {
         self.defaults = defaults
         self.launchedAt = launchedAt
@@ -149,20 +154,31 @@ final class UpdateController: ObservableObject {
         let keysData = (info["QuietDeskUpdatePublicKeys"]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
         publicKeys = keysData.flatMap { try? JSONDecoder().decode([UpdatePublicKey].self, from: $0) } ?? []
         let candidate = (info["QuietDeskUpdateFeedURL"] as? String).flatMap(URL.init(string:))
-        let parts = candidate?.path.split(separator: "/") ?? []
         let identifier = bundleIdentifier
         let safeURL = candidate.map { (try? UpdateURLPolicy.validateFeedURL($0, bundleIdentifier: identifier,
             allowLoopbackForTesting: true)) != nil } ?? false
-        let github = safeURL && candidate?.host?.lowercased() == "github.com" && parts.count == 6
-        feedURL = safeURL ? candidate : nil
-        repository = github ? "\(parts[0])/\(parts[1])" : "nXiaoK/QuietDesk"
+        repository = "nXiaoK/QuietDesk"
+        // The legacy feed remains a packaging marker. Production requests
+        // are made only to the version selected by a signed policy.
+        let knownFeed = "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-update.json"
+        feedURL = safeURL && (candidate?.scheme?.lowercased() == "http" || candidate?.absoluteString == knownFeed)
+            ? candidate : nil
         enabled = feedURL != nil && !publicKeys.isEmpty && !bundleIdentifier.isEmpty
+        let selected = defaults.string(forKey: "updateChannel").flatMap(UpdateChannel.init(rawValue:)) ?? .stable
+        channel = selected
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(AppDataLocation.folderName(bundleIdentifier: identifier), isDirectory: true)
+            .appendingPathComponent("update-rollout", isDirectory: true)
+        self.resolveTarget = resolveTarget ?? { [publicKeys, currentVersion, currentBuild] channel in
+            try await UpdateRollout.check(platform: "macos", channel: channel, directory: directory, keys: publicKeys,
+                                          currentVersion: currentVersion, currentBuild: currentBuild)
+        }
         let storedAutoCheck = defaults.object(forKey: "autoCheckUpdates") as? Bool
         let storedAutoInstall = (defaults.object(forKey: "autoInstallUpdates") as? Bool) ?? false
         autoCheckPreference = (storedAutoInstall && storedAutoCheck == nil) ? true : storedAutoCheck
         autoInstallPreference = storedAutoInstall
-        lastCheckedAt = defaults.object(forKey: "lastUpdateCheck") as? Date
-        lastFailedAutomaticCheckAt = defaults.object(forKey: "lastFailedUpdateCheck") as? Date
+        lastCheckedAt = defaults.object(forKey: selected.key("lastUpdateCheck")) as? Date
+        lastFailedAutomaticCheckAt = defaults.object(forKey: selected.key("lastFailedUpdateCheck")) as? Date
         var code: SecCode?
         var staticCode: SecStaticCode?
         var signingInfo: CFDictionary?
@@ -188,9 +204,77 @@ final class UpdateController: ObservableObject {
     }
 
     var busy: Bool { operation != nil || state == .installing }
+
+    var canChangeChannel: Bool { enabled && state != .installing && !installationHandedOff }
+
+    func setChannel(_ value: UpdateChannel) {
+        guard canChangeChannel, value != channel else { return }
+        let wasChecking = state == .checking
+        cancel()
+        if wasChecking {
+            operationID = UUID()
+            operation = nil
+        }
+        clearOffer()
+        channel = value
+        defaults.set(value.rawValue, forKey: "updateChannel")
+        lastCheckedAt = defaults.object(forKey: value.key("lastUpdateCheck")) as? Date
+        lastFailedAutomaticCheckAt = defaults.object(forKey: value.key("lastFailedUpdateCheck")) as? Date
+        completionNotice = nil
+        deferredAutoInstallVersion = nil
+        autoDownloadRetryAfter = nil
+        autoDownloadFailures = 0
+        state = .idle
+        message = value == .beta ? "已加入测试渠道。测试版本可能不稳定。" : "已切回稳定渠道。当前版本不会自动降级。"
+    }
+
+    private func clearOffer() {
+        if let prepared { installer.discard(prepared); self.prepared = nil }
+        offeredTarget = nil
+        manifest = nil
+        manualReleaseURL = nil
+        needsManualInstall = false
+        requiredSystemVersion = nil
+        pendingImmediateInstallVersion = nil
+        clearPendingHostDisconnectInstall()
+        dismissRemoteHostOffer()
+    }
+
     private func preferredDelta(for update: UpdateManifest) -> UpdateDelta? {
-        update.preferredDelta(currentVersion: currentVersion, currentBuild: currentBuild,
-                              allowLoopbackForTesting: true, repository: repository)
+        guard channel == .stable,
+              let delta = update.preferredDelta(currentVersion: currentVersion, currentBuild: currentBuild,
+                                                 allowLoopbackForTesting: usesLoopbackFixture, repository: repository)
+        else { return nil }
+        let name = "QuietDesk-\(update.version)-macOS-universal-from-\(currentVersion)-\(currentBuild).qdelta"
+        let expected = "https://github.com/\(repository)/releases/download/v\(update.version)/\(name)"
+        return usesLoopbackFixture || delta.archive.url.absoluteString == expected ? delta : nil
+    }
+
+    private func checkSelection() async throws {
+        try Task.checkCancellation()
+        guard !usesLoopbackFixture else { return }
+        do {
+            guard let offeredTarget, try await resolveTarget(channel) == offeredTarget else {
+                throw UpdateFeedError.policyChanged
+            }
+        } catch {
+            try Task.checkCancellation()
+            throw UpdateFeedError.policyChanged
+        }
+        try Task.checkCancellation()
+    }
+
+    private func invalidateSelection() {
+        clearOffer()
+        state = .failed
+        message = UpdateFeedError.policyChanged.localizedDescription
+    }
+
+    private func recordAutomaticCheck(_ now: Date) {
+        lastCheckedAt = now
+        lastFailedAutomaticCheckAt = nil
+        defaults.set(now, forKey: channel.key("lastUpdateCheck"))
+        defaults.removeObject(forKey: channel.key("lastFailedUpdateCheck"))
     }
 
     func downloadSize(for update: UpdateManifest) -> Int64 {
@@ -252,10 +336,6 @@ final class UpdateController: ObservableObject {
                 completionNotice = result.message
                 message = result.message
                 state = result.succeeded ? .upToDate : .failed
-                if !result.succeeded {
-                    needsManualInstall = true
-                    manualReleaseURL = URL(string: "https://github.com/\(repository)/releases/latest")
-                }
                 DiagnosticLog.shared.record(.updateInstall, state: result.succeeded ? .succeeded : .failed)
                 if result.succeeded, let launchOptions = result.launchOptions {
                     onRestoreLaunchOptions?(launchOptions)
@@ -289,7 +369,7 @@ final class UpdateController: ObservableObject {
         if canPresentConsent, consentAlert == nil, let window {
             let alert = NSAlert()
             alert.messageText = "自动检查并更新？"
-            alert.informativeText = "QuietDesk 每天访问 GitHub 检查签名版本信息。远控连入时也会检查，连入触发的检查至少间隔 60 秒。开启自动更新后，仅在未处于远程控制或活动连接时自动下载并安装。随时可在偏好设置或菜单栏修改。"
+            alert.informativeText = "QuietDesk 每天向官网获取签名更新策略，按当前渠道从 GitHub 获取对应版本。远控连入时也会检查，连入触发的检查至少间隔 60 秒。开启自动更新后，仅在未处于远程控制或活动连接时自动下载并安装。随时可在偏好设置或菜单栏修改。"
             alert.addButton(withTitle: "自动检查")
             alert.addButton(withTitle: "不检查")
             alert.addButton(withTitle: "开启自动更新")
@@ -311,7 +391,7 @@ final class UpdateController: ObservableObject {
         if canCheckOnSchedule && UpdateCheckPolicy.shouldAutomaticallyCheck(
             updaterEnabled: enabled, autoCheckPreference: autoCheckPreference,
             now: currentNow, launchedAt: launchedAt,
-            lastCheck: defaults.object(forKey: "lastUpdateCheck") as? Date,
+            lastCheck: lastCheckedAt,
             lastFailedCheck: lastFailedAutomaticCheckAt
         ) {
             check(manual: false, now: currentNow)
@@ -352,7 +432,7 @@ final class UpdateController: ObservableObject {
         if manifest != nil {
             evaluateAutomaticProgress(now: currentNow, context: context)
         } else if checkImmediatelyIfIdle, enabled, !busy, state != .ready, !isRemoteControlActive {
-            let lastCheck = defaults.object(forKey: "lastUpdateCheck") as? Date
+            let lastCheck = lastCheckedAt
             if lastCheck == nil || currentNow.timeIntervalSince(lastCheck!) >= UpdateCheckPolicy.failureRetryInterval {
                 check(manual: false, now: currentNow)
             }
@@ -386,17 +466,48 @@ final class UpdateController: ObservableObject {
                 }
             }
             do {
-                let data = try await self.loadFeed(feedURL, self.currentVersion)
-                try Task.checkCancellation()
-                if !manual {
-                    self.defaults.set(checkTime, forKey: "lastUpdateCheck")
-                    self.lastCheckedAt = checkTime
-                    self.lastFailedAutomaticCheckAt = nil
-                    self.defaults.removeObject(forKey: "lastFailedUpdateCheck")
+                let target: RolloutTarget?
+                let url: URL
+                if self.usesLoopbackFixture {
+                    target = nil
+                    url = feedURL
+                } else {
+                    target = try await self.resolveTarget(self.channel)
+                    try Task.checkCancellation()
+                    guard let target else {
+                        self.clearOffer()
+                        self.state = .upToDate
+                        self.message = "当前渠道暂无可用更新。"
+                        if !manual { self.recordAutomaticCheck(checkTime) }
+                        DiagnosticLog.shared.record(.updateCheck, state: .succeeded)
+                        return
+                    }
+                    url = target.manifestURL
+                    guard url.absoluteString == "https://github.com/\(self.repository)/releases/download/v\(target.version)/QuietDesk-update.json" else {
+                        throw UpdateManifestError.unsafeURL
+                    }
                 }
+                let data = try await self.loadFeed(url, self.currentVersion)
+                try Task.checkCancellation()
+                try target?.validate(data)
                 let result = try UpdateManifestVerifier.verify(data, publicKeys: self.publicKeys,
-                    bundleIdentifier: self.bundleIdentifier, allowLoopbackForTesting: self.bundleIdentifier != "local.quietdesk.app",
+                    bundleIdentifier: self.bundleIdentifier, allowLoopbackForTesting: self.usesLoopbackFixture,
                     repository: self.repository)
+                if let target {
+                    let root = "https://github.com/\(self.repository)/releases"
+                    let notes = "\(root)/tag/v\(target.version)"
+                    switch result {
+                    case .requiresManualUpdate(_, let url):
+                        guard url.absoluteString == notes else { throw UpdateManifestError.unsafeURL }
+                    case .supported(let update):
+                        let archive = "\(root)/download/v\(target.version)/QuietDesk-\(target.version)-macOS-universal.zip"
+                        guard update.version == target.version, update.build == target.build,
+                              update.releaseNotesURL.absoluteString == notes, update.archive.url.absoluteString == archive
+                        else { throw UpdateManifestError.unsafeURL }
+                    }
+                }
+                self.offeredTarget = target
+                if !manual { self.recordAutomaticCheck(checkTime) }
                 switch result {
                 case .requiresManualUpdate(_, let url):
                     self.manifest = nil; self.manualReleaseURL = url; self.needsManualInstall = true
@@ -412,7 +523,7 @@ final class UpdateController: ObservableObject {
                     }
                     self.needsManualInstall = false; self.manualReleaseURL = nil; self.requiredSystemVersion = nil
                     if assessment != .inconsistentBuild && !UpdateCheckPolicy.shouldOffer(version: update.version,
-                        skippedVersion: self.defaults.string(forKey: "skippedUpdateVersion"), manual: manual) {
+                        skippedVersion: self.defaults.string(forKey: self.channel.key("skippedUpdateVersion")), manual: manual) {
                         self.manifest = nil; self.state = .idle; self.message = ""
                         DiagnosticLog.shared.record(.updateCheck, state: .succeeded)
                         return
@@ -435,14 +546,15 @@ final class UpdateController: ObservableObject {
                 }
                 DiagnosticLog.shared.record(.updateCheck, state: .succeeded)
             } catch {
+                guard !Task.isCancelled, self.operationID == id else { return }
+                self.clearOffer()
                 if !manual {
                     self.lastFailedAutomaticCheckAt = checkTime
-                    self.defaults.set(checkTime, forKey: "lastFailedUpdateCheck")
+                    self.defaults.set(checkTime, forKey: self.channel.key("lastFailedUpdateCheck"))
                 }
-                guard !Task.isCancelled else { return }
                 self.state = .failed
                 self.message = (error as? UpdateFeedError)?.localizedDescription
-                    ?? ((error as NSError).domain == NSURLErrorDomain ? "无法连接更新服务器，请检查网络后重试。" : "更新信息校验失败，请稍后重试或在 GitHub 手动下载。")
+                    ?? ((error as NSError).domain == NSURLErrorDomain ? "无法连接更新服务器，请检查网络后重试。" : "更新策略或清单校验失败，已暂停本次更新。请稍后重试。")
                 DiagnosticLog.shared.record(.updateCheck, state: .failed, error: error)
             }
         }
@@ -496,7 +608,7 @@ final class UpdateController: ObservableObject {
     func dismissBanner() { bannerDismissed = true }
     func skip() {
         guard !busy, prepared == nil, let update = manifest else { return }
-        defaults.set(update.version, forKey: "skippedUpdateVersion")
+        defaults.set(update.version, forKey: channel.key("skippedUpdateVersion"))
         deferredAutoInstallVersion = nil
         pendingImmediateInstallVersion = nil
         clearPendingHostDisconnectInstall()
@@ -505,7 +617,24 @@ final class UpdateController: ObservableObject {
         panel?.close(); bannerDismissed = true
     }
     func openRelease() {
-        if let url = manualReleaseURL ?? manifest?.releaseNotesURL { NSWorkspace.shared.open(url) }
+        guard let url = manualReleaseURL ?? manifest?.releaseNotesURL else { return }
+        showAfterRecheck { NSWorkspace.shared.open(url) }
+    }
+
+    private func showAfterRecheck(_ show: @escaping @MainActor () -> Void) {
+        guard !busy else { return }
+        let id = UUID()
+        operationID = id
+        operation = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.operationID == id { self.operation = nil } }
+            do {
+                try await self.checkSelection()
+                show()
+            } catch {
+                if !Task.isCancelled, self.operationID == id { self.invalidateSelection() }
+            }
+        }
     }
 
     func downloadAndInstall() {
@@ -567,6 +696,7 @@ final class UpdateController: ObservableObject {
                 }
             }
             do {
+                try await self.checkSelection()
                 let staged = try await self.installer.downloadAndStage(expectation: expected, progress: { [weak self] received, total in
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.operationID == id, self.state == .downloading else { return }
@@ -578,6 +708,8 @@ final class UpdateController: ObservableObject {
                         self.state = .verifying; self.message = "正在校验并暂存更新…"
                     }
                 }, onFallbackToFull: { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    try await self.checkSelection()
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.operationID == id, self.state == .downloading || self.state == .verifying else { return }
                         self.usingFullFallback = true
@@ -614,6 +746,7 @@ final class UpdateController: ObservableObject {
                 guard !Task.isCancelled, self.operationID == id else { return }
                 self.pendingImmediateInstallVersion = nil
                 self.clearPendingHostDisconnectInstall()
+                if error is UpdateFeedError { self.invalidateSelection(); return }
                 self.state = .failed
                 if automatic, (error as NSError).domain == NSURLErrorDomain {
                     self.autoDownloadFailures += 1
@@ -689,6 +822,15 @@ final class UpdateController: ObservableObject {
             guard let self else { return }
             defer { if self.operationID == id { self.operation = nil } }
             do {
+                try await self.checkSelection()
+                // A host session can change while the policy request is in flight.
+                if (allowHostDisconnect && !self.hasOriginalHostConfirmation(confirmedConnectionID))
+                    || (!allowHostDisconnect && self.installBlocked)
+                    || (automatic && self.currentAutoInstallDecision(now: now ?? self.clock()) != .proceed) {
+                    self.state = .ready
+                    self.message = allowHostDisconnect ? confirmationExpired : "当前会话状态已变化，安装已暂停。"
+                    return
+                }
                 try await self.installer.launchInstaller(for: prepared, options: launchOptions)
                 guard !Task.isCancelled, self.operationID == id else {
                     self.installer.abortPendingInstallation()
@@ -727,6 +869,7 @@ final class UpdateController: ObservableObject {
                 self.terminateApplication()
             } catch {
                 guard !Task.isCancelled, self.operationID == id else { return }
+                if error is UpdateFeedError { self.invalidateSelection(); return }
                 self.state = .ready; self.needsManualInstall = true
                 self.message = (error as? UpdateInstaller.Failure)?.localizedDescription ?? "无法启动安装进程，请手动安装。"
                 DiagnosticLog.shared.record(.updateInstall, state: .failed, error: error)
@@ -735,7 +878,8 @@ final class UpdateController: ObservableObject {
     }
 
     func revealPreparedApplication() {
-        if let prepared { NSWorkspace.shared.activateFileViewerSelecting([prepared.applicationURL]) }
+        guard let prepared else { return }
+        showAfterRecheck { NSWorkspace.shared.activateFileViewerSelecting([prepared.applicationURL]) }
     }
 
     func cancel() {
@@ -866,7 +1010,7 @@ final class UpdateController: ObservableObject {
     private var hasOfferForRemoteHost: Bool {
         guard state == .available || state == .ready, let update = manifest, requiredSystemVersion == nil else { return false }
         return UpdateCheckPolicy.shouldOffer(version: update.version,
-            skippedVersion: defaults.string(forKey: "skippedUpdateVersion"), manual: false)
+            skippedVersion: defaults.string(forKey: channel.key("skippedUpdateVersion")), manual: false)
     }
 
     private func presentForRemoteHostSession(_ id: UUID) {
@@ -920,10 +1064,16 @@ final class UpdateController: ObservableObject {
     }
 }
 
+private extension UpdateChannel {
+    func key(_ name: String) -> String { self == .stable ? name : name + ".beta" }
+}
+
 enum UpdateFeedError: LocalizedError {
+    case policyChanged
     case noManifest, invalidResponse, oversized, insecureRedirect, inconsistentBuild
     var errorDescription: String? {
         switch self {
+        case .policyChanged: return "更新已暂停、版本已变更或策略无法验证，请重新检查。"
         case .noManifest: return "暂无更新信息，请稍后重试。"
         case .inconsistentBuild: return "更新版本与构建号不一致，请稍后重试。"
         default: return "更新信息无效或未通过校验，请稍后重试。"
@@ -937,7 +1087,7 @@ private final class UpdateFeedLoader: NSObject, URLSessionTaskDelegate, @uncheck
     static func fetch(_ url: URL, _ version: String) async throws -> Data {
         let policy = UpdateFeedLoader(allowsLoopback: url.scheme == "http")
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieStorage = nil; configuration.urlCache = nil; configuration.httpShouldSetCookies = false
+        configuration.urlCredentialStorage = nil; configuration.httpCookieStorage = nil; configuration.urlCache = nil; configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 15; configuration.timeoutIntervalForResource = 15
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }

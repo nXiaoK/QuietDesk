@@ -4,7 +4,7 @@ The schema never describes UI widgets, callbacks, or executable commands.
 """
 
 enums = {
-    "UpdateStep": "check cancel openRelease skip later reveal download install apply",
+    "UpdateStep": "check cancel openRelease skip later reveal download install apply useStable useBeta",
     "Effect": "mute curtain dim lock",
     "KeyPolicy": "inherit forward local",
     "DialKind": "address invitation deviceId",
@@ -105,7 +105,7 @@ records = {
     """,
     "AutoUpdate": "check:bool install:bool",
     "UpdateRequest": "target:str step:UpdateStep",
-    "UpdateState": "target:str version:str? details:str connected:bool steps:UpdateStep[] primary:str? restarts:bool automatic:AutoUpdate",
+    "UpdateState": "target:str version:str? details:str connected:bool steps:UpdateStep[] primary:str? restarts:bool automatic:AutoUpdate channel:str?",
     "Nearby": "id:str name:str endpoint:str? saved:str?",
     "LanState": "items:Nearby[] adapters:OptionName[] selected:str? busy:bool status:str? resolved:str? version:str?",
     "Launcher": """

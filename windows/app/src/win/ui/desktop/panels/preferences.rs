@@ -1,6 +1,7 @@
 use super::*;
 use crate::shortcuts::{ShortcutChord, ShortcutSettings, key_name_for_vk};
 use crate::win::update::UpdaterState;
+use quietdesk_core::update::rollout::Channel as UpdateChannel;
 use rpc::UpdateStep;
 
 fn binding(index: usize, chord: &ShortcutChord) -> rpc::Binding {
@@ -100,7 +101,7 @@ impl Panels {
     pub(super) fn updates(main: &Main) -> rpc::UpdateState {
         let updater = &main.updater;
         let connected = main.host_activity.connected();
-        let target = format!("{:?}:{}:{connected}", updater.state, updater.manifest.as_ref().map_or(0, |m| m.build));
+        let target = format!("{}:{:?}:{}:{connected}", updater.config.channel.name(), updater.state, updater.manifest.as_ref().map_or(0, |m| m.build));
         let mut steps = Vec::new();
         let mut details = updater.status_text.clone();
         let primary = (updater.state != UpdaterState::Installing).then(|| {
@@ -115,7 +116,11 @@ impl Panels {
                 steps.push(UpdateStep::Skip);
             }
         }
+        if !updater.busy() && updater.config.enabled() {
+            steps.push(if updater.config.channel == UpdateChannel::Stable { UpdateStep::UseBeta } else { UpdateStep::UseStable });
+        }
         rpc::UpdateState {
+            channel: Some(updater.config.channel.name().into()),
             target,
             version: updater.manifest.as_ref().map(|manifest| manifest.version.clone()),
             details,
@@ -145,6 +150,16 @@ impl Panels {
                 }
                 match input.step {
                     UpdateStep::Apply => main.run_update_action(),
+                    UpdateStep::UseBeta | UpdateStep::UseStable => {
+                        let mut next = main.settings.clone();
+                        next.update_channel = if input.step == UpdateStep::UseBeta { UpdateChannel::Beta } else { UpdateChannel::Stable };
+                        next.last_update_check = None;
+                        next.last_failed_update_check = None;
+                        next.save().map_err(|_| "failed")?;
+                        main.settings = next;
+                        main.updater.set_channel(main.settings.update_channel);
+                        main.updater.start_check(main.window, WM_UPDATE_EVENT, true);
+                    }
                     UpdateStep::OpenRelease => {
                         let release = main.updater.manifest.as_ref().ok_or("stale")?;
                         crate::win::update::open_verified_release_url(&release.release_notes_url).map_err(Failure::reason)?;

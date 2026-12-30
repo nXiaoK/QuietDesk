@@ -139,7 +139,7 @@ python3 scripts/check-update-tool.py \
 
 ## 检查入口
 
-推送和拉取请求只运行检查。main 也会执行[跨平台 CI](../.github/workflows/ci.yml)。账号模块使用本地测试服务和共享协议向量。
+推送、标签和拉取请求均不自动启动 Actions。日常在本地运行下表的检查。需要远端复验时，在 Actions 中手动运行[契约检查](../.github/workflows/checks.yml)或[跨平台 CI](../.github/workflows/ci.yml)。两个自托管选项默认关闭，仓库所有者在受保护的 main 上可按在线情况分别选择 Mac 和 Linux。Mac 依次执行 Apple 检查和 Windows 交叉构建，Linux 负责桌面界面测试。不要批准来源不明的工作流使用自托管设备。跨任务传递的临时附件保留 1 天。账号模块使用本地测试服务和共享协议向量。
 
 完整 Mac 回归运行 `./scripts/run-all-checks.sh`。在专用环境中运行，使用临时数据、独立预览标识、命名测试剪贴板和合成输入。不能授予真实权限时保留受限记录。补充检查覆盖下表。
 

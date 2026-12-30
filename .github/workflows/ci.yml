@@ -1,8 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       use_self_hosted_macos:
@@ -110,6 +108,7 @@ jobs:
       - name: Upload Windows portable packages for installer build
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Windows-CI
           path: |
             outputs/windows/QuietDesk-*-Windows-x64.zip

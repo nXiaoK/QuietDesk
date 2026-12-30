@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -62,6 +63,26 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 candidate.match_release(release, record, "index", True)
 
+    def test_manual_dispatch_only(self):
+        root = Path(__file__).resolve().parents[2] / ".github/workflows"
+        files = [p for p in root.iterdir() if p.suffix in {".yml", ".yaml"}]
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(path=path.name):
+                source = path.read_text()
+                header = re.findall(r"(?ms)^on:\n(.*?)(?=^\S)", source)
+                self.assertEqual(len(header), 1)
+                events = {line.strip() for line in header[0].splitlines()
+                          if line.startswith("  ") and not line.startswith("   ") and line.strip()}
+                self.assertTrue(events)
+                self.assertLessEqual(events, {"workflow_call:", "workflow_dispatch:"})
+                for upload in source.split("uses: actions/upload-artifact@")[1:]:
+                    self.assertRegex(upload, r"^[^\n]*\n +with:\n(?: +[^\n]+\n)*? +retention-days: 1\n")
+                if path.name != "select-macos-runners.yml":
+                    self.assertIn("workflow_dispatch:", events)
+        ci = (root / "ci.yml").read_text()
+        self.assertIn("!cancelled() && needs.windows-cross.result == 'success'", ci)
+
     def test_workflow_gates(self):
         workflows = ROOT / ".github/workflows"
         release = (workflows / "release.yml").read_text()
@@ -81,7 +102,7 @@ class CandidateTests(unittest.TestCase):
             self.assertIn(f"needs.{job}.result == 'success'", release)
         for workflow in workflows.glob("*.yml"):
             source = workflow.read_text()
-            if "push:" in source or "pull_request" in source:
+            if workflow.name not in {"release.yml", "promote.yml"}:
                 self.assertNotIn("contents: write", source)
                 self.assertNotIn("packages: write", source)
                 self.assertNotIn("gh release create", source)

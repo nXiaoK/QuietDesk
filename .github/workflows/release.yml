@@ -142,6 +142,7 @@ jobs:
         if: needs.release-version.outputs.relay == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Relay-Packages-${{ needs.release-version.outputs.version }}
           path: |
             outputs/relay/QuietDesk-Relay-${{ needs.release-version.outputs.version }}-*.tar.gz
@@ -239,6 +240,7 @@ jobs:
       - name: Upload Windows portable packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Windows-Portable-${{ needs.release-version.outputs.version }}
           path: |
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
@@ -324,6 +326,7 @@ jobs:
       - name: Upload verified Windows packages and installers
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Windows-Packages-${{ needs.release-version.outputs.version }}
           path: |
             outputs/windows/QuietDesk-${{ needs.release-version.outputs.version }}-Windows-x64.zip
@@ -364,6 +367,7 @@ jobs:
       - name: Upload iOS package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-iOS-Packages-${{ needs.release-version.outputs.version }}
           path: |
             outputs/ios/QuietDesk-${{ needs.release-version.outputs.version }}-iOS-unsigned.ipa
@@ -448,6 +452,7 @@ jobs:
       - name: Upload Android packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Android-Packages-${{ needs.release-version.outputs.version }}
           path: |
             outputs/android/QuietDesk-${{ needs.release-version.outputs.version }}-Android-arm64-v8a.apk
@@ -529,6 +534,7 @@ jobs:
       - name: Upload macOS packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-macOS-Packages-${{ needs.release-version.outputs.version }}
           path: |
             dist/QuietDesk-${{ needs.release-version.outputs.version }}-macOS-universal.dmg
@@ -585,6 +591,7 @@ jobs:
       - name: Upload Linux desktop client package
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
+          retention-days: 1
           name: QuietDesk-Linux-Client-${{ needs.release-version.outputs.version }}-${{ matrix.architecture }}
           path: |
             outputs/linux-client/quietdesk-client_${{ needs.release-version.outputs.version }}-${{ needs.release-version.outputs.build }}_${{ matrix.architecture }}.deb

@@ -13,8 +13,18 @@ from version import ROOT, parse_version
 release = runpy.run_path(str(ROOT / "scripts/release-changes.py"))
 
 
+def rollout_version(version):
+    parts = parse_version(version)
+    if max(parts) > 2_147_483_647:
+        raise ValueError("Policy version component out of range")
+    return parts
+
+
 def validate_full_rollout(policy, platform, target_version, build, manifest_digest, now):
-    if not isinstance(policy, dict):
+    required = {"schema", "sequence", "platform", "channel", "issuedAt", "expiresAt",
+                "percent", "blocked", "paused", "candidate"}
+    target_fields = {"version", "build", "manifestSHA256"}
+    if not isinstance(policy, dict) or set(policy) - {"fallback"} != required:
         raise ValueError("Invalid policy")
     for field in ("schema", "sequence", "issuedAt", "expiresAt", "percent"):
         if type(policy.get(field)) is not int:
@@ -26,18 +36,19 @@ def validate_full_rollout(policy, platform, target_version, build, manifest_dige
             or policy["expiresAt"] - policy["issuedAt"] > 31 * 86400
             or policy["percent"] != 100 or policy.get("paused") is not False
             or not isinstance(blocked, list) or len(blocked) > 64 or target_version in blocked
-            or not isinstance(candidate, dict) or candidate.get("version") != target_version
+            or not isinstance(candidate, dict) or set(candidate) != target_fields or candidate["version"] != target_version
             or type(candidate.get("build")) is not int or candidate["build"] != build
             or not 1 <= build <= 2_147_483_647 or not re.fullmatch("sha256:[0-9a-f]{64}", manifest_digest)
             or candidate.get("manifestSHA256") != manifest_digest[7:]):
         raise ValueError(f"{platform} has no active 100% stable authorization for these assets")
     for version in [*blocked, target_version]:
-        parse_version(version)
+        rollout_version(version)
     other = policy.get("fallback")
-    if other is not None and (not isinstance(other, dict)
-            or parse_version(other.get("version")) >= parse_version(target_version)
+    if "fallback" in policy and (not isinstance(other, dict) or set(other) != target_fields
+            or rollout_version(other["version"]) >= rollout_version(target_version)
             or type(other.get("build")) is not int or not 0 < other["build"] < build
-            or not re.fullmatch("[0-9a-f]{64}", other.get("manifestSHA256", ""))):
+            or not isinstance(other["manifestSHA256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", other["manifestSHA256"])):
         raise ValueError("Invalid fallback")
 
 

@@ -433,6 +433,8 @@ def verify_signature(platform: str, path: Path, config_path: Path):
     envelope = json.loads(raw)
     if not isinstance(envelope, dict) or type(envelope.get("format")) is not int or envelope["format"] != 1:
         raise ValueError("Unexpected manifest format")
+    if platform == "policy" and set(envelope) != {"format", "keyID", "payload", "signature"}:
+        raise ValueError("Unexpected policy envelope fields")
     key_id = envelope.get("keyID")
     config = json.loads(config_path.read_text(encoding="utf-8"))
     keys = [item["key"] for item in config["publicKeys"] if item["id"] == key_id]

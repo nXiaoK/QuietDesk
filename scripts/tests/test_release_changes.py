@@ -371,6 +371,25 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
             rc.render_release_notes("0.8.7", "v0.8.7", REPOSITORY, list(rc.ALL_TARGETS - {"linux"}),
                                     previous_tag="v0.8.5", releases_json_path=path)
 
+    def test_full_rollout_rejects_out_of_range_versions_and_unknown_fields(self):
+        import runpy
+        validate = runpy.run_path(str(ROOT / "scripts/check-rollout.py"))["validate_full_rollout"]
+        target = dict(version="0.8.5", build=273, manifestSHA256="f" * 64)
+        fallback = dict(target, version="0.7.1", build=272)
+        policy = dict(schema=1, channel="stable", platform="android", candidate=target, fallback=fallback,
+                      paused=False, percent=100, blocked=[], sequence=7, issuedAt=10, expiresAt=100)
+
+        def check(**overrides):
+            value = {**policy, **overrides}
+            validate(value, "android", value["candidate"]["version"], 273, "sha256:" + "f"*64, 90)
+
+        check(blocked=["2147483647.0.0"])
+        for change in [dict(blocked=["0.2147483648.1"]), dict(candidate=dict(target, version="2147483648.0.0")),
+                       dict(fallback=dict(fallback, version="0.7.2147483648")), dict(preview=True),
+                       dict(candidate=dict(target, url="other")), dict(fallback=dict(fallback, extra=0))]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(**change)
+
     def test_offline_transition_and_full_release_require_every_platform(self):
         import candidate
         import runpy
@@ -428,6 +447,11 @@ class ManifestValidationAndNotesTests(unittest.TestCase):
                 issue("android", **change)
                 with self.assertRaises(ValueError):
                     review()
+        issue("android")
+        android = policies / "android.json"
+        android.write_text(json.dumps(dict(json.loads(android.read_bytes()), unexpected=True)))
+        with self.assertRaises(ValueError):
+            review()
         issue("android")
         first["prerelease"] = False
         for f in folder.iterdir():

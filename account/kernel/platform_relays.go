@@ -162,6 +162,16 @@ func (k *Kernel) watchPlatformRelays(active session) {
 			raw.PlatformRelays, err = nil, nil
 		}
 		if err != nil {
+			// A proxy may deny the list without returning a service error body.
+			// Never clear a newer inventory or discard it on a transient outage.
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
+				k.mu.Lock()
+				if k.sessionCurrentLocked(active) && k.relayRefreshEpoch == epoch {
+					k.platformRelays = nil
+					k.refreshLocked()
+				}
+				k.mu.Unlock()
+			}
 			k.handleSessionError(active, err)
 			if active.ctx.Err() != nil {
 				return

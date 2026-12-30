@@ -13,6 +13,39 @@ import (
 	"quietdesk/account/wire"
 )
 
+func TestDeniedPlatformInventoryRefresh(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			pair := newIDPair(t)
+			k := pair.host
+			idFixtureHTTP(t, k, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != wire.APIPrefix+"/lines" {
+					t.Errorf("unexpected refresh: %s", r.URL.Path)
+				}
+				http.Error(w, "gateway", status)
+			})
+			k.mu.Lock()
+			k.state.Info.Features.PlatformRelayList = true
+			k.platformRelays = []wire.PlatformRelayNode{{ID: "rfixture"}}
+			k.refreshLocked()
+			active := k.sessionLocked(t.Context())
+			active.platformRelayWake = make(chan struct{}, 1)
+			active.platformRelayWake <- struct{}{}
+			k.mu.Unlock()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				k.watchPlatformRelays(active)
+			}()
+			t.Cleanup(func() { <-done })
+			waitFor(t, func() bool { return pair.f.clock.waiting(time.Second) })
+			if kept := len(k.Snapshot().PlatformRelays) != 0; kept != (status == http.StatusServiceUnavailable) {
+				t.Fatalf("platform list retained=%v on status %d", kept, status)
+			}
+		})
+	}
+}
+
 func TestPlatformRelayParsingBounds(t *testing.T) {
 	list := []any{map[string]any{"id": "ra", "name": "A", "state": 2}, wire.PlatformRelayNode{ID: "rb", Name: "B", State: "ok", Region: "\n"}, wire.PlatformRelayNode{ID: "rc", Name: "C", State: strings.Repeat("x", 33)}}
 	for i := range 40 {

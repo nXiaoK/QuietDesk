@@ -358,6 +358,11 @@ def check(tool, work):
             "--out", and_manifest,
             secret=known_secrets[0],
         )
+        for value in ("bad", "", " 29", "+29", "029", "20", "100"):
+            run("sign-android", "--config", win_config, "--version", "0.8.0", "--build", "31",
+                "--tag", "v0.8.0", "--repository", "nXiaoK/QuietDesk", "--arm64-apk", and_arm64,
+                "--universal-apk", and_uni, "--min-sdk", value, "--out", fixture / "invalid-sdk.json",
+                secret=known_secrets[0], succeeds=False)
         and_verify = (
             "verify-android",
             "--config", win_config,

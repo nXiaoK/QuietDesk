@@ -546,7 +546,10 @@ private func signAndroid(_ options: [String: String]) throws {
     guard let build = Int(buildString), build > 0, String(build) == buildString else {
         throw ToolError.invalid("构建号无效")
     }
-    let minSdk = Int(options["--min-sdk"] ?? "29") ?? 29
+    let minimum = options["--min-sdk"] ?? "29"
+    guard let minSdk = Int(minimum), String(minSdk) == minimum else {
+        throw ToolError.invalid("--min-sdk 无效")
+    }
     let revision = options["--revision"] ?? ""
     let tag = try required("--tag", in: options)
     let repository = try required("--repository", in: options)

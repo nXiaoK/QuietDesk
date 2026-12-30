@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      use_self_hosted:
+        description: Queue Apple and Windows cross-builds on the CI Mac and desktop tests on CI Linux
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,7 +18,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Only the owner can request the dedicated runners for a protected main build.
+  # Job labels are fixed here. Dispatchers cannot supply arbitrary runs-on values.
+  manual-runners:
+    if: inputs.use_self_hosted
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Verify the dispatch and repository
+        env:
+          TRUSTED: >-
+            ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1517643881'
+                && github.repository == 'nXiaoK/QuietDesk' && github.ref == 'refs/heads/main'
+                && github.ref_protected && github.actor == github.repository_owner
+                && github.triggering_actor == github.repository_owner }}
+        run: test "$TRUSTED" = true
+
   select-macos:
+    if: ${{ !inputs.use_self_hosted }}
     uses: ./.github/workflows/select-macos-runners.yml
     with:
       candidates: check:quietdesk-gui windows-cross
@@ -24,11 +47,14 @@ jobs:
     uses: ./.github/workflows/relay-docker.yml
 
   windows-cross:
-    needs: select-macos
-    if: ${{ !cancelled() }}
+    needs: [select-macos, manual-runners]
+    if: >-
+      ${{ !cancelled() && (!inputs.use_self_hosted ||
+          (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
     # Split the two hosted jobs across pools. A rerun tries the other architecture.
     runs-on: >-
-      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross
+      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac"]'))
+          || fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross
           || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
     # Cold hosted builds compile both Windows architectures after Clippy and interop.
     timeout-minutes: 90
@@ -36,6 +62,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Locate the local Rust toolchain
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - name: Select latest stable Xcode
         if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
@@ -193,7 +223,13 @@ jobs:
           bash scripts/run-linux-workspace-checks.sh "$RUNNER_TEMP/quietdesk-client/usr/bin/quietdesk"
 
   desktop-ui:
-    runs-on: ubuntu-24.04
+    needs: manual-runners
+    if: >-
+      ${{ !cancelled() && (!inputs.use_self_hosted ||
+          (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
+    runs-on: >-
+      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","Linux","X64","quietdesk-ci-linux"]'))
+          || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -210,10 +246,13 @@ jobs:
           npm test -- --maxWorkers=2 --testTimeout=15000
 
   check:
-    needs: select-macos
-    if: ${{ !cancelled() }}
+    needs: [select-macos, manual-runners]
+    if: >-
+      ${{ !cancelled() && (!inputs.use_self_hosted ||
+          (needs.manual-runners.result == 'success' && github.triggering_actor == github.repository_owner)) }}
     runs-on: >-
-      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check
+      ${{ (inputs.use_self_hosted && fromJSON('["self-hosted","macOS","ARM64","quietdesk-ci-mac","quietdesk-gui"]'))
+          || fromJSON(needs.select-macos.outputs.routes || '{}').check
           || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
     # The full native suite runs before the iOS simulator and Universal builds.
     timeout-minutes: 90
@@ -221,11 +260,21 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Locate the local Rust toolchain
+        if: runner.environment == 'self-hosted'
+        run: |
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
       - name: Select latest stable Xcode
         if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: latest-stable
+      - name: Verify the Mac GUI session
+        if: runner.environment == 'self-hosted'
+        run: |
+          test "$(stat -f %u /dev/console)" = "$(id -u)"
+          launchctl print "gui/$(id -u)" >/dev/null
+          xcrun --sdk iphonesimulator --show-sdk-version
       - name: Show Apple build toolchain
         run: |
           xcodebuild -version

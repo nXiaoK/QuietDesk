@@ -1,6 +1,7 @@
 package local.quietdesk.mobile.update;
 
 import android.content.SharedPreferences;
+import java.io.IOException;
 import java.net.CookieHandler;
 import java.net.URL;
 import java.security.SecureRandom;
@@ -45,17 +46,28 @@ final class AndroidRollout {
         return new SecurityException(MobileStrings.get(R.string.updater_policy_changed));
     }
 
-    // Do not share cookies, follow redirects or send identifiers to the policy service.
-    private static String fetch(String channel) {
+    // Do not alter the process-wide cookie handler. Refuse to share it with the
+    // policy service, GitHub or any redirect target.
+    static HttpsURLConnection openAnonymous(URL url) throws IOException {
         if (CookieHandler.getDefault() != null) return null;
+        HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(12_000);
+        conn.setReadTimeout(25_000);
+        conn.setUseCaches(false);
+        if (CookieHandler.getDefault() != null) {
+            conn.disconnect();
+            return null;
+        }
+        return conn;
+    }
+
+    private static String fetch(String channel) {
         try {
             URL url = new URL("https://desk.xiaok.eu.org/api/v1/updates/" + channel + "/android.json");
-            HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
+            HttpsURLConnection conn = openAnonymous(url);
+            if (conn == null) return null;
             try {
-                conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(12_000);
-                conn.setReadTimeout(25_000);
-                conn.setUseCaches(false);
                 if (conn.getResponseCode() != 200) return null;
                 return Base64.getEncoder().encodeToString(AndroidUpdater.readEnvelope(conn));
             } finally {

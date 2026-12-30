@@ -514,11 +514,8 @@ public final class AndroidUpdater {
             if (!allowedHost) {
                 throw new SecurityException(MobileStrings.get(R.string.updater_rejected_host, host));
             }
-            HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
-            conn.setInstanceFollowRedirects(false);
-            conn.setConnectTimeout(12_000);
-            conn.setReadTimeout(25_000);
-            conn.setUseCaches(false);
+            HttpsURLConnection conn = AndroidRollout.openAnonymous(url);
+            if (conn == null) throw new SecurityException(MobileStrings.get(R.string.updater_policy_unavailable));
             int code = conn.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = conn.getHeaderField("Location");

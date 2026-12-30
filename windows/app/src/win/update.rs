@@ -1212,6 +1212,9 @@ impl WindowUpdater {
     }
 
     pub fn set_channel(&mut self, channel: Channel) {
+        if self.installation_handed_off {
+            return;
+        }
         self.cancel();
         self.config.channel = channel;
         self.config.selected = None;
@@ -2033,6 +2036,19 @@ mod tests {
         assert!(!policy::should_offer("0.8.7", restored.skipped_version(Channel::Beta), false));
         assert!(policy::should_offer("0.8.7", restored.skipped_version(Channel::Beta), true));
         assert_eq!(restored.skipped_version(Channel::Stable), Some("0.8.6"));
+    }
+
+    #[test]
+    fn channel_changes_cannot_reset_an_install_already_handed_off() {
+        let mut updater = WindowUpdater::new();
+        updater.installation_handed_off = true;
+        updater.state = UpdaterState::Installing;
+        updater.config.selected = Some(Target { version: "0.8.5".into(), build: 273, manifest_sha256: "a".repeat(64) });
+        updater.set_channel(Channel::Beta);
+        assert_eq!(updater.config.channel, Channel::Stable);
+        assert!(updater.config.selected.is_some());
+        assert_eq!(updater.state, UpdaterState::Installing);
+        assert!(updater.busy());
     }
 
     #[test]

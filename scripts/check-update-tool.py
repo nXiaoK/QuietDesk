@@ -179,6 +179,13 @@ def check(tool, work):
                 raise AssertionError(f"Unexpected exit status for {arguments[0]}: {output}")
             return result.stdout
 
+        def sign_with_build(*arguments):
+            position = arguments.index("--build") + 1
+            for number, accepted in [("2147483648", False), ("2147483647", True), ("31", True)]:
+                args = list(arguments)
+                args[position] = number
+                run(*args, secret=known_secrets[0], succeeds=accepted)
+
         public_keys = []
         for name in ("signing", "wrong"):
             path = keys / name
@@ -215,8 +222,10 @@ def check(tool, work):
         notes = fixture / "notes.txt"
         notes.write_text("说" * 4_100)
         manifest = fixture / "QuietDesk-update.json"
-        run("sign", "--app", app, "--archive", archive, "--tag", "v0.8.0", "--repository", "nXiaoK/QuietDesk",
-            "--notes-file", notes, "--out", manifest, secret=known_secrets[0])
+        for version, accepted in [("2147483648", False), ("2147483647", True), ("31", True)]:
+            plist.write_bytes(plistlib.dumps(dict(metadata, CFBundleVersion=version)))
+            run("sign", "--app", app, "--archive", archive, "--tag", "v0.8.0", "--repository", "nXiaoK/QuietDesk",
+                "--notes-file", notes, "--out", manifest, secret=known_secrets[0], succeeds=accepted)
         verify_arguments = ("verify", "--app", app, "--archive", archive, "--manifest", manifest)
         run(*verify_arguments)
         # This is a validly signed preview bundle. It must never authorize a production update.
@@ -263,7 +272,7 @@ def check(tool, work):
         arm64_zip.write_bytes(b"Synthetic Windows arm64 portable zip\n")
         arm64_setup.write_bytes(b"Synthetic Windows arm64 setup exe\n")
         win_manifest = fixture / "QuietDesk-windows-update.json"
-        run(
+        sign_with_build(
             "sign-windows",
             "--config", win_config,
             "--version", "0.8.0",
@@ -277,7 +286,6 @@ def check(tool, work):
             "--arm64-installer", arm64_setup,
             "--notes-file", notes,
             "--out", win_manifest,
-            secret=known_secrets[0],
         )
         win_verify = (
             "verify-windows",
@@ -314,7 +322,7 @@ def check(tool, work):
         ios_ipa = fixture / "QuietDesk-0.8.0-iOS-unsigned.ipa"
         ios_ipa.write_bytes(b"PK\x03\x04Synthetic iOS unsigned IPA\n")
         ios_manifest = fixture / "QuietDesk-ios-update.json"
-        run(
+        sign_with_build(
             "sign-ios",
             "--config", win_config,
             "--version", "0.8.0",
@@ -325,7 +333,6 @@ def check(tool, work):
             "--ipa", ios_ipa,
             "--notes-file", notes,
             "--out", ios_manifest,
-            secret=known_secrets[0],
         )
         ios_verify = (
             "verify-ios",
@@ -344,7 +351,7 @@ def check(tool, work):
         and_arm64.write_bytes(b"PK\x03\x04Synthetic Android arm64 APK\n")
         and_uni.write_bytes(b"PK\x03\x04Synthetic Android universal APK\n")
         and_manifest = fixture / "QuietDesk-android-update.json"
-        run(
+        sign_with_build(
             "sign-android",
             "--config", win_config,
             "--version", "0.8.0",
@@ -356,7 +363,6 @@ def check(tool, work):
             "--universal-apk", and_uni,
             "--notes-file", notes,
             "--out", and_manifest,
-            secret=known_secrets[0],
         )
         for value in ("bad", "", " 29", "+29", "029", "20", "100"):
             run("sign-android", "--config", win_config, "--version", "0.8.0", "--build", "31",

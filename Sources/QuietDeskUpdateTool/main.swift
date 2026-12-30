@@ -8,6 +8,13 @@ private enum ToolError: Error, CustomStringConvertible {
     var description: String { switch self { case .invalid(let message): return message } }
 }
 
+private func buildNumber(_ raw: String) throws -> Int {
+    guard let build = Int32(raw), build > 0, String(build) == raw else {
+        throw ToolError.invalid("构建号无效")
+    }
+    return Int(build)
+}
+
 private struct AppMetadata {
     let bundleIdentifier: String
     let version: String
@@ -23,7 +30,6 @@ private struct AppMetadata {
               let identifier = value["CFBundleIdentifier"] as? String,
               let version = value["CFBundleShortVersionString"] as? String,
               let buildString = value["CFBundleVersion"] as? String,
-              let build = Int(buildString), build > 0, String(build) == buildString,
               let minimum = value["LSMinimumSystemVersion"] as? String,
               let rawKeys = value["QuietDeskUpdatePublicKeys"] as? [[String: Any]] else {
             throw ToolError.invalid("应用元数据或更新公钥表无效")
@@ -31,7 +37,7 @@ private struct AppMetadata {
         _ = try UpdateVersion(version)
         bundleIdentifier = identifier
         self.version = version
-        self.build = build
+        self.build = try buildNumber(buildString)
         minimumSystemVersion = minimum
         revision = value["QuietDeskBuildRevision"] as? String ?? ""
         publicKeys = try JSONDecoder().decode([UpdatePublicKey].self, from: JSONSerialization.data(withJSONObject: rawKeys))
@@ -335,10 +341,7 @@ private func signWindows(_ options: [String: String]) throws {
     let appId = options["--app-id"] ?? WindowsUpdateManifest.productionAppID
     let version = try required("--version", in: options)
     _ = try UpdateVersion(version)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0, String(build) == buildString else {
-        throw ToolError.invalid("构建号无效")
-    }
+    let build = try buildNumber(required("--build", in: options))
     let revision = options["--revision"] ?? ""
     let tag = try required("--tag", in: options)
     let repository = try required("--repository", in: options)
@@ -417,10 +420,7 @@ private func verifyWindows(_ options: [String: String]) throws {
     let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
     let appId = options["--app-id"] ?? WindowsUpdateManifest.productionAppID
     let version = try required("--version", in: options)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0, String(build) == buildString else {
-        throw ToolError.invalid("构建号无效")
-    }
+    let build = try buildNumber(required("--build", in: options))
     let expectedRevision = options["--revision"]
     let repository = options["--repository"] ?? config.repository ?? "nXiaoK/QuietDesk"
     let requireInstallers = try parseRequireInstallers(options)
@@ -469,10 +469,7 @@ private func signIOS(_ options: [String: String]) throws {
     let bundleID = options["--bundle-id"] ?? IOSUpdateManifest.productionBundleIdentifier
     let version = try required("--version", in: options)
     _ = try UpdateVersion(version)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0, String(build) == buildString else {
-        throw ToolError.invalid("构建号无效")
-    }
+    let build = try buildNumber(required("--build", in: options))
     let minIOS = options["--min-ios"] ?? "17.0"
     let revision = options["--revision"] ?? ""
     let tag = try required("--tag", in: options)
@@ -521,8 +518,7 @@ private func verifyIOS(_ options: [String: String]) throws {
     let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
     let bundleID = options["--bundle-id"] ?? IOSUpdateManifest.productionBundleIdentifier
     let version = try required("--version", in: options)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0 else { throw ToolError.invalid("构建号无效") }
+    let build = try buildNumber(required("--build", in: options))
     let repository = options["--repository"] ?? config.repository ?? "nXiaoK/QuietDesk"
     let data = try Data(contentsOf: URL(fileURLWithPath: try required("--manifest", in: options)))
     let result = try IOSUpdateManifestVerifier.verify(data, publicKeys: config.publicKeys, bundleIdentifier: bundleID, repository: repository)
@@ -542,10 +538,7 @@ private func signAndroid(_ options: [String: String]) throws {
     let pkg = options["--package"] ?? AndroidUpdateManifest.productionPackageName
     let version = try required("--version", in: options)
     _ = try UpdateVersion(version)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0, String(build) == buildString else {
-        throw ToolError.invalid("构建号无效")
-    }
+    let build = try buildNumber(required("--build", in: options))
     let minimum = options["--min-sdk"] ?? "29"
     guard let minSdk = Int(minimum), String(minSdk) == minimum else {
         throw ToolError.invalid("--min-sdk 无效")
@@ -606,8 +599,7 @@ private func verifyAndroid(_ options: [String: String]) throws {
     let config = try JSONDecoder().decode(FeedConfig.self, from: Data(contentsOf: configURL))
     let pkg = options["--package"] ?? AndroidUpdateManifest.productionPackageName
     let version = try required("--version", in: options)
-    let buildString = try required("--build", in: options)
-    guard let build = Int(buildString), build > 0 else { throw ToolError.invalid("构建号无效") }
+    let build = try buildNumber(required("--build", in: options))
     let repository = options["--repository"] ?? config.repository ?? "nXiaoK/QuietDesk"
     let data = try Data(contentsOf: URL(fileURLWithPath: try required("--manifest", in: options)))
     let result = try AndroidUpdateManifestVerifier.verify(data, publicKeys: config.publicKeys, packageName: pkg, repository: repository)
@@ -659,8 +651,7 @@ private func feedKeys(_ options: [String: String]) throws -> [UpdatePublicKey] {
 private func linuxManifest(_ options: [String: String], sign: Bool) throws {
     let version = try required("--version", in: options)
     _ = try UpdateVersion(version)
-    let number = try required("--build", in: options)
-    guard let build = Int32(number), build > 0, String(build) == number else { throw ToolError.invalid("构建号无效") }
+    let build = try buildNumber(required("--build", in: options))
     var packages = [String: UpdateArchive]()
     for arch in ["amd64", "arm64"] {
         let name = "quietdesk-client_\(version)-\(build)_\(arch).deb"
@@ -670,7 +661,7 @@ private func linuxManifest(_ options: [String: String], sign: Bool) throws {
         let (size, hash) = try archiveDigest(file, maximum: 512 * 1_024 * 1_024)
         packages[arch] = UpdateArchive(url: url, size: size, sha256: hash)
     }
-    let value = LinuxManifest(schema: 1, version: version, build: Int(build), packages: packages)
+    let value = LinuxManifest(schema: 1, version: version, build: build, packages: packages)
     let keys = try feedKeys(options)
     if sign {
         try writeSigned(value, prefix: LinuxManifest.prefix, keys: keys, output: required("--out", in: options))

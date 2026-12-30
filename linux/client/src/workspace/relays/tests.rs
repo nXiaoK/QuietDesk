@@ -274,6 +274,8 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
     assert!(config.settings(&dir, Some(true), false, true).is_ok());
     let page = config.view(false, false);
     assert!(!page.enabled && page.synced_enabled == Some(true) && page.local_id != page.synced_id);
+    assert!(config.settings(&dir, Some(true), false, false).is_ok());
+    assert!(config.view(false, false).enabled);
     let local = &page.nodes[0].id;
     let target = |node: Node, synced| Endpoint::Relay {
         node: Box::new(node),
@@ -311,10 +313,16 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
         .is_ok()
     );
     assert!(config.settings(&dir, None, false, false).is_ok());
+    assert!(!config.view(false, false).enabled);
+    // Simulate an old settings file with registration still on for disabled rows.
+    let mut legacy = config.settings.clone();
+    legacy.identities.iter_mut().find(|id| id.account.is_none()).unwrap().enabled = true;
+    private::save(&dir, FILE, &legacy).unwrap();
     let mut config = Relays::load(&dir);
     config.enter();
     config.update(&inventory);
     let page = config.view(false, false);
+    assert!(!page.enabled && !page.can_toggle && page.synced_enabled == Some(true));
     assert!(page.nodes[0].disabled == Some(true) && !page.nodes[0].connect);
     assert!(page.nodes[1].connect && page.nodes[1].disabled.is_none());
     assert_eq!(config.benchmark_nodes().count(), 1);

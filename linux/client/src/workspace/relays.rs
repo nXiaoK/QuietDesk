@@ -110,10 +110,17 @@ pub(super) fn synced(state: &Value) -> Vec<Node> {
 
 impl Relays {
     pub fn load(dir: &std::path::Path) -> Self {
-        let settings = private::load::<Settings>(dir, FILE);
+        let stored = private::load::<Settings>(dir, FILE);
+        let blocked = stored.is_err();
+        let mut settings = stored.unwrap_or_default();
+        if !settings.local.iter().any(|node| !node.disabled) {
+            for identity in settings.identities.iter_mut().filter(|id| id.account.is_none()) {
+                identity.enabled = false;
+            }
+        }
         Self {
-            blocked: settings.is_err(),
-            settings: settings.unwrap_or_default(),
+            blocked,
+            settings,
             ..Default::default()
         }
     }
@@ -266,7 +273,7 @@ impl Relays {
         let empty = if synced {
             self.synced.is_empty()
         } else {
-            next.local.is_empty()
+            !next.local.iter().any(|node| !node.disabled)
         };
         if empty {
             identity.enabled = false

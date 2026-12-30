@@ -42,7 +42,7 @@ impl Store {
         let mut plain = unprotect_bytes(&stored).ok_or_else(invalid)?;
         let value = serde_json::from_slice::<Self>(&plain);
         plain.fill(0);
-        let store = value.map_err(|_| invalid())?;
+        let mut store = value.map_err(|_| invalid())?;
         if store.id.is_none_or(|id| id.is_nil())
             || store.nodes.len() > 8
             || store.nodes.iter().enumerate().any(|(i, node)| {
@@ -54,10 +54,11 @@ impl Store {
         {
             return Err(invalid());
         }
+        store.enabled &= store.nodes.iter().any(|node| !node.disabled);
         Ok(store)
     }
     pub fn update(&self, nodes: Vec<Node>, enabled: bool, renew: bool) -> Result<Self> {
-        let mut next = Self { enabled: enabled && !nodes.is_empty(), nodes, ..self.clone() };
+        let mut next = Self { enabled: enabled && nodes.iter().any(|node| !node.disabled), nodes, ..self.clone() };
         if renew || next.id.is_none() {
             next.id = Some(Uuid::new_v4());
             openssl::rand::rand_bytes(&mut next.key).map_err(|_| invalid())?;
@@ -107,8 +108,12 @@ fn local_store_keeps_identity_and_secrets_private_and_refuses_stale_writes() {
     assert!(next.write(&root, &initial).is_err());
     let mut edited = next.clone();
     edited.nodes[0].disabled = true;
+    // Legacy files kept the global enable flag even when all rows were off.
     edited.write(&root, &next).unwrap();
+    let edited = next.update(edited.nodes, true, false).unwrap();
+    assert!(!edited.enabled && edited.id == next.id);
     assert!(Store::read(&root).unwrap() == edited);
+    assert!(edited.update(next.nodes.clone(), true, false).unwrap().enabled);
     let empty = edited.update(vec![], true, true).unwrap();
     assert!(!empty.enabled && empty.id != next.id && empty.key != next.key);
     empty.write(&root, &edited).unwrap();

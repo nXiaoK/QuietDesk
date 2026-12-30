@@ -378,7 +378,8 @@ impl AccountSlot {
             return Ok(account.clone());
         }
         let root = helper_root().map_err(|_| failure("storage", "找不到账号状态目录"))?;
-        let account = Account::new_in(root, key, name, env!("QUIETDESK_ACCOUNT_SERVER"), false, self.0.share.lock().unwrap().clone(), native_device_id)?;
+        let account =
+            Account::new_in(root, key, name, quietdesk_core::account::OFFICIAL_ORIGIN, false, self.0.share.lock().unwrap().clone(), native_device_id)?;
         *existing = Some(account.clone());
         Ok(account)
     }
@@ -453,6 +454,10 @@ impl Account {
         share: ShareState,
         native_device_id: Option<Uuid>,
     ) -> std::result::Result<Self, AccountBridgeError> {
+        if test_loopback && !cfg!(feature = "account-fixtures") || !test_loopback && !quietdesk_core::account::official_origin(server) {
+            key.fill(0);
+            return Err(failure("invalid", "账号服务地址无效"));
+        }
         let encoded = encode_key(&key);
         let synced_relay_owner = super::account_synced_relay::owner_key(&key);
         key.fill(0);
@@ -515,6 +520,10 @@ impl Account {
                         let result = process.send("account.state", params, REQUEST_TIMEOUT)?;
                         if result.get("unchanged").and_then(Value::as_bool) != Some(true) {
                             let mut snapshot: Snapshot = serde_json::from_value(result).map_err(|_| failure("invalid", "账号状态格式无效"))?;
+                            if !account.0.test_loopback && !quietdesk_core::account::official_origin(&snapshot.server.url) {
+                                *account.0.snapshot.write().unwrap() = None;
+                                return Err(failure("invalid", "账号服务地址无效"));
+                            }
                             snapshot.helper_generation = generation;
                             revision = Some(snapshot.rev);
                             *account.0.snapshot.write().unwrap() = Some(Arc::new(snapshot));
@@ -569,11 +578,8 @@ impl Account {
     }
 
     pub(super) fn read_directory_cache(&self, name: &str) -> Reply {
-        let scope = name.strip_prefix("directory-").and_then(|name| name.strip_suffix(".json")).and_then(|name| name.split_once('-'));
-        let Some((server, account)) = scope else {
-            return Err(failure("storage", "地址簿缓存文件名无效"));
-        };
-        if server.len() != 32 || !server.bytes().all(|byte| byte.is_ascii_hexdigit()) || account.parse::<Uuid>().is_err() {
+        let owner = self.current_snapshot().and_then(|s| s.membership()).ok_or_else(|| failure("not_logged_in", "账号已变化"))?;
+        if !quietdesk_desktop_native::account::directory_cache_matches(name, &owner.account.to_string()) {
             return Err(failure("storage", "地址簿缓存文件名无效"));
         }
         let data = std::fs::read(self.0.root.join("Account").join(name)).map_err(|_| failure("storage", "无法读取本机地址簿缓存"))?;
@@ -823,7 +829,8 @@ pub fn verify_helper() -> Result<(), String> {
     let root = std::env::temp_dir().join(format!("QuietDesk-AccountCheck-{}", Uuid::new_v4()));
     let key = *quietdesk_core::PairingKey::generate().map_err(|error| error.to_string())?.bytes();
     let result = (|| {
-        let account = Account::new_in(root.clone(), key, "账户辅助检查".into(), "", true, ShareState::default(), None).map_err(|error| error.to_string())?;
+        let account = Account::new_in(root.clone(), key, "账户辅助检查".into(), quietdesk_core::account::OFFICIAL_ORIGIN, false, ShareState::default(), None)
+            .map_err(|error| error.to_string())?;
         let started = Instant::now();
         let snapshot = loop {
             if let Some(snapshot) = account.snapshot() {
@@ -836,7 +843,7 @@ pub fn verify_helper() -> Result<(), String> {
             thread::sleep(Duration::from_millis(40));
         };
         let checks = (|| {
-            if snapshot.phase != Phase::LoggedOut || snapshot.device.uuid.is_nil() {
+            if snapshot.phase != Phase::LoggedOut || snapshot.server.url != quietdesk_core::account::OFFICIAL_ORIGIN || snapshot.device.uuid.is_nil() {
                 return Err("隔离账号的起始状态无效".into());
             }
             thread::scope(|scope| {

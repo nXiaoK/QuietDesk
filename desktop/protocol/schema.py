@@ -65,7 +65,7 @@ enums = {
     "BenchmarkKind": "session reachability",
     "AssistStep": "create claim reveal hide copy present stop",
     "AccountStep": """
-        retry clearServer trust reject verify register forgot deviceCode cancelLogin logout web copyId
+        retry probe verify register forgot deviceCode cancelLogin logout web copyId
         createEnrollment copyEnrollment hideEnrollment syncBook dismissNotice
     """,
     "AccountDeviceStep": "rename remove",
@@ -373,10 +373,9 @@ records = {
     """,
     "AssistState": "available:bool status:str current:str? invitation:bool qr:str? viewing:bool control:bool camera:bool",
     "AssistRequest": "step:AssistStep current:str? code:str?",
-    "ServerIdentity": "url:str fingerprint:str",
     "AccountLogin": """
-        url:str configured:bool canClear:bool register:bool forgot:bool verify:bool pending:bool
-        message:str? expires:i64? code:str? pin:ServerIdentity? hint:str?
+        url:str configured:bool register:bool forgot:bool verify:bool pending:bool
+        message:str? expires:i64? code:str? hint:str?
     """,
     "AccountDevice": "id:str name:str nid:str platform:str local:bool inspect:str?",
     "EnrollmentQR": "key:str qr:str? expires:i64",
@@ -395,7 +394,6 @@ records = {
         notices:OptionName[]
     """,
     "AccountRequest": "step:AccountStep id:str?",
-    "ServerAddress": "url:str",
     "SignIn": "username:str password:str totp:str",
     "AccountLink": "link:str",
     "AccountDeviceChange": "id:str step:AccountDeviceStep name:str?",
@@ -558,7 +556,6 @@ commands = {
     },
     "account": {
         "accountAction": "AccountRequest",
-        "setAccountServer": "ServerAddress",
         "signIn": "SignIn",
         "signInLink": "AccountLink",
         "setAccountDirect": "AccountDirect",

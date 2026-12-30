@@ -1,6 +1,6 @@
 //! Validation before dispatch. The account kernel validates the actual origin,
 //! certificate, one-time link and device ownership separately.
-use quietdesk_core::relay::RelayEndpoint;
+pub use quietdesk_core::account::{OFFICIAL_ORIGIN, official_origin};
 use quietdesk_workspace_protocol::rpc::*;
 use serde_json::{Value, json};
 
@@ -10,27 +10,89 @@ fn error(field: &str, english: bool, zh: &str, en: &str) -> Failure {
     Failure::field(field, if english { en } else { zh })
 }
 
-pub fn server(text: &str, english: bool) -> Result<String, Failure> {
-    let raw = text.trim();
-    let origin = raw.strip_suffix('/').unwrap_or(raw);
-    let invalid = || {
-        error(
-            "url",
-            english,
-            "请填写 HTTPS 服务器地址，不含路径、账号或参数。",
-            "Enter an HTTPS origin without a path, credentials or query.",
-        )
+/// Only the current account may read a directory cache from the official
+/// namespace. Older unscoped drafts remain untouched on disk.
+pub fn directory_cache_matches(name: &str, owner: &str) -> bool {
+    let Some((server, account)) = name
+        .strip_prefix("official-directory-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .and_then(|name| name.split_once('-'))
+    else {
+        return false;
     };
-    let (scheme, authority) = origin.split_once("://").ok_or_else(invalid)?;
-    if authority.contains(char::is_whitespace) || authority.contains('/') || authority.contains('+')
+    server.len() == 32
+        && server.bytes().all(|c| c.is_ascii_hexdigit())
+        && account == owner
+        && account.parse::<uuid::Uuid>().is_ok_and(|id| !id.is_nil())
+}
+
+pub fn probe() -> Request {
+    ("account.server.set", json!({"url": OFFICIAL_ORIGIN}))
+}
+
+/// Validate both the reported web base and the actual external browser target.
+/// Never use a base supplied by the server as the source of trust.
+pub fn web_allowed(base: &str, url: &str) -> bool {
+    if !official_origin(base)
+        || url.len() > 2048
+        || url.contains(['\\', '\0'])
+        || url.contains(char::is_control)
+        || url.contains(char::is_whitespace)
     {
-        return Err(invalid());
+        return false;
     }
-    let endpoint = RelayEndpoint::parse(authority).map_err(|_| invalid())?;
-    if scheme != "https" && !(scheme == "http" && endpoint.is_loopback()) {
-        return Err(invalid());
+    let Some((scheme, remainder)) = url.split_once("://") else {
+        return false;
+    };
+    let end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
+    let (authority, path) = remainder.split_at(end);
+    official_origin(&format!("{scheme}://{authority}")) && !path.starts_with("//")
+}
+
+fn decode_field(input: &str) -> Option<Vec<u8>> {
+    if !input
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
     }
-    Ok(origin.into())
+    let mut encoded = input.replace('-', "+").replace('_', "/");
+    while !encoded.len().is_multiple_of(4) {
+        encoded.push('=');
+    }
+    quietdesk_core::update::decode_base64_strict(&encoded)
+}
+
+/// The wire format has two base64url fields. Extra fields, including alternate
+/// trust anchors, are invalid even for an otherwise official link.
+pub fn official_link(link: &str) -> bool {
+    let Some(query) = link
+        .strip_prefix("quietdesk://enroll?")
+        .filter(|_| link.len() <= 512)
+    else {
+        return false;
+    };
+    let (mut origin, mut token) = (false, false);
+    for pair in query.split('&') {
+        match pair.split_once('=') {
+            Some(("s", value)) if !origin => {
+                let Some(bytes) = decode_field(value) else {
+                    return false;
+                };
+                if !std::str::from_utf8(&bytes)
+                    .is_ok_and(|s| !s.ends_with('/') && official_origin(s))
+                {
+                    return false;
+                }
+                origin = true;
+            }
+            Some(("t", value)) if !token && decode_field(value).is_some_and(|t| t.len() == 32) => {
+                token = true;
+            }
+            _ => return false,
+        }
+    }
+    origin && token
 }
 
 pub fn enrollment_code(text: &str, english: bool) -> Result<String, Failure> {
@@ -83,7 +145,7 @@ pub fn sign_in(input: SignIn, english: bool) -> Result<Request, Failure> {
 
 pub fn link(text: &str, english: bool) -> Result<Request, Failure> {
     let link = text.trim();
-    if !link.starts_with("quietdesk://enroll?") || link.len() > 512 {
+    if !official_link(link) {
         return Err(error(
             "link",
             english,
@@ -163,25 +225,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checked_origins_names_and_credentials() {
-        for raw in [
-            "https://name@domain",
-            "example.invalid",
-            "http://example.invalid",
-            "https://example.invalid?query",
-            "https://example.invalid/path",
-            "https://example.invalid:0",
-            "https://example.invalid:99999",
-        ] {
-            assert_eq!(
-                server(raw, true).err().unwrap().field.as_deref(),
-                Some("url")
-            );
-        }
+    fn cache_names_must_be_official_and_owned() {
+        let owner = uuid::Uuid::new_v4().to_string();
+        let old = format!("directory-{}-{owner}.json", "a".repeat(32));
+        let current = format!("official-{old}");
+        assert!(directory_cache_matches(&current, &owner));
+        assert!(!directory_cache_matches(&old, &owner));
+        assert!(!directory_cache_matches(
+            &current,
+            &uuid::Uuid::new_v4().to_string()
+        ));
+        assert!(!directory_cache_matches(&format!("../{current}"), &owner));
+    }
+
+    #[test]
+    fn login_targets_and_probes_are_official_only() {
         assert_eq!(
-            server(" https://[::1]:443/ ", true).ok().as_deref(),
-            Some("https://[::1]:443")
+            probe(),
+            ("account.server.set", json!({"url":OFFICIAL_ORIGIN}))
         );
+        for good in [OFFICIAL_ORIGIN, "HTTPS://DESK.XIAOK.EU.ORG:443/"] {
+            assert!(official_origin(good));
+            assert!(web_allowed(
+                good,
+                &format!("{}/register", good.trim_end_matches('/'))
+            ));
+            assert!(web_allowed(
+                good,
+                "https://desk.xiaok.eu.org/verify?code=ABCD"
+            ));
+        }
+        for bad in [
+            "http://desk.xiaok.eu.org",
+            "http://127.0.0.1:8000",
+            "https://desk.xiaok.eu.org.",
+            "https://desk.xiaok.eu.org:8443",
+            "https://desk.xiaok.eu.org@evil.invalid",
+            "https://desk.xiaok.eu.org.invalid",
+            "https://desk.xiaok.eu.org\\@invalid",
+            "https://desk.xiaok.eu.org//invalid",
+            "https://desk.xiaok.eu.org\n.invalid",
+            "https://user@desk.xiaok.eu.org",
+            "https://[::1]:443",
+        ] {
+            assert!(!official_origin(bad));
+            assert!(!web_allowed(bad, bad));
+            assert!(!web_allowed(OFFICIAL_ORIGIN, bad));
+        }
+    }
+
+    #[test]
+    fn links_cannot_change_origin_or_trust() {
+        let field = |text: &str| {
+            openssl::base64::encode_block(text.as_bytes())
+                .trim_end_matches('=')
+                .replace('+', "-")
+                .replace('/', "_")
+        };
+        let make = |origin: &str| {
+            format!(
+                "quietdesk://enroll?s={}&t={}",
+                field(origin),
+                field(&"a".repeat(32))
+            )
+        };
+        let valid = make(OFFICIAL_ORIGIN);
+        assert!(link(&valid, true).is_ok());
+        assert!(link(&make("https://desk.xiaok.eu.org:443"), true).is_ok());
+        for bad in [
+            make("https://desk.xiaok.eu.org:444"),
+            make("https://desk.xiaok.eu.org.invalid"),
+            make("https://desk.xiaok.eu.org@evil.invalid"),
+            make("http://127.0.0.1:8080"),
+            format!("{valid}&f={}", "0".repeat(64)),
+            format!("{valid}&s={}", field(OFFICIAL_ORIGIN)),
+            format!("{valid}&t=anything"),
+            format!("{valid}#ignored"),
+            format!("{valid}&%73=bad"),
+            valid[..valid.len() - 1].to_owned(),
+        ] {
+            assert!(link(&bad, true).is_err());
+        }
+    }
+
+    #[test]
+    fn checked_names_and_credentials() {
         assert_eq!(
             enrollment_code("abCD-EFgh", true).ok().as_deref(),
             Some("ABCDEFGH")

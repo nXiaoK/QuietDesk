@@ -107,7 +107,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSAppleEventsUsageDescription</key><string>仅在你从已配对的控制端手动确认执行“重启电脑”或“关机”时，向系统登录窗口请求正常重启或关机。</string>
 </dict></plist>
 PLIST
-plutil -insert QuietDeskAccountServer -string "${QUIETDESK_ACCOUNT_SERVER:-}" "$APP/Contents/Info.plist"
 python3 scripts/configure-update-feed.py --plist "$APP/Contents/Info.plist"
 ./scripts/sign.sh "$APP"
 print "已生成: $APP ($ARCH · $APP_VERSION · build $APP_BUILD)"

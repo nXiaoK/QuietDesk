@@ -206,8 +206,9 @@ func (s *stateStore) save(state diskState) error {
 	return replaceFile(name, s.path())
 }
 
-func (s *stateStore) preserveCorruption(now time.Time) error {
-	target := s.path() + ".corrupt-" + now.UTC().Format("20060102T150405.000000000Z")
+func (s *stateStore) preserve(reason string, now time.Time) error {
+	base := s.path() + "." + reason + "-" + now.UTC().Format("20060102T150405.000000000Z")
+	target := base
 	for number := 1; ; number++ {
 		_, err := os.Lstat(target)
 		if errors.Is(err, os.ErrNotExist) {
@@ -216,7 +217,7 @@ func (s *stateStore) preserveCorruption(now time.Time) error {
 		if err != nil {
 			return err
 		}
-		target = fmt.Sprintf("%s.corrupt-%s-%d", s.path(), now.UTC().Format("20060102T150405.000000000Z"), number)
+		target = fmt.Sprintf("%s-%d", base, number)
 	}
 }
 

@@ -31,7 +31,7 @@ fn call(bridge: &Bridge, op: &str, params: Value) -> Value {
 }
 async fn login(root: &Path, role: &str, header: &Value) -> Arc<Bridge> {
     let bridge = Arc::new(
-        Bridge::open_at(
+        Bridge::open_fixture(
             root.join(role),
             "Linux QA",
             &["host", "viewer", "qdax1", "scope-full1"],

@@ -18,7 +18,12 @@ final class GuestHelper: @unchecked Sendable {
     }
 
     struct Open: Encodable {
+        #if QUIETDESK_FIXTURE
         let server: String
+        init(server: String = OfficialAccount.origin) { self.server = server }
+        #else
+        let server = OfficialAccount.origin
+        #endif
     }
     struct New: Encodable { let new = true }
 

@@ -141,28 +141,6 @@ fi
     -o "$work_root/base-resources.apk" \
     "$res_stage/resources.zip"
 
-python3 - "$gen_src" "${QUIETDESK_ACCOUNT_SERVER:-}" <<'PY_CONFIG'
-from pathlib import Path
-import json
-import sys
-from urllib.parse import urlsplit
-
-origin = sys.argv[2]
-if origin:
-    url = urlsplit(origin)
-    if (url.scheme != "https" or not url.hostname or url.username is not None or
-            url.path or "?" in origin or "#" in origin):
-        raise SystemExit("默认账号服务器必须是 HTTPS 源地址")
-package = Path(sys.argv[1]) / "local/quietdesk/mobile/account"
-package.mkdir(parents=True, exist_ok=True)
-value = json.dumps(origin, ensure_ascii=True)
-(package / "AccountBuildConfig.java").write_text(
-    "package local.quietdesk.mobile.account;\n"
-    "final class AccountBuildConfig {\n"
-    f"    static final String DEFAULT_SERVER = {value};\n"
-    "}\n", encoding="utf-8")
-PY_CONFIG
-
 java_sources=()
 while IFS= read -r -d '' file; do
     java_sources+=("$file")

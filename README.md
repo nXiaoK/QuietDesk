@@ -8,6 +8,10 @@ QuietDesk 用来远程操作自己的电脑、用 9 位设备 ID 协助他人，
 
 ![设备页支持输入设备 ID、邀请链接或地址，也可从附近设备发起连接](docs/images/workspace-devices.png)
 
+## 升级前请确认
+
+新版账号功能只连接 [QuietDesk 官方服务](https://desk.xiaok.eu.org)。使用过其他账号服务的用户，请先保留[原版安装包](https://github.com/nXiaoK/QuietDesk/releases)和本机资料。升级会隔离旧账号并要求重新登录。旧设备 ID、账本和节点归属不会自动迁移。局域网、连接历史与本机中继仍可用。[查看升级影响](docs/account.md#登录账号)
+
 ## 选安装包
 
 | 设备 | 下载项 | 可以做什么 |

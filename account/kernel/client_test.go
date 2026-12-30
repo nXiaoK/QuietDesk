@@ -61,6 +61,7 @@ func testCertificate(t *testing.T, serial int64, matches bool) *tls.Certificate 
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	if matches {
 		cert.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		cert.DNSNames = []string{"desk.xiaok.eu.org"}
 	} else {
 		cert.DNSNames = []string{"another.example.test"}
 	}

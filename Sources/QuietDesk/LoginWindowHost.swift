@@ -16,6 +16,7 @@ enum LoginWindowHost {
 
     /// Set only in a root process started for the login window. Every other process keeps the signed-in rules.
     private(set) static var mode: Mode?
+    private static var hadStateBeforeSetup = false
     static var active: Bool { mode != nil }
     /// The login window offers the screen, keyboard and pointer only.
     static let capabilities: Set<SessionCapability> = [.qualityPreset, .desktopTransitionV1]
@@ -52,10 +53,13 @@ enum LoginWindowHost {
                 guard arguments.count == 4 else { exit(64) }
                 let source = URL(fileURLWithPath: arguments[3])
                 let data = try Data(contentsOf: source)
+                let decoded = try JSONDecoder().decode(Request.self, from: data)
+                guard OfficialAccount.isEnrollmentLink(decoded.link) else { exit(64) }
                 try? FileManager.default.removeItem(at: source)
-                _ = try JSONDecoder().decode(Request.self, from: data)
+                hadStateBeforeSetup = enabled || FileManager.default.fileExists(atPath: stateDirectory.path)
                 try FileManager.default.createDirectory(at: stateDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                FileManager.default.createFile(atPath: request.path, contents: data, attributes: [.posixPermissions: 0o600])
+                guard FileManager.default.createFile(atPath: request.path, contents: data,
+                                                      attributes: [.posixPermissions: 0o600]) else { exit(1) }
                 mode = .enroll
             case "disable":
                 try? FileManager.default.removeItem(at: agent)
@@ -89,7 +93,11 @@ enum LoginWindowHost {
             case .enroll:
                 let enrolled = await enroll(models)
                 if enrolled { try? install() }
-                if !enrolled || !enabled { await remove(models); exit(1) }
+                if !enrolled || !enabled {
+                    // A failed re-enrollment must not delete a previous profile or its isolated state.
+                    if !hadStateBeforeSetup { await remove(models) }
+                    exit(1)
+                }
                 exit(0)
             case .remove:
                 await remove(models)
@@ -109,7 +117,8 @@ enum LoginWindowHost {
     @MainActor
     private static func enroll(_ models: DeskModels) async -> Bool {
         defer { try? FileManager.default.removeItem(at: request) }
-        guard let data = try? Data(contentsOf: request), let request = try? JSONDecoder().decode(Request.self, from: data) else { return false }
+        guard let data = try? Data(contentsOf: request), let request = try? JSONDecoder().decode(Request.self, from: data),
+              OfficialAccount.isEnrollmentLink(request.link) else { return false }
         let account = models.services.account
         account.login(link: request.link)
         for _ in 0..<240 {
@@ -135,10 +144,35 @@ enum LoginWindowHost {
         // Removing the device from the account is best effort; the local sign-in is deleted either way.
         models.services.account.logout()
         try? await Task.sleep(for: .seconds(3))
-        try? FileManager.default.removeItem(at: stateDirectory)
+        models.services.account.stop()
+        try? retireProfile(at: stateDirectory)
         for domain in ["Library/Preferences/\(Bundle.main.bundleIdentifier ?? "QuietDesk").plist",
                        "Library/Logs/\(AppDataLocation.folderName())"] {
             try? FileManager.default.removeItem(atPath: "/var/root/" + domain)
+        }
+    }
+
+    /// The old encrypted profile and its local storage key must remain together.
+    /// After migration only the active sign-in is removed on explicit disable.
+    static func retireProfile(at directory: URL) throws {
+        let files = FileManager.default
+        let account = directory.appendingPathComponent("Account", isDirectory: true)
+        guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == false else {
+            throw DeskError.invalid("登录窗口数据目录无效")
+        }
+        let hasAccount = files.fileExists(atPath: account.path)
+        if hasAccount, try account.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != false {
+            throw DeskError.invalid("登录窗口账号目录无效")
+        }
+        if hasAccount, try files.contentsOfDirectory(atPath: account.path).contains(where: {
+               $0.hasPrefix("kernel.state.previous-origin-") || $0.hasPrefix("kernel.state.corrupt-")
+           }) {
+            let archive = directory.deletingLastPathComponent()
+                .appendingPathComponent("\(directory.lastPathComponent).isolated-\(UUID().uuidString)")
+            try files.moveItem(at: directory, to: archive)
+            try files.removeItem(at: archive.appendingPathComponent("Account/kernel.state"))
+        } else {
+            try files.removeItem(at: directory)
         }
     }
 
@@ -178,6 +212,7 @@ enum LoginWindowHost {
 
     /// Enrolls this Mac's login window as a device of the account that created `link`.
     static func enable(link: String, pin: String) async -> Bool {
+        guard OfficialAccount.isEnrollmentLink(link) else { return false }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         guard let data = try? JSONEncoder().encode(Request(link: link, pin: pin)),
               FileManager.default.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }

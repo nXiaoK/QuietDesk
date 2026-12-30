@@ -25,16 +25,15 @@ QuietDesk for Linux
 
   quietdesk --version
   quietdesk lan probe HOST PORT
-  quietdesk account server HTTPS_URL [CERT_SHA256]
   quietdesk account login USERNAME
   quietdesk account status
-  quietdesk account telemetry [status|on SERVER_URL|off]
-  quietdesk account telemetry connections [status|on SERVER_URL|off]
+  quietdesk account telemetry [status|on https://desk.xiaok.eu.org|off]
+  quietdesk account telemetry connections [status|on https://desk.xiaok.eu.org|off]
   quietdesk account logout
   quietdesk account probe UUID
 
 LAN probe reads a pairing code from stdin and checks the host handshake.
-Account login reads a password and an optional second line with the TOTP.
+Account login uses https://desk.xiaok.eu.org. It reads a password and an optional second line with the TOTP.
 Account probe reads the host's unattended password and checks the handshake with that device.
 Both diagnostics are off by default. Run each telemetry command with status to review its scope.
 Pipe secrets on stdin to keep them out of process arguments and terminal echo.";
@@ -161,6 +160,13 @@ fn login(bridge: &account::Bridge, username: &str, password: String, totp: Strin
 }
 
 fn run(args: &[&str]) -> Result<()> {
+    // Reject legacy account configuration before starting a helper or stopping a service.
+    if matches!(
+        args,
+        ["account", "server", ..] | ["unattended", "account", "server", ..]
+    ) {
+        return Err(INVALID.into());
+    }
     #[cfg(feature = "desktop")]
     if !matches!(
         args,
@@ -202,11 +208,9 @@ fn run(args: &[&str]) -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         ["account", "probe", id] => desktop::probe(id)?,
-        [
-            "account",
-            "server" | "login" | "status" | "logout" | "telemetry",
-            ..,
-        ] => account_command(&args[1..], &account::Bridge::open()?)?,
+        ["account", "login" | "status" | "logout" | "telemetry", ..] => {
+            account_command(&args[1..], &account::Bridge::open()?)?
+        }
         _ => return Err(INVALID.into()),
     }
     Ok(())
@@ -221,23 +225,6 @@ fn account_command(args: &[&str], bridge: &account::Bridge) -> Result<()> {
             if let Some(enabled) = telemetry::command(rest, bridge)? {
                 bridge.set_reporting_hint(enabled)?;
             }
-        }
-        ["server", url] | ["server", url, _] => {
-            let fingerprint = args.get(2).unwrap_or(&"");
-            let response = bridge.request(
-                "account.server.set",
-                json!({ "url": url, "fingerprint": fingerprint }),
-            )?;
-            if response["needsPin"] == true {
-                return Err(format!(
-                    "请独立核验服务器证书的 SHA-256 指纹，再使用已确认的指纹重试。服务器提供的指纹：{}",
-                    response["fingerprint"].as_str().ok_or("缺少证书指纹")?,
-                ).into());
-            }
-            println!(
-                "{}",
-                json!({"name": response["name"], "registration": response["registration"]})
-            );
         }
         ["login", username] => {
             let mut input = secret_input()?;
@@ -275,4 +262,94 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn configuration_commands_are_rejected_before_helper_or_service_startup() {
+    assert!(!USAGE.contains("account server"));
+    for args in [
+        &["account", "server", "https://other.invalid"][..],
+        &[
+            "unattended",
+            "account",
+            "server",
+            "https://other.invalid",
+            "fingerprint",
+        ],
+    ] {
+        assert_eq!(run(args).unwrap_err().to_string(), INVALID);
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable TLS service and a fixture-only account helper"]
+fn isolated_account_login_and_reporting() {
+    let root = std::path::PathBuf::from(std::env::var("QUIETDESK_ISOLATED_ACCOUNT").unwrap());
+    assert!(root.is_absolute() && !root.exists());
+    let url = std::env::var("QUIETDESK_MOBILE_ACCOUNT_URL").unwrap();
+    let pin = std::env::var("QUIETDESK_MOBILE_ACCOUNT_FINGERPRINT").unwrap();
+    assert!(
+        url.strip_prefix("https://127.0.0.1:")
+            .is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+    );
+    let open = || account::Bridge::open_fixture(root.clone(), "Linux QA", &[]).unwrap();
+    let state = |bridge: &account::Bridge| bridge.request("account.state", json!({})).unwrap();
+    let bridge = open();
+    let response = bridge
+        .request("account.server.set", json!({"url":url}))
+        .unwrap();
+    assert!(response["needsPin"] == true && response["fingerprint"] == pin);
+    bridge
+        .request("account.server.set", json!({"url":url, "fingerprint":pin}))
+        .unwrap();
+    assert!(state(&bridge)["server"]["url"] == url);
+    let username = std::env::var("QUIETDESK_MOBILE_ACCOUNT_USERNAME").unwrap();
+    assert!(
+        login(
+            &bridge,
+            &username,
+            "incorrect synthetic password".into(),
+            String::new()
+        )
+        .is_err()
+    );
+    assert!(state(&bridge)["phase"] == "loggedOut");
+    let password = std::env::var("QUIETDESK_MOBILE_ACCOUNT_PASSWORD").unwrap();
+    login(&bridge, &username, password, String::new()).unwrap();
+    drop(bridge);
+    let bridge = open();
+    let snapshot = state(&bridge);
+    assert!(snapshot["phase"] == "loggedIn" && snapshot["account"]["username"] == username);
+    assert!((100_000_000..=999_999_999).contains(&snapshot["device"]["nid"].as_u64().unwrap()));
+    assert!(snapshot["server"]["features"]["connectionReports"] == true);
+    assert!(snapshot["server"]["features"]["clientIncidents"] == true);
+    let enabled = |field: &str| {
+        state(&bridge)[field]
+            .as_str()
+            .is_some_and(quietdesk_core::connection_report::valid_revision)
+    };
+    assert!(!enabled("connectionReportRevision"));
+    assert!(
+        account_command(
+            &["telemetry", "connections", "on", "https://other.invalid"],
+            &bridge
+        )
+        .is_err()
+    );
+    let hint = root.join("connection-reports.enabled");
+    for expected in [true, false, true] {
+        if expected {
+            account_command(&["telemetry", "connections", "on", &url], &bridge).unwrap();
+        } else {
+            account_command(&["telemetry", "connections", "off"], &bridge).unwrap();
+        }
+        assert_eq!(enabled("connectionReportRevision"), expected);
+        assert!(!enabled("telemetryRevision"));
+        assert_eq!(hint.is_file(), expected);
+    }
+    account_command(&["logout"], &bridge).unwrap();
+    assert!(!hint.exists());
+    drop(bridge);
+    let after = state(&open());
+    assert!(after["phase"] == "loggedOut" && after["account"].is_null());
 }

@@ -111,6 +111,10 @@ case "$target_kind" in
         ;;
 
     macos)
+        # Host-only fixture for the iOS + Android interop harness. This
+        # target has no production counterpart in either application.
+        go_flags+=(-tags quietdesk_fixture)
+        stamp="$stamp-loopback-fixture"
         out_dir="${2:-$PWD/work/mobile-interop-checks}"
         if [[ -f "$out_dir/libquietdesk_account_helper.dylib" && "$(cat "$out_dir/.account-helper.stamp" 2>/dev/null || true)" == "$stamp" ]]; then
             exit 0

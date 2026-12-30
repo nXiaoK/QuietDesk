@@ -70,8 +70,6 @@
 	</array>
 	<key>QuietDeskBroadcastGroup</key>
 	<string>$(QUIETDESK_BROADCAST_GROUP)</string>
-	<key>QuietDeskAccountServer</key>
-	<string>$(QUIETDESK_ACCOUNT_SERVER)</string>
 	<key>QuietDeskUpdateFeedURL</key>
 	<string>https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-ios-update.json</string>
 	<key>QuietDeskUpdatePublicKeys</key>

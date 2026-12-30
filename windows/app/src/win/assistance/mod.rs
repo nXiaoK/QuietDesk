@@ -67,7 +67,6 @@ impl Drop for RegistrationCheck {
 
 struct Window {
     window: HWND,
-    server: HWND,
     code: HWND,
     join: HWND,
     create: HWND,
@@ -139,7 +138,7 @@ impl Window {
     }
 
     fn idle_actions(&self, available: bool) {
-        for handle in [self.server, self.code, self.join, self.create] {
+        for handle in [self.code, self.join, self.create] {
             enabled(handle, available);
         }
         let registration_available = available && !self.picking_app && self.app_registration.is_none();
@@ -382,10 +381,9 @@ impl Window {
     }
 
     fn start(&mut self, joining: bool) {
-        let server = text(self.server).trim().to_owned();
         let code = if joining { text(self.code).trim().to_owned() } else { String::new() };
-        if server.is_empty() || joining && code.is_empty() {
-            label(self.status, "请输入技术员提供的账号服务器地址和协助码。");
+        if joining && code.is_empty() {
+            label(self.status, "请输入技术员提供的协助码。");
             return;
         }
         let (decisions, inbox) = mpsc::unbounded_channel();
@@ -393,7 +391,7 @@ impl Window {
         let (ui, updates) = channel();
         let worker =
             std::thread::Builder::new().name("assistance".into()).spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(session::run(server, code, inbox, stopping, ui)),
+                Ok(runtime) => runtime.block_on(session::run(code, inbox, stopping, ui)),
                 Err(_) => {
                     let _ = ui.send(Update::Finished(State::Ended, "无法启动临时协助。".into()));
                 }
@@ -799,8 +797,7 @@ fn build_window() -> windows::core::Result<Window> {
         let static_style = WINDOW_STYLE::default();
         let literal_text = WINDOW_STYLE(SS_NOPREFIX.0);
         let edit_style = WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP;
-        child(w!("STATIC"), w!("技术员提供的账号服务器（HTTPS）"), static_style, 20, 18, 490, 20, 0)?;
-        let server = child(w!("EDIT"), w!(""), edit_style, 20, 40, 490, 25, 0)?;
+        child(w!("STATIC"), w!("请仅与信任的技术员共享协助码。建立连接前，请先核对对方身份和申请的权限。"), static_style, 20, 18, 490, 46, 0)?;
         child(w!("STATIC"), w!("协助码"), static_style, 20, 76, 490, 20, 0)?;
         let code = child(w!("EDIT"), w!(""), edit_style, 20, 98, 490, 25, 0)?;
         let button = |title, x, y, width, id| child(w!("BUTTON"), title, WS_TABSTOP, x, y, width, 29, id);
@@ -820,7 +817,6 @@ fn build_window() -> windows::core::Result<Window> {
         let _ = ShowWindow(picker, SW_HIDE);
         let mut state = Window {
             window,
-            server,
             code,
             join,
             create,

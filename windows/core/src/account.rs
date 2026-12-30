@@ -9,6 +9,14 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use uuid::Uuid;
 
+/// The account service is independent of manually configured relay endpoints.
+pub const OFFICIAL_ORIGIN: &str = "https://desk.xiaok.eu.org";
+
+pub fn official_origin(origin: &str) -> bool {
+    let raw = origin.strip_suffix('/').unwrap_or(origin);
+    raw.strip_suffix(":443").unwrap_or(raw).eq_ignore_ascii_case(OFFICIAL_ORIGIN)
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct DeviceId(u32);

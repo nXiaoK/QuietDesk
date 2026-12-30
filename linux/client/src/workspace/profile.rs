@@ -13,7 +13,6 @@ unsafe extern "C" {
 pub(super) struct Profile {
     pub notes: notes::Notes,
     pub identity: identity::Policy,
-    pin: Option<rpc::ServerIdentity>,
     enrollment: Option<(String, i64, String)>,
     approval: Option<(String, rpc::OptionName)>,
     reveal: bool,
@@ -30,7 +29,6 @@ pub(super) enum Task {
     Report,
     Notes(u64, bool),
     Update,
-    Probe(String),
     Enrollment,
     Lookup(String),
     Web,
@@ -94,15 +92,6 @@ pub fn resource(text: &str, folder: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-fn web_allowed(origin: &str, url: &str) -> bool {
-    let origin = origin.trim_end_matches('/');
-    !url.contains(['\\', '\r', '\n', '\0'])
-        && checked::server(origin, true).is_ok()
-        && url
-            .strip_prefix(origin)
-            .is_some_and(|rest| rest.starts_with('/') && !rest.starts_with("//"))
-}
-
 impl Desk {
     pub fn copy(&mut self, value: &str) -> Result<(), Failure> {
         if !self.focused || value.is_empty() {
@@ -116,7 +105,7 @@ impl Desk {
 
     fn web(&self, url: &str) -> Result<(), Failure> {
         let origin = text(&self.account.state["server"]["webURL"]);
-        if !web_allowed(&origin, url) {
+        if !checked::web_allowed(&origin, url) {
             return Err("stale".into());
         }
         resource(url, false)
@@ -207,14 +196,6 @@ impl Desk {
             Task::Report => self.message = Some(self.t("举报已提交。", "Report submitted.").into()),
             Task::Notes(epoch, refresh) => return self.note_reply(epoch, refresh, data),
             Task::Web => return self.web(&text(&data["url"])).is_ok(),
-            Task::Probe(url) if data["needsPin"] == true => {
-                let fingerprint = text(&data["fingerprint"]);
-                if fingerprint.is_empty() {
-                    return false;
-                }
-                self.profile.pin = Some(rpc::ServerIdentity { url, fingerprint });
-                self.scope = token();
-            }
             Task::Enrollment if self.profile.reveal && self.focused => {
                 let link = text(&data["link"]);
                 let expiry = data["expiresAt"].as_i64().unwrap_or(0);
@@ -244,21 +225,19 @@ impl Desk {
         let s = &self.account.state;
         let server = &s["server"];
         let login = &s["login"];
-        let url = text(&server["url"]);
         let pending = s["phase"] == "loggingIn";
-        let web = !text(&server["webURL"]).is_empty();
+        let base = text(&server["webURL"]);
+        let web = checked::official_origin(&base);
         rpc::AccountLogin {
-            configured: !url.is_empty(),
-            can_clear: !url.is_empty(),
-            url,
+            configured: true,
+            url: checked::OFFICIAL_ORIGIN.into(),
             pending,
-            verify: web && !text(&login["webURL"]).is_empty(),
+            verify: checked::web_allowed(&base, &text(&login["webURL"])),
             register: web && matches!(server["registration"].as_str(), Some("open" | "invite")),
             forgot: web,
             code: (pending && login["stage"] == "deviceCode").then(|| clean(&login["userCode"])),
             message: pending.then(|| clean(&login["message"])),
             expires: login["expiresAt"].as_i64().filter(|v| *v > 0),
-            pin: self.profile.pin.clone(),
             hint: None,
         }
     }
@@ -353,44 +332,21 @@ impl Desk {
                 Step::Verify if login.verify => {
                     return self.web(&text(&self.account.state["login"]["webURL"]));
                 }
-                Step::Register if login.register && !login.pending && login.pin.is_none() => {
+                Step::Register if login.register && !login.pending => {
                     return self.web(&format!("{origin}/register"));
                 }
-                Step::Forgot if login.forgot && !login.pending && login.pin.is_none() => {
+                Step::Forgot if login.forgot && !login.pending => {
                     return self.web(&format!("{origin}/forgot"));
-                }
-                Step::Reject if login.pin.is_some() => {
-                    self.profile.pin = None;
-                    self.scope = token();
-                    return Ok(());
-                }
-                Step::Trust if !login.pending => {
-                    let pin = self.profile.pin.take().ok_or("stale")?;
-                    return self.submit(
-                        (
-                            "account.server.set",
-                            json!({"url":pin.url,"fingerprint":pin.fingerprint}),
-                        ),
-                        Task::Probe(pin.url),
-                    );
                 }
                 _ => {}
             }
         }
-        if login.pending || login.pin.is_some() {
+        if login.pending {
             return Err("busy".into());
         }
         let en = self.prefs.english();
         let command = match operation {
-            Operation::SetAccountServer(input) => {
-                let url = checked::server(&input.url, en)?;
-                return self.submit(("account.server.set", json!({"url":url})), Task::Probe(url));
-            }
-            Operation::AccountAction(input)
-                if input.step == Step::ClearServer && login.can_clear =>
-            {
-                ("account.server.clear", json!({}))
-            }
+            Operation::AccountAction(input) if input.step == Step::Probe => checked::probe(),
             Operation::AccountAction(input)
                 if input.step == Step::DeviceCode && login.configured =>
             {
@@ -524,19 +480,5 @@ impl Desk {
             _ => return Err("stale".into()),
         };
         self.submit(command, Task::Update)
-    }
-}
-
-#[test]
-fn web_actions_are_pinned_to_the_account_origin() {
-    let origin = "https://console.example";
-    assert!(web_allowed(origin, "https://console.example/login"));
-    for url in [
-        "file:///etc/passwd",
-        "https://console.example@other.test/",
-        "https://console.example.evil.test/",
-        "https://console.example//example.net",
-    ] {
-        assert!(!web_allowed(origin, url));
     }
 }

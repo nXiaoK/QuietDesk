@@ -57,7 +57,7 @@ pub fn verify_account_failover(manifest: &str, password: &str) -> std::result::R
                     *PairingKey::generate().map_err(|error| error.to_string())?.bytes(),
                     format!("Synthetic {role}"),
                     "",
-                    false,
+                    true,
                     ShareState::default(),
                     None,
                 )

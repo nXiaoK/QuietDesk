@@ -86,10 +86,6 @@ fn main() {
     println!("cargo:rerun-if-changed=../../version.json");
     println!("cargo:rerun-if-changed=../../Resources/update-feed.json");
     println!("cargo:rerun-if-env-changed=QUIETDESK_VERSION");
-    println!("cargo:rerun-if-env-changed=QUIETDESK_ACCOUNT_SERVER");
-    let account_server = std::env::var("QUIETDESK_ACCOUNT_SERVER").unwrap_or_default();
-    assert!(!account_server.contains(['\n', '\r']), "Invalid QUIETDESK_ACCOUNT_SERVER");
-    println!("cargo:rustc-env=QUIETDESK_ACCOUNT_SERVER={account_server}");
     println!("cargo:rerun-if-env-changed=QUIETDESK_BUILD_NUMBER");
     println!("cargo:rerun-if-env-changed=QUIETDESK_WINDOWS_APP_ID");
     println!("cargo:rerun-if-env-changed=QUIETDESK_WINDOWS_UPDATE_FEED_URL");
@@ -120,12 +116,20 @@ fn main() {
             other => panic!("Unsupported Windows target architecture: {other:?}"),
         };
         let helper = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory")).join("QuietDeskAccountHelper.exe");
+        // WinCheck exercises loopback services in an isolated build only.
+        let fixtures = std::env::var_os("CARGO_FEATURE_ACCOUNT_FIXTURES").is_some();
+        assert!(
+            !fixtures || std::env::var_os("CARGO_FEATURE_DESKTOP_WORKSPACE").is_none() && std::env::var_os("CARGO_FEATURE_PORTABLE_ASSISTANCE").is_none(),
+            "Build WinCheck account fixtures separately from distributable clients"
+        );
         let status = std::process::Command::new("go")
             .current_dir("../../account-helper")
             .env("CGO_ENABLED", "0")
             .env("GOOS", "windows")
             .env("GOARCH", arch)
-            .args(["build", "-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o"])
+            .arg("build")
+            .args(fixtures.then_some("-tags=quietdesk_fixture"))
+            .args(["-mod=readonly", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o"])
             .arg(helper)
             .arg(".")
             .status()

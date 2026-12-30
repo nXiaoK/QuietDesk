@@ -64,14 +64,6 @@ impl Main {
                         self.alert("举报已提交。");
                     }
                 }
-                Action::Probe(url) => {
-                    self.account_ui.pin = reply["fingerprint"].as_str().filter(|_| reply["needsPin"] == true).map(|fingerprint| (url, fingerprint.to_owned()));
-                    self.account_ui.message = if self.account_ui.pin.is_some() {
-                        "请与管理员核对指纹，再选择「确认指纹」。".into()
-                    } else {
-                        "账号服务器已验证。".into()
-                    };
-                }
                 Action::Web | Action::LineWeb(_) => {
                     if let Some(url) = reply["url"].as_str()
                         && let Some(snapshot) = account.snapshot()
@@ -90,7 +82,7 @@ impl Main {
             return;
         };
         let member = state.membership();
-        let configured = !state.server.url.is_empty();
+        let configured = matches!(state.phase, crate::win::account::Phase::LoggedIn | crate::win::account::Phase::Suspended);
         if self.settings.account_configured != configured {
             self.settings.account_configured = configured;
             self.save();

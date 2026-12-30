@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { App } from "@/App"
 import type { Action, Snapshot } from "@/lib/workspace"
@@ -9,7 +9,7 @@ import type { Update } from "@/lib/events"
 afterEach(cleanup)
 vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
 
-const login: AccountLogin = { url: "https://account.invalid", configured: true, canClear: true, register: true, forgot: true, verify: false, pending: false }
+const login: AccountLogin = { url: "https://desk.xiaok.eu.org", configured: true, register: true, forgot: true, verify: false, pending: false }
 const profile: AccountProfile = {
   name: "Preview", device: "Local", server: login.url, suspended: false, online: true,
   devices: [{ id: "self", local: true, platform: "macOS", name: "Local", nid: "123456789" }], telemetry: [],
@@ -28,16 +28,22 @@ function setup(data: Partial<AccountState>) {
   return { call, user, change: (scope: string) => act(() => update({ revision: 2, changes: [{ document: { value: { ...state.document!, scope } } }] })) }
 }
 
-it("does not send credentials to the old account server while editing a new address", async () => {
+it("probes the official service once and submits credentials without an address", async () => {
   const { call, user } = setup({ login })
   const field = await screen.findByLabelText<HTMLInputElement>("Password")
   await user.type(field, "entry")
   await user.type(screen.getByLabelText("Username"), "fixture")
-  await user.type(screen.getByLabelText("Server URL"), "new")
-  await user.click(screen.getByRole("button", { name: "Sign in" }))
-  expect(call).toHaveBeenCalledTimes(1)
-  await user.keyboard("{Tab}")
-  fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: login.url } })
+  expect(screen.queryByLabelText("Server URL")).toBeNull()
+  expect(screen.queryByRole("button", { name: "Trust server" })).toBeNull()
+  const probe = { kind: "command", scope: "first", operation: { kind: "accountAction", data: { step: "probe" } } }
+  expect(call).toHaveBeenCalledTimes(2)
+  expect(call).toHaveBeenLastCalledWith(probe)
+  await user.click(screen.getByRole("button", { name: "Retry connection" }))
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(call).toHaveBeenLastCalledWith(probe)
+  expect(screen.getByRole("button", { name: "Register" })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Forgot password" })).toBeTruthy()
+  expect(screen.getByRole("button", { name: "Get a device code" })).toBeTruthy()
   await user.click(screen.getByRole("button", { name: "Sign in" }))
   expect(call).toHaveBeenLastCalledWith({ kind: "command", scope: "first", operation: { kind: "signIn",
     data: { username: "fixture", password: "entry", totp: "" } } })
@@ -50,12 +56,10 @@ it("discards an unsent credential when ownership changes and never submits a ser
   change("second")
   expect(screen.getByLabelText<HTMLInputElement>("Password").value).toBe("")
   cleanup()
-  const next = setup({ login: { ...login, pin: { url: login.url, fingerprint: "simulated-pin" } } })
-  await next.user.click(await screen.findByRole("button", { name: "Trust server" }))
-  expect(screen.getByRole("dialog").textContent).toContain("simulated-pin")
+  const next = setup({ login: { ...login, url: "https://desk.xiaok.eu.org.invalid" } })
+  expect(await screen.findByRole("alert")).toBeTruthy()
+  expect(screen.queryByLabelText("Password")).toBeNull()
   expect(next.call).toHaveBeenCalledTimes(1)
-  await next.user.click(screen.getByRole("button", { name: "Trust" }))
-  expect(next.call).toHaveBeenLastCalledWith({ kind: "command", scope: "first", operation: { kind: "accountAction", data: { step: "trust" } } })
 })
 
 it("requires confirmation for the exact enrollment, does not allow self-removal or expose the one-time link", async () => {

@@ -53,7 +53,8 @@ struct BroadcastMailbox {
     }
 
     func consume() throws -> BroadcastInvitation {
-        guard let invitation, invitation.startBefore > .now else {
+        guard let invitation, invitation.startBefore > .now,
+              OfficialAccount.isOrigin(invitation.origin.absoluteString) else {
             throw DeskError.invalid("请先在 QuietDesk 中同意本次屏幕共享")
         }
         let status = BroadcastStatus(phase: .connecting, updated: .now)
@@ -119,14 +120,15 @@ final class BroadcastGuestService: NSObject, URLSessionTaskDelegate {
     }
 
     static func origin(_ value: String) -> URL? {
-        guard let url = URLComponents(string: value), url.scheme == "https", url.host?.isEmpty == false,
-              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-              url.path.isEmpty || url.path == "/" else { return nil }
-        return url.url
+        guard OfficialAccount.isOrigin(value) else { return nil }
+        return URL(string: OfficialAccount.origin)
     }
 
     func request(_ action: String, invite: String? = nil, code: String? = nil,
                  decision: String? = nil) async throws -> TemporaryAssistance.Status {
+        guard let origin = Self.origin(origin.absoluteString) else {
+            throw DeskError.invalid("请在官方账号服务中重新发起共享。")
+        }
         var request = URLRequest(url: origin.appending(path: "api/v1/assist/guest"))
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

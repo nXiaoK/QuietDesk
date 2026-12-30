@@ -8,7 +8,6 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
-import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,8 +18,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.text.DateFormat;
 import java.util.Date;
 import java.util.Locale;
@@ -46,7 +43,10 @@ public final class AccountActivity extends Activity {
     private ScrollView scroll;
     private LinearLayout content;
     private TextView status;
-    private EditText serverInput, usernameInput, passwordInput, totpInput;
+    private EditText usernameInput, passwordInput, totpInput;
+    private boolean optionsRequested;
+    private boolean refreshingOptions;
+    private Button retryOptions;
     private String renderKey = "";
     private boolean changingTelemetry;
     private String draftUsername = "";
@@ -100,9 +100,15 @@ public final class AccountActivity extends Activity {
         String phase = state.optString("phase");
         String key = phase + "|" + login.optString("stage") + "|" + login.optString("userCode") + "|" +
                 error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" +
-                mailUnavailable(server) + "|" + failure.isEmpty();
+                mailUnavailable(server) + "|" + failure.isEmpty() + "|" + server.optBoolean("reachable") + "|" +
+                server.optString("registration") + "|" + server.optString("webURL") + "|" + state.optJSONArray("notices");
+        if (phase.equals("loggedOut") && !optionsRequested) {
+            optionsRequested = true;
+            refreshLoginOptions();
+        }
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
-            key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" +
+            optionsRequested = false;
+            key += "|" + state.optJSONArray("devices") + "|" +
                     state.optJSONObject("account") + "|" + supportsTemporaryAssistance(server) + "|" +
                     (SessionNotesScope.from(state) != null) + "|" + state.optLong("directoryEpoch", -1);
             for (var kind : TelemetryPreference.Kind.values()) {
@@ -137,8 +143,9 @@ public final class AccountActivity extends Activity {
     private void render(String phase, JSONObject login, JSONObject server, String failure) {
         String pendingUser = usernameInput == null ? draftUsername : textOf(usernameInput);
         String pendingPassword = textOf(passwordInput);
-        String pendingServer = textOf(serverInput);
-        usernameInput = passwordInput = totpInput = serverInput = null;
+        String pendingCode = textOf(totpInput);
+        usernameInput = passwordInput = totpInput = null;
+        retryOptions = null;
         int oldScroll = scroll.getScrollY();
         scroll.removeAllViews();
         content = ui.vertical();
@@ -156,6 +163,14 @@ public final class AccountActivity extends Activity {
         status = ui.text("", 14, ui.danger, false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(status, 8);
+        JSONArray notices = snapshot.optJSONArray("notices");
+        for (int i = 0; notices != null && i < notices.length(); i++) {
+            JSONObject notice = notices.optJSONObject(i);
+            if (notice == null || !"officialAccountRequired".equals(notice.optString("type"))) continue;
+            add(ui.text(getString(R.string.acct_migrated), 14, ui.text, false), 8);
+            button(getString(R.string.acct_dismiss), false, () -> act("account.notices.dismiss", data("id", notice.optString("id"))));
+            break;
+        }
 
         if (!failure.isEmpty() && phase.isEmpty()) {
             button(getString(R.string.acct_retry), true, account::ensureStarted);
@@ -178,28 +193,24 @@ public final class AccountActivity extends Activity {
             }
             button(getString(android.R.string.cancel), false, () -> act("account.login.cancel", new JSONObject()));
         } else {
-            renderLogin(server, login, pendingServer, pendingUser, pendingPassword);
+            renderLogin(server, login, pendingUser, pendingPassword, pendingCode);
         }
         if (oldScroll > 0) scroll.post(() -> scroll.scrollTo(0, oldScroll));
     }
 
-    private void renderLogin(JSONObject server, JSONObject login, String enteredServer, String user, String password) {
+    private void renderLogin(JSONObject server, JSONObject login, String user, String password, String code) {
         add(ui.text(getString(R.string.acct_intro), 14, ui.muted, false), 12);
         button(getString(R.string.acct_scan), true, () -> startActivityForResult(new Intent(this, QrScannerActivity.class)
                 .putExtra(QrScannerActivity.EXTRA_LOGIN_ONLY, true), SCAN));
         button(getString(R.string.acct_paste), false, () -> textDialog(getString(R.string.acct_paste), getString(R.string.acct_link), "", this::confirmLink));
-        title(getString(R.string.acct_server));
-        String saved = server.optString("url");
-        serverInput = ui.input("https://", saved.isEmpty() ? enteredServer : saved, TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        add(serverInput, 6);
-        button(getString(R.string.acct_connect), false, () -> probe(textOf(serverInput).trim(), ""));
-        if (!saved.isEmpty()) button(getString(R.string.acct_clear), false, () -> {
-            serverInput.setText("");
-            act("account.server.clear", new JSONObject());
-        });
+        if (!server.optBoolean("reachable")) {
+            retryOptions = button(getString(refreshingOptions ? R.string.acct_connecting : R.string.acct_retry_service),
+                    false, this::refreshLoginOptions);
+            retryOptions.setEnabled(!refreshingOptions);
+        }
 
         String setup = login.optString("webURL");
-        if (!setup.isEmpty()) button(getString(R.string.acct_totp_setup), false, () -> openAccountPage(setup));
+        if (OfficialAccount.isPage(setup)) button(getString(R.string.acct_totp_setup), false, () -> openAccountPage(setup));
         title(getString(R.string.acct_credentials));
         usernameInput = ui.input(getString(R.string.acct_username), user, TEXT);
         String error = object(login, "error").optString("code");
@@ -211,7 +222,7 @@ public final class AccountActivity extends Activity {
         add(usernameInput, 6);
         add(passwordInput, 8);
         if (needsTotp) {
-            totpInput = ui.input(getString(R.string.acct_otp), "", TEXT);
+            totpInput = ui.input(getString(R.string.acct_otp), code, TEXT);
             totpInput.setSaveEnabled(false);
             add(totpInput, 8);
         }
@@ -223,6 +234,13 @@ public final class AccountActivity extends Activity {
             if (!textOf(usernameInput).isEmpty() && !textOf(passwordInput).isEmpty()) act("account.login.password", params);
             else message(getString(R.string.acct_missing));
         });
+        if (OfficialAccount.isOrigin(server.optString("webURL"))) {
+            String registration = server.optString("registration");
+            if ("open".equals(registration) || "invite".equals(registration)) {
+                button(getString(R.string.acct_register), false, () -> openAccountPage(OfficialAccount.ORIGIN + "/register"));
+            }
+            button(getString(R.string.acct_forgot), false, () -> openAccountPage(OfficialAccount.ORIGIN + "/forgot"));
+        }
         button(getString(R.string.acct_code_signin), false, () -> act("account.login.deviceCode", new JSONObject()));
         if (mailUnavailable(server)) {
             add(ui.text(getString(R.string.acct_mail), 14, ui.muted, false), 8);
@@ -344,15 +362,11 @@ public final class AccountActivity extends Activity {
     }
 
     private void openAccountPage(String address) {
-        Uri url = Uri.parse(address);
-        String host = url.getHost();
-        boolean loopback = "127.0.0.1".equals(host) || "::1".equals(host) || "[::1]".equals(host);
-        if (host == null || url.getUserInfo() != null || !("https".equals(url.getScheme()) ||
-                loopback && "http".equals(url.getScheme()))) {
+        if (!OfficialAccount.isPage(address)) {
             message(getString(R.string.acct_web_error));
             return;
         }
-        try { startActivity(new Intent(Intent.ACTION_VIEW, url)); }
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address))); }
         catch (RuntimeException unavailable) { message(getString(R.string.acct_web_error)); }
     }
 
@@ -387,18 +401,21 @@ public final class AccountActivity extends Activity {
         return false;
     }
 
-    private void probe(String origin, String fingerprint) {
-        if (origin.isEmpty()) { message(getString(R.string.acct_enter_server)); return; }
-        JSONObject params = data("url", origin);
-        if (!fingerprint.isEmpty()) put(params, "fingerprint", fingerprint);
-        account.call("account.server.set", params, (result, error) -> {
-            if (!error.isEmpty()) { message(error); return; }
-            if (result.optBoolean("needsPin")) {
-                String pin = result.optString("fingerprint");
-                ui.alert().setTitle(getString(R.string.acct_review_pin))
-                        .setMessage(getString(R.string.acct_trust_hint) + "\n\n" + pin)
-                        .setNegativeButton(getString(android.R.string.cancel), null).setPositiveButton(getString(R.string.acct_trust), (d, w) -> probe(origin, pin)).show();
+    private void refreshLoginOptions() {
+        if (refreshingOptions) return;
+        refreshingOptions = true;
+        if (retryOptions != null) {
+            retryOptions.setEnabled(false);
+            retryOptions.setText(R.string.acct_connecting);
+        }
+        account.call("account.server.set", data("url", OfficialAccount.ORIGIN), (result, error) -> {
+            refreshingOptions = false;
+            if (isDestroyed() || isFinishing()) return;
+            if (retryOptions != null) {
+                retryOptions.setEnabled(true);
+                retryOptions.setText(R.string.acct_retry_service);
             }
+            if (!error.isEmpty() && "loggedOut".equals(snapshot.optString("phase"))) message(error);
         });
     }
 
@@ -420,7 +437,9 @@ public final class AccountActivity extends Activity {
         account.call("account.enroll.createLink", new JSONObject(), (result, error) -> {
             if (!error.isEmpty()) { message(error); return; }
             try {
-                JSONObject qr = new JSONObject(NativeBridge.encodeQr(result.getString("link")));
+                String link = result.getString("link");
+                if (!OfficialAccount.isEnrollmentLink(link)) throw new IllegalStateException();
+                JSONObject qr = new JSONObject(NativeBridge.encodeQr(link));
                 int size = qr.getInt("size");
                 JSONArray rows = qr.getJSONArray("rows");
                 if (!qr.optBoolean("ok") || size <= 0 || size > 177 || rows.length() != size) throw new IllegalStateException();
@@ -447,35 +466,14 @@ public final class AccountActivity extends Activity {
     }
 
     public static String loginLinkOrigin(String input) {
-        if (input == null || !input.startsWith("quietdesk://enroll?") || input.length() > 512) return "";
-        try {
-            Uri uri = Uri.parse(input);
-            if (uri.getFragment() != null || uri.getQueryParameters("s").size() != 1 ||
-                    uri.getQueryParameters("t").size() != 1 || uri.getQueryParameters("f").size() > 1) return "";
-            for (String key : uri.getQueryParameterNames())
-                if (!key.equals("s") && !key.equals("t") && !key.equals("f")) return "";
-            String token = uri.getQueryParameter("t");
-            String encoded = uri.getQueryParameter("s");
-            String pin = uri.getQueryParameter("f");
-            if (encoded == null || !encoded.matches("[A-Za-z0-9_-]+") ||
-                    token == null || !token.matches("[A-Za-z0-9_-]{43}") ||
-                    pin != null && !pin.matches("[0-9a-f]{64}")) return "";
-            String origin = new String(Base64.decode(encoded, Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING), StandardCharsets.UTF_8);
-            URI server = new URI(origin);
-            if (!"https".equals(server.getScheme()) || server.getHost() == null || server.getRawUserInfo() != null ||
-                    server.getRawQuery() != null || server.getRawFragment() != null ||
-                    (server.getRawPath() != null && !server.getRawPath().isEmpty()) || server.getPort() == 0) return "";
-            return origin;
-        } catch (Exception error) { return ""; }
+        return OfficialAccount.isEnrollmentLink(input) ? OfficialAccount.ORIGIN : "";
     }
 
     private void confirmLink(String input) {
         String link = input.trim();
         String origin = loginLinkOrigin(link);
         if (origin.isEmpty()) { message(getString(R.string.acct_invalid_link)); return; }
-        String pin = Uri.parse(link).getQueryParameter("f");
         String detail = getString(R.string.acct_confirm_origin) + "\n\n" + origin;
-        if (pin != null) detail += "\n\n" + getString(R.string.acct_verify_pin) + "\n" + pin;
         ui.alert().setTitle(getString(R.string.acct_confirm_link)).setMessage(detail)
                 .setNegativeButton(getString(android.R.string.cancel), null).setPositiveButton(getString(R.string.hub_login), (d, w) ->
                         act("account.login.link", data("link", link))).show();

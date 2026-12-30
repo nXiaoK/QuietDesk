@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"quietdesk/account-helper/internal/fixture"
 	"quietdesk/account/kernel"
 	accountbridge "quietdesk/account/kernel/bridge"
 )
@@ -23,7 +24,7 @@ func TestAccountProcessMatchesConcurrentIDsAndStopsOnEOF(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-mod=readonly", "-o", binary, ".")
+	build := exec.CommandContext(t.Context(), "go", "build", "-tags=quietdesk_fixture", "-mod=readonly", "-o", binary, ".")
 	if log, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build isolated account helper: %v\n%s", err, log)
 	}
@@ -123,5 +124,15 @@ func TestAccountProcessMatchesConcurrentIDsAndStopsOnEOF(t *testing.T) {
 	case <-cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("stdio shutdown did not cancel an outstanding HTTP call")
+	}
+}
+
+func TestDistributedHelperRejectsLoopbackFlag(t *testing.T) {
+	if fixture.Enabled {
+		t.Skip("fixture-only helper")
+	}
+	err := runAccount([]string{"--state-dir", t.TempDir(), "--test-loopback"}, bytes.NewReader(nil), io.Discard, io.Discard)
+	if err == nil {
+		t.Fatal("distributed helper accepted a test-only override")
 	}
 }

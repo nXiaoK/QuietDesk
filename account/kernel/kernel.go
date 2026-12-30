@@ -90,9 +90,18 @@ type Kernel struct {
 }
 
 func Open(options Options) (*Kernel, error) {
+	if options.DefaultServer == "" && !options.AllowLoopbackHTTP {
+		options.DefaultServer = OfficialOrigin
+	}
+	if options.DefaultServer != "" {
+		canonical, ok := accountOrigin(options.DefaultServer, options.AllowLoopbackHTTP)
+		if !ok {
+			return nil, ErrInvalid
+		}
+		options.DefaultServer = canonical
+	}
 	if !wire.ValidDeviceName(options.Device.Name) || !wire.ValidPlatform(options.Device.Platform) ||
-		options.Device.NativeDeviceID != "" && !wire.ValidDeviceUUID(options.Device.NativeDeviceID) ||
-		options.DefaultServer != "" && !wire.ValidServerURL(options.DefaultServer, options.AllowLoopbackHTTP) {
+		options.Device.NativeDeviceID != "" && !wire.ValidDeviceUUID(options.Device.NativeDeviceID) {
 		return nil, ErrInvalid
 	}
 	source := options.Transport
@@ -114,23 +123,46 @@ func Open(options Options) (*Kernel, error) {
 	}
 	state, err := store.load()
 	reset := errors.Is(err, errCorruptState)
+	// Decide ownership before installing a client, restoring background
+	// workers or exposing cached account, reporting or relay credentials.
+	foreign := false
 	if err == nil {
+		origin, valid := accountOrigin(state.ServerURL, options.AllowLoopbackHTTP)
 		_, pinErr := normalizeFingerprint(state.Fingerprint)
-		if state.ServerURL != "" && !wire.ValidServerURL(state.ServerURL, options.AllowLoopbackHTTP) || pinErr != nil {
-			reset = true
+		foreign = !valid || pinErr != nil || !options.AllowLoopbackHTTP && state.Fingerprint != ""
+		if options.AllowLoopbackHTTP && state.ServerURL == "" && state.Account == nil && state.Fingerprint == "" {
+			foreign = false
+		}
+		if !foreign {
+			state.ServerURL = origin
+			if state.Info.WebURL != "" {
+				web, ok := accountOrigin(state.Info.WebURL, options.AllowLoopbackHTTP)
+				if !ok {
+					foreign = true
+				} else {
+					state.Info.WebURL = web
+				}
+			}
 		}
 	}
-	if reset {
-		if err := store.preserveCorruption(c.Now()); err != nil {
+	if reset || foreign {
+		reason := "corrupt"
+		if foreign {
+			reason = "previous-origin"
+		}
+		if err := store.preserve(reason, c.Now()); err != nil {
 			return nil, err
 		}
 	}
-	if reset || errors.Is(err, os.ErrNotExist) {
+	if reset || foreign || errors.Is(err, os.ErrNotExist) {
 		id, err := newIdentity(random)
 		if err != nil {
 			return nil, err
 		}
 		state = diskState{Identity: id, ServerURL: options.DefaultServer, Settings: Settings{AccountDirect: true}}
+		if foreign {
+			state.Notices = []Notice{{ID: "official-account", Type: "officialAccountRequired", Text: "新版仅支持 QuietDesk 官方账号。已在本机隔离并保留旧账号资料，请重新登录。原设备 ID、账本与节点归属不会自动迁移。", At: c.Now().Unix()}}
+		}
 		if reset {
 			state.Notices = []Notice{{ID: "state-reset", Type: "stateReset", Text: "已保留损坏的账号文件，请重新登录", At: c.Now().Unix()}}
 		}

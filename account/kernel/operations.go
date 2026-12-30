@@ -122,7 +122,7 @@ func (k *Kernel) CreateEnrollmentLink(ctx context.Context) (EnrollmentLink, erro
 		return EnrollmentLink{}, err
 	}
 	link, err := wire.ParseEnrollmentLink(reply.Link, k.loopback)
-	if err != nil || link.Token != reply.Token || reply.ExpiresAt <= active.client.now().Unix() ||
+	if err != nil || !validEnrollment(link, k.loopback) || link.Token != reply.Token || reply.ExpiresAt <= active.client.now().Unix() ||
 		reply.ExpiresAt > active.client.now().Add(5*time.Minute+5*time.Second).Unix() {
 		return EnrollmentLink{}, ErrInternal
 	}

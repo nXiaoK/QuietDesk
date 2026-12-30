@@ -14,7 +14,7 @@ final class GuestSession: ObservableObject {
 
     @Published private(set) var running = false
     @Published private(set) var exiting = false
-    @Published private(set) var status = "请输入技术员提供的账号服务器地址。"
+    @Published private(set) var status = "生成协助码，或输入技术员提供的协助码。"
     @Published private(set) var invitationCode: String?
     @Published private(set) var technician: String?
     private(set) var lastState = "ready"
@@ -72,7 +72,17 @@ final class GuestSession: ObservableObject {
         self.onExit = onExit
     }
 
+    func start(code: String?) {
+        start(.init(), code: code)
+    }
+
+    #if QUIETDESK_FIXTURE
     func start(server: String, code: String?) {
+        start(.init(server: server), code: code)
+    }
+    #endif
+
+    private func start(_ opening: GuestHelper.Open, code: String?) {
         guard !running, !exiting else { return }
         do {
             let helper = try GuestHelper(executable: executable)
@@ -81,7 +91,7 @@ final class GuestSession: ObservableObject {
             running = true
             status = "正在连接账号服务器…"
             worker = Task {
-                do { try await run(helper, server: server, code: code) }
+                do { try await run(helper, opening: opening, code: code) }
                 catch is CancellationError {}
                 catch { if !Task.isCancelled { finish(error.localizedDescription) } }
             }
@@ -183,8 +193,8 @@ final class GuestSession: ObservableObject {
         }
     }
 
-    private func run(_ helper: GuestHelper, server: String, code: String?) async throws {
-        let _: Bool = try await helper.request(GuestHelper.Open(server: server))
+    private func run(_ helper: GuestHelper, opening: GuestHelper.Open, code: String?) async throws {
+        let _: Bool = try await helper.request(opening)
         try Task.checkCancellation()
         let initial: TemporaryAssistance.Request
         if let code {

@@ -18,6 +18,7 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 import local.quietdesk.mobile.MobileStrings;
 import local.quietdesk.mobile.R;
+import local.quietdesk.mobile.account.OfficialAccount;
 import local.quietdesk.mobile.core.NativeBridge;
 import org.json.JSONObject;
 
@@ -42,6 +43,10 @@ public final class SecureCredentialStore {
     private static final String HOST_TRUST_PREFIX = "host_trust_";
     private static final String PROXY_ALIAS = "quietdesk_proxy_aes_v1";
     private static final String ACCOUNT_ALIAS = "quietdesk_account_aes_v1";
+    // The previous encrypted records only identify a user UUID and a peer.
+    // Neither proves which server issued them. Preserve those slots without
+    // attempting to restore them when the user signs in to QuietDesk.
+    private static final String OFFICIAL_APPROVAL = "id_official_approved_";
     private static final String ACCOUNT_KEY = "account_storage_key_v1";
     private static final String PREFS_NAME = "quietdesk_encrypted_secrets";
     private static final int GCM_IV_BYTES = 12;
@@ -189,29 +194,32 @@ public final class SecureCredentialStore {
     }
 
     public void deleteApprovedConnection(String recordId) {
-        prefs.edit().remove("approved_" + recordId).remove("id_approved_" + recordId).apply();
+        prefs.edit().remove("approved_" + recordId).remove("id_approved_" + recordId)
+                .remove(OFFICIAL_APPROVAL + recordId).apply();
     }
 
     public void saveIDApproval(String recordId, int nid, JSONObject grant) throws Exception {
         String code = NativeBridge.normalizePairingCode(grant.getString("code"));
         if (code.isEmpty()) throw new IllegalArgumentException(MobileStrings.get(R.string.credentials_invalid));
         JSONObject data = new JSONObject()
+                .put("origin", OfficialAccount.ORIGIN)
                 .put("nid", nid)
                 .put("id", UUID.fromString(grant.getString("id")).toString())
                 .put("code", code)
                 .put("accountId", UUID.fromString(grant.getString("accountId")).toString())
                 .put("peer", UUID.fromString(grant.getString("peer")).toString());
-        if (!prefs.edit().putString("id_approved_" + recordId, encrypt(data.toString())).commit()) {
+        if (!prefs.edit().putString(OFFICIAL_APPROVAL + recordId, encrypt(data.toString())).commit()) {
             throw new IllegalStateException(MobileStrings.get(R.string.credentials_approved_save));
         }
     }
 
     public JSONObject loadIDApproval(String recordId, int nid, String accountId) {
-        String plaintext = decrypt(prefs.getString("id_approved_" + recordId, null));
+        String plaintext = decrypt(prefs.getString(OFFICIAL_APPROVAL + recordId, null));
         if (plaintext == null) return null;
         try {
             JSONObject data = new JSONObject(plaintext);
-            return data.optInt("nid") == nid && accountId.equals(data.optString("accountId")) ? data : null;
+            return OfficialAccount.ORIGIN.equals(data.optString("origin")) && data.optInt("nid") == nid
+                    && accountId.equals(data.optString("accountId")) ? data : null;
         } catch (Exception ignored) {
             return null;
         }

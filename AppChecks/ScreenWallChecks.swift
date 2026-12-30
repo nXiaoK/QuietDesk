@@ -48,7 +48,7 @@ struct ScreenWallChecks {
                                      online: true, status: .connectable)
         let second = AccountPeerState(uuid: UUID(), nid: 210_000_002, name: "Synthetic B", platform: "macos",
                                       online: true, status: .connectable)
-        let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://screen-wall.invalid"),
+        let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: OfficialAccount.origin),
             account: .init(id: UUID(), username: "fixture", displayName: "Synthetic Account"),
             device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [first, second])
         let bridge = OfflineBridge()

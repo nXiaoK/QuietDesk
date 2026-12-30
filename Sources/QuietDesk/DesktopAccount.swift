@@ -1,23 +1,18 @@
 import Foundation
 import QuietDeskCore
 
-/// A reconnect, a newly offered certificate or a different installation invalidates
-/// the old view even if the server URL and visible account name stayed the same.
+/// A reconnect or a different installation invalidates the old view.
 struct WorkspaceAccountIdentity: Equatable {
-    let server: String
     let account: UUID?
     let device: UUID?
     let phase: AccountPhase?
     let epoch: UInt64?
-    let pin: AccountModel.ServerPin?
 
     @MainActor init(_ model: AccountModel) {
-        server = model.configuredServer
         account = model.snapshot?.account?.id
         device = model.snapshot?.device.uuid
         phase = model.snapshot?.phase
         epoch = model.snapshot?.directoryEpoch
-        pin = model.pendingPin
     }
 }
 
@@ -39,8 +34,16 @@ extension WorkspacePanels {
             resetFields()
         }
         let state = account.snapshot
-        let notices: [RPC.OptionName] = (state?.notices ?? []).map { .init(id: rowID("accountNotice:" + $0.id), name: $0.text) }
-        var result = RPC.AccountState(busy: account.busy || notesTask != nil, unavailable: account.transportError != nil,
+        let notices: [RPC.OptionName] = (state?.notices ?? []).map { notice in
+            let text = notice.type == "officialAccountRequired"
+                ? t("原账号资料已在本机隔离保留。请登录官方账号，旧设备 ID、信任与额度不会迁移。",
+                    "Your previous account data is stored separately on this Mac. Sign in to QuietDesk again. Device IDs, trust and quotas do not transfer.")
+                : notice.text
+            return .init(id: rowID("accountNotice:" + notice.id), name: text)
+        }
+        // Wait for the kernel to classify saved state before offering an initial probe.
+        let restoring = account.active && state == nil && account.transportError == nil
+        var result = RPC.AccountState(busy: restoring || account.busy || notesTask != nil, unavailable: account.transportError != nil,
             error: account.transportError ?? account.actionError ?? state?.login.error?.message, notices: notices)
         guard !result.unavailable else { return result }
         guard let state, let profile = state.account, account.isLoggedIn else {

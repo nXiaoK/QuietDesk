@@ -225,7 +225,7 @@ private final class MobileBroadcastApproval: ObservableObject {
         guard let owner = MobileAccountMembership(account.snapshot) else { return }
         guard let server = account.snapshot?.server, !server.pinned,
               let origin = BroadcastGuestService.origin(server.url) else {
-            status = "共享需要受系统信任的 HTTPS 账号服务器。当前服务器使用了证书指纹或无效的 HTTPS 地址。"
+            status = "请连接官方账号服务后再发起共享。"
             return
         }
         let token = SymmetricKey(size: .bits256).withUnsafeBytes {

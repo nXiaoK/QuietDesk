@@ -218,30 +218,10 @@ impl ViewerTarget {
 }
 
 fn valid_web_url(raw: &str, base_url: &str) -> Answer<String> {
-    let url = raw.trim();
-    let base = base_url.trim().trim_end_matches('/');
-    if url.is_empty() || url.len() > 2048 || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
-        return Err("网页地址无效".into());
+    if !quietdesk_desktop_native::account::web_allowed(base_url, raw) {
+        return Err("仅允许打开 QuietDesk 官方账号页面".into());
     }
-    let allowed_scheme = url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:");
-    if !allowed_scheme {
-        return Err("仅允许打开 HTTPS 账号服务页面".into());
-    }
-    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("网页地址格式无效".into());
-    }
-    if !base.is_empty() {
-        let base_origin =
-            base.split_once("://").map(|(scheme, rest)| format!("{scheme}://{}", rest.split(['/', '?', '#']).next().unwrap_or(""))).unwrap_or_default();
-        let same_origin =
-            url == base_origin || url.strip_prefix(&base_origin).is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'));
-        if !same_origin {
-            return Err("网页地址与当前账号服务器不一致".into());
-        }
-    }
-    Ok(url.to_owned())
+    Ok(raw.to_owned())
 }
 
 pub(super) fn open_auth(raw: &str, base_url: &str) -> Answer<()> {

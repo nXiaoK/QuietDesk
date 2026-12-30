@@ -87,6 +87,27 @@ struct AccountAddressBookChecks {
         book.stage(ref, value: .init(alias: "Local draft"), baseVersion: 0, base: nil, generation: oldGeneration)
         precondition(book.pendingCount == 1)
         book.invalidate()
+
+        // Seed an earlier installation with the same issuer and account IDs and
+        // a real offline draft. It must stay isolated across login and restart.
+        let scope = AccountAddressBook.Scope(serverID: "fixture-server", accountID: account.uuidString.lowercased())
+        let legacyKey = "account.addressBook.\(scope.serverID).\(scope.accountID)"
+        let saved = defaults.data(forKey: scope.storageKey)!
+        let migrationSuite = name + ".migration"
+        let legacy = UserDefaults(suiteName: migrationSuite)!
+        defer { legacy.removePersistentDomain(forName: migrationSuite) }
+        legacy.set(saved, forKey: legacyKey)
+        let migratedFixture = BookFixture(account: account)
+        for _ in 0..<2 {
+            let migrated = AccountAddressBook(defaults: legacy)
+            migrated.reconcile(snapshot(account, reachable: true), through: migratedFixture)
+            try await until { migrated.available }
+            precondition(migrated.pendingCount == 0 && migrated.title(first) == "Workshop")
+            migrated.reconcile(nil, through: migratedFixture)
+        }
+        let migratedWrites = await migratedFixture.mutationIDs()
+        precondition(migratedWrites.isEmpty && legacy.data(forKey: legacyKey) == saved)
+        print("PASS isolated earlier address book survives login and restart without draft replay")
         await fixture.changeAccount(other)
         book.reconcile(snapshot(other, reachable: false), through: fixture)
         try await until { book.available }

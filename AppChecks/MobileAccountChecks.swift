@@ -15,6 +15,7 @@ struct MobileAccountChecks {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try checkOfficialLogin()
         try await checkRelaySwitch()
         try checkDesktopRelayAssist()
         try checkRelayQuality()
@@ -23,6 +24,40 @@ struct MobileAccountChecks {
         try checkHistory()
         try await checkDownloads(in: root)
         try checkAccountAliases(in: root)
+    }
+
+    private static func checkOfficialLogin() throws {
+        let origin = "https://desk.xiaok.eu.org"
+        let token = String(repeating: "A", count: 43)
+        func link(_ server: String) -> String {
+            let base = Data(server.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "=", with: "")
+            return "quietdesk://enroll?s=\(base)&t=\(token)"
+        }
+        for valid in [origin, origin + ":443", origin.uppercased()] {
+            try require(MobileEnrollmentLink(link(valid))?.server.absoluteString == origin, "Official login QR was rejected")
+        }
+        for invalid in ["http://desk.xiaok.eu.org", origin + ".invalid", origin + ":444", origin + "@elsewhere.invalid",
+                        origin + "/login", origin + "?next=elsewhere", origin + "#fragment", "https://127.0.0.1"] {
+            try require(MobileEnrollmentLink(link(invalid)) == nil, "Enrollment link changed service")
+        }
+        let localFixture = link("https://127.0.0.1:14001") + "&f=" + String(repeating: "a", count: 64)
+        try require(MobileEnrollmentLink(localFixture) == nil, "Fixture overrides leaked into the normal client")
+        for extra in ["&f=" + String(repeating: "a", count: 64), "&t=" + token, "&s=QQ", "&more=1", "#", "="] {
+            try require(MobileEnrollmentLink(link(origin) + extra) == nil, "Unexpected enrollment parameter accepted")
+        }
+        let member = AccountProfileState(id: UUID(), username: "test", displayName: "Test")
+        let device = AccountLocalDeviceState(uuid: UUID(), name: "Synthetic")
+        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: origin), account: member,
+                                         device: device, directoryEpoch: 1)
+        guard let scope = MobileHubScope(state) else { throw DeskError.invalid("Missing account scope") }
+        let path = "/link/" + token + "#nodes"
+        let other = origin + ".invalid"
+        try require(scope.webDestination(origin + path, base: origin, section: .nodes) != nil &&
+                    scope.webDestination(other + path, base: other, section: .nodes) == nil &&
+                    scope.webDestination(origin + path, base: origin, section: .billing) == nil,
+                    "One-time management link accepted the wrong origin or destination")
+        print("PASS iOS official origin, enrollment QR and scoped management links")
     }
 
     private static func checkDesktopRelayAssist() throws {

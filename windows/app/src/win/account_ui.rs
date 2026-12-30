@@ -21,7 +21,6 @@ pub(super) enum Action {
     IdSetting,
     IdLists { owner: Membership, updated: bool },
     IdReport(Membership),
-    Probe(String),
     Web,
     LineWeb(Membership),
 }
@@ -38,7 +37,6 @@ pub(super) struct Ui {
     queue: mpsc::Sender<Done>,
     result: mpsc::Receiver<Done>,
     pub dirty: bool,
-    pub pin: Option<(String, String)>,
     pub message: String,
     pub id_message: String,
     pub id_lists: Option<(Membership, super::account_id_ui::Lists)>,
@@ -47,7 +45,7 @@ pub(super) struct Ui {
 impl Default for Ui {
     fn default() -> Self {
         let (queue, result) = mpsc::channel();
-        Self { queue, result, dirty: false, pin: None, message: String::new(), id_message: String::new(), id_lists: None }
+        Self { queue, result, dirty: false, message: String::new(), id_message: String::new(), id_lists: None }
     }
 }
 

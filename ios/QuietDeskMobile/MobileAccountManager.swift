@@ -159,7 +159,6 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         let storageKey: Data
         let stateDir: String
         let device: Device
-        let defaultServer: String
         let foreground: Bool
         let outboundProxy: OutboundProxy?
     }
@@ -187,7 +186,6 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     private let transport: MobileAccountTransport
     private let stateDirectory: URL
     private let loadKey: @Sendable () throws -> Data
-    private let defaultServer: String
     private let defaults: UserDefaults?
     private let incidentMonitor: AppleIncidentMonitor?
     private let device: Startup.Device
@@ -198,28 +196,26 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     public convenience init() {
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("QuietDeskMobile/Account", isDirectory: true)
-        let supplied = Bundle.main.object(forInfoDictionaryKey: "QuietDeskAccountServer") as? String ?? ""
         let device = UIDevice.current
-        self.init(native: MobileAccountCABI(), directory: directory, defaultServer: supplied, defaults: .standard,
+        self.init(native: MobileAccountCABI(), directory: directory, defaults: .standard,
                   device: .init(name: "QuietDesk \(device.model)", model: device.model,
                                 appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
                                 osVersion: device.systemVersion),
                   loadKey: { try MobileAccountStorageKey.loadOrCreate() })
     }
     #else
-    public convenience init(dylibPath: String, directory: URL, storageKey: Data, defaultServer: String = "") throws {
-        self.init(native: try MobileAccountCABI(dylibPath: dylibPath), directory: directory, defaultServer: defaultServer,
+    public convenience init(dylibPath: String, directory: URL, storageKey: Data) throws {
+        self.init(native: try MobileAccountCABI(dylibPath: dylibPath), directory: directory,
                   defaults: nil, device: .init(name: "iOS interop fixture", model: "Synthetic iPhone",
                                                 appVersion: "0.8.0", osVersion: "17"),
                   loadKey: { storageKey })
     }
     #endif
 
-    private init(native: MobileAccountCABI, directory: URL, defaultServer: String,
+    private init(native: MobileAccountCABI, directory: URL,
                  defaults: UserDefaults?, device: Startup.Device, loadKey: @escaping @Sendable () throws -> Data) {
         self.transport = MobileAccountTransport(native: native)
         self.stateDirectory = directory
-        self.defaultServer = defaultServer
         self.defaults = defaults
         self.incidentMonitor = defaults.map { AppleIncidentMonitor(defaults: $0) }
         self.addressBook = AccountAddressBook(defaults: defaults ?? UserDefaults(suiteName: directory.path) ?? .standard)
@@ -275,9 +271,9 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         runtimeError = nil
         let initialForeground = foreground
         let usesAppConfiguration = defaults != nil
-        let task = Task.detached(priority: .userInitiated) { [transport, loadKey, stateDirectory, defaultServer, device] in
+        let task = Task.detached(priority: .userInitiated) { [transport, loadKey, stateDirectory, device] in
             let config = Startup(storageKey: try loadKey(), stateDir: stateDirectory.path, device: device,
-                                 defaultServer: defaultServer, foreground: initialForeground,
+                                 foreground: initialForeground,
                                  outboundProxy: usesAppConfiguration ? try OutboundProxyRouting.proxy(.account) : nil)
             try await transport.start(JSONEncoder().encode(config))
         }
@@ -355,6 +351,11 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
             addressBook.reconcile(snapshot, through: transport)
             return
         }
+        #if !os(macOS) || !QUIETDESK_FIXTURE
+        guard OfficialAccount.isOrigin(next.server.url), !next.server.pinned else {
+            throw DeskError.invalid("账号服务地址无效，请重新登录。")
+        }
+        #endif
         executor.reconcile(next, previouslyRevoked: snapshot?.revocationCutoffs ?? [:])
         addressBook.reconcile(next, through: transport)
         snapshot = next
@@ -362,24 +363,30 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         defaults?.set(!next.server.url.isEmpty || next.account != nil, forKey: Self.resumeKey)
     }
 
+    public func refreshLoginOptions() async throws {
+        guard snapshot?.phase == .loggedOut else { return }
+        let probe: ServerProbe = try await call("account.server.set", params: ["url": OfficialAccount.origin])
+        guard !probe.needsPin else { throw DeskError.invalid("无法验证官方账号服务的证书。") }
+        try await refresh()
+    }
+
+    #if os(macOS) && QUIETDESK_FIXTURE
+    // The macOS interop harness loads a separate fixture library. No address
+    // or certificate override is compiled into the iOS app.
     public func configureServer(_ url: String, fingerprint: String? = nil) async throws -> ServerProbe {
+        guard MobileEnrollmentLink.fixtureOrigin(url) else {
+            throw DeskError.invalid("测试服务必须位于本机")
+        }
         var params = ["url": url]
         if let fingerprint { params["fingerprint"] = fingerprint }
         let result: ServerProbe = try await call("account.server.set", params: params)
         if !result.needsPin {
-            if snapshot?.server.url != url {
-                addressBook.invalidate()
-            }
+            if snapshot?.server.url != url { addressBook.invalidate() }
             try await refresh()
         }
         return result
     }
-
-    public func clearServer() async throws {
-        try await checked("account.server.clear", params: Empty())
-        addressBook.invalidate()
-        try await refresh()
-    }
+    #endif
 
     public func login(username: String, password: String, totp: String? = nil) async throws {
         var params = ["username": username, "password": password]
@@ -390,6 +397,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     public func login(link: String) async throws {
+        guard MobileEnrollmentLink(link) != nil else { throw DeskError.invalid("请使用官方账号的登录二维码。") }
         let result: Accepted = try await call("account.login.link", params: ["link": link])
         guard result.accepted else { throw DeskError.invalid("账号登录请求未被接受") }
         try await refresh()
@@ -416,7 +424,9 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     }
 
     public func createLink() async throws -> IssuedLink {
-        try await call("account.enroll.createLink", params: Empty())
+        let issued: IssuedLink = try await call("account.enroll.createLink", params: Empty())
+        guard MobileEnrollmentLink(issued.link) != nil else { throw DeskError.invalid("无法生成登录二维码。") }
+        return issued
     }
 
     public func lookup(_ userCode: String) async throws -> PendingDevice {

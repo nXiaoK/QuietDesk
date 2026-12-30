@@ -17,6 +17,8 @@ import (
 	"quietdesk/relay"
 )
 
+const officialAccount = "https://desk.xiaok.eu.org"
+
 func startEnrolled(dir string, check bool) error {
 	path := func(name string) string { return filepath.Join(dir, "credentials", name) }
 	raw, err := relay.ReadEnrollmentFile(path("config.json"), 65536)
@@ -24,7 +26,7 @@ func startEnrolled(dir string, check bool) error {
 		return errors.New("cannot read enrollment; run enroll first")
 	}
 	var cfg relay.InstalledRelay
-	if err = json.Unmarshal(raw, &cfg); err != nil {
+	if err = json.Unmarshal(raw, &cfg); err != nil || !enrollmentOrigin(cfg.Server) {
 		return errors.New("invalid relay configuration")
 	}
 	address, err := cfg.Endpoint()
@@ -60,13 +62,13 @@ func enrollmentCommand(args []string, stdin io.Reader) error {
 		port = uint16(n)
 		return nil
 	})
-	server := f.String("server", "", "HTTPS account server origin")
+	server := f.String("server", "", "official account origin (compatibility)")
 	token := f.String("token", "", "short-lived one-time token")
 	readToken := f.Bool("token-stdin", false, "read one-time token from stdin")
 	configure := f.Bool("configure-only", false, "register without starting")
 	check := f.Bool("check-config", false, "validate without listening")
 	if f.Parse(args[1:]) != nil || f.NArg() != 0 || *dir == "" {
-		return errors.New("usage: quietdesk-relay enroll --server https://... --token-stdin [--port 1..65535] [--expect-node ID] [--dir path] [--configure-only] or serve [--dir path]; use --install-systemd node instead of --dir for a Linux service")
+		return errors.New("usage: quietdesk-relay enroll --token-stdin [--port 1..65535] [--expect-node ID] [--dir path] [--configure-only] or serve [--dir path]; use --install-systemd node instead of --dir for a Linux service")
 	}
 	install, manual := false, false
 	f.Visit(func(option *flag.Flag) {
@@ -75,6 +77,15 @@ func enrollmentCommand(args []string, stdin io.Reader) error {
 	})
 	if args[0] == "serve" && (*configure || *readToken || *server != "" || *token != "" || port != 0 || expected != "") {
 		return errors.New("serve reads an existing enrollment")
+	}
+	if args[0] == "enroll" {
+		if *server == "" {
+			*server = officialAccount
+		}
+		// Validate old generated commands before reading a one-time token.
+		if !enrollmentOrigin(*server) {
+			return errors.New("invalid QuietDesk account origin")
+		}
 	}
 	if install {
 		if expected != "" && expected != *unit {

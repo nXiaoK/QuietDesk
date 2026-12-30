@@ -16,7 +16,12 @@ enum IOSBroadcastChecks {
     private static func checkMailbox(_ folder: URL) throws {
         let mailbox = BroadcastMailbox(folder: folder)
         try expectRejection { _ = try mailbox.consume() }
-        let origin = URL(string: "https://example.invalid")!
+        let foreign = BroadcastInvitation(id: UUID(), origin: URL(string: "https://example.invalid")!,
+                                          token: "synthetic", invite: "legacy", startBefore: .now.addingTimeInterval(60))
+        try mailbox.arm(foreign)
+        try expectRejection { _ = try mailbox.consume() }
+        precondition(mailbox.status(for: foreign.id) == nil)
+        let origin = URL(string: OfficialAccount.origin)!
         let expired = BroadcastInvitation(id: UUID(), origin: origin, token: "synthetic", invite: "expired",
                                           startBefore: .now.addingTimeInterval(-1))
         try mailbox.arm(expired)

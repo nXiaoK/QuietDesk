@@ -273,7 +273,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
         let login = |role: &str, username: &str, password: &str| -> std::result::Result<Account, String> {
             let key = *PairingKey::generate().map_err(|error| error.to_string())?.bytes();
             let account =
-                Account::new_in(root.join(role), key, format!("{role} ID fixture"), "", false, ShareState::default(), None).map_err(|error| error.message)?;
+                Account::new_in(root.join(role), key, format!("{role} ID fixture"), "", true, ShareState::default(), None).map_err(|error| error.message)?;
             account.request("account.server.set", json!({"url":fixture.origin,"fingerprint":fixture.fingerprint})).map_err(|error| error.message)?;
             account.request("account.login.password", json!({"username":username,"password":password})).map_err(|error| error.message)?;
             account.wake();

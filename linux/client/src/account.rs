@@ -67,6 +67,15 @@ impl Bridge {
 
     /// Opens the account kept in `dir`, which only one process can use at a time.
     pub fn open_at(dir: PathBuf, name: &str, caps: &[&str]) -> Result<Self> {
+        Self::launch(dir, name, caps, false)
+    }
+
+    #[cfg(test)]
+    pub fn open_fixture(dir: PathBuf, name: &str, caps: &[&str]) -> Result<Self> {
+        Self::launch(dir, name, caps, true)
+    }
+
+    fn launch(dir: PathBuf, name: &str, caps: &[&str], fixture: bool) -> Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let metadata = fs::symlink_metadata(&dir)?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
@@ -84,8 +93,13 @@ impl Bridge {
             .parent()
             .ok_or("没有找到可执行文件所在目录")?
             .join("../lib/quietdesk/quietdesk-account-bridge");
-        let mut child = Command::new(&helper)
-            .arg("--account")
+        let mut command = Command::new(&helper);
+        command.arg("--account");
+        #[cfg(test)]
+        if fixture {
+            command.arg("--test-loopback");
+        }
+        let mut child = command
             .arg("--state-dir")
             .arg(dir.join("kernel"))
             .stdin(Stdio::piped())
@@ -119,6 +133,26 @@ impl Bridge {
                 },
             }),
         )?;
+        if !fixture {
+            let state = bridge.request("account.state", json!({}))?;
+            if !state["server"]["url"]
+                .as_str()
+                .is_some_and(quietdesk_core::account::official_origin)
+            {
+                return Err("账号来源无效，请更新账号辅助程序".into());
+            }
+            if state["notices"].as_array().is_some_and(|notices| {
+                notices
+                    .iter()
+                    .any(|notice| notice["type"] == "officialAccountRequired")
+            }) && state["phase"] == "loggedOut"
+            {
+                eprintln!(
+                    "新版仅支持 QuietDesk 官方账号。已在本机隔离并保留旧账号资料，请重新登录。原设备 ID、账本与节点归属不会自动迁移。"
+                );
+                bridge.set_reporting_hint(false)?;
+            }
+        }
         Ok(bridge)
     }
 }

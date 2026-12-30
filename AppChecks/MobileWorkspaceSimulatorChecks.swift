@@ -202,7 +202,7 @@ private final class MobileWorkspaceScene: UIResponder, UIWindowSceneDelegate {
     }
 
     private func switching(_ window: UIWindow) async throws {
-        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://example.invalid"),
+        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: OfficialAccount.origin),
             account: .init(id: UUID(), username: "demo", displayName: "Synthetic"),
             device: .init(uuid: UUID(), name: "Test"), directoryEpoch: 1)
         guard let login = MobileHubScope(state) else { throw Failure(check: "missing switch owner") }
@@ -353,7 +353,7 @@ private final class MobileWorkspaceScene: UIResponder, UIWindowSceneDelegate {
         for value in ["0","-1","1024.000001","100e3","12.1234567"] {
             try require(MobileTrafficAmount.threshold(value, unit: .gb) == nil, "invalid threshold")
         }
-        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://example.invalid"),
+        let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: OfficialAccount.origin),
             account: .init(id: UUID(), username: "demo", displayName: "Synthetic"),
             device: .init(uuid: UUID(), name: "Test"), directoryEpoch: 1)
         guard let owner = MobileHubScope(state) else { throw Failure(check: "missing hub owner") }
@@ -381,10 +381,11 @@ private final class MobileWorkspaceScene: UIResponder, UIWindowSceneDelegate {
                     MobileTrafficAmount.percent(hub.plaza[1].load) == "—", "regional filter or favorite selection")
         let region = try MobileHubCommand.change(.region("East"), in: hub, scope: owner)
         try require(consent.revision == 3 && consent.consent == true && region.revision == 5 && region.consent == nil, "command rev")
-        let base = "https://web.invalid"
+        let base = OfficialAccount.origin
         let token = String(repeating: "x", count: 43)
         try require(owner.webDestination(base + "/link/" + token + "#nodes", base: base, section: .nodes) != nil &&
                     owner.webDestination(base + "/link/" + token + "#billing", base: base, section: .nodes) == nil &&
+                    owner.webDestination(base + ".wrong/link/" + token + "#nodes", base: base + ".wrong", section: .nodes) == nil &&
                     owner.webDestination(base + ".wrong/link/" + token + "#nodes", base: base, section: .nodes) == nil, "untrusted link")
         return charging
     }

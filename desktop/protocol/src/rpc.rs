@@ -520,9 +520,7 @@ pub enum AssistStep {
 #[serde(rename_all = "camelCase")]
 pub enum AccountStep {
     Retry,
-    ClearServer,
-    Trust,
-    Reject,
+    Probe,
     Verify,
     Register,
     Forgot,
@@ -2645,17 +2643,9 @@ pub struct AssistRequest {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServerIdentity {
-    pub url: String,
-    pub fingerprint: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountLogin {
     pub url: String,
     pub configured: bool,
-    pub can_clear: bool,
     pub register: bool,
     pub forgot: bool,
     pub verify: bool,
@@ -2666,8 +2656,6 @@ pub struct AccountLogin {
     pub expires: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pin: Option<ServerIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
 }
@@ -2781,12 +2769,6 @@ pub struct AccountRequest {
     pub step: AccountStep,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ServerAddress {
-    pub url: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -3028,7 +3010,6 @@ pub enum Operation {
     BenchmarkAction(BenchmarkRequest),
     AssistAction(AssistRequest),
     AccountAction(AccountRequest),
-    SetAccountServer(ServerAddress),
     SignIn(SignIn),
     SignInLink(AccountLink),
     SetAccountDirect(AccountDirect),

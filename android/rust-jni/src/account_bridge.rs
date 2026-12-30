@@ -376,6 +376,15 @@ impl Kernel {
             && !self.stopped.load(Ordering::Acquire)
             && let Ok(mut next) = serde_json::from_value::<AccountState>(result.clone())
         {
+            // The production Go helper publishes canonical, system-trusted origins.
+            // Prevent an incompatible helper from enabling host trust or telemetry.
+            #[cfg(target_os = "android")]
+            if next.server.url != quietdesk_core::account::OFFICIAL_ORIGIN
+                || result["server"]["pinned"] != false
+            {
+                self.invalidate();
+                return;
+            }
             self.state.send_if_modified(|current| {
                 if generation == self.generation.load(Ordering::Acquire) && next.rev > current.rev {
                     let enrollment_changed = next.enrollment() != current.enrollment();
@@ -521,6 +530,7 @@ pub fn execute(input: &str) -> String {
     if input.len() > MAX_REQUEST {
         return error_response(id, "invalid", "账号请求过大");
     }
+    #[cfg(not(target_os = "android"))]
     if operation == "account.setLibraryPath" {
         let Some(path) = request["params"]["path"].as_str().filter(|p| !p.is_empty()) else {
             return error_response(id, "invalid", "缺少动态库路径");

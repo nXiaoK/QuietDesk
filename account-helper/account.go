@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"quietdesk/account-helper/internal/fixture"
 	"quietdesk/account/kernel"
 	accountbridge "quietdesk/account/kernel/bridge"
 )
@@ -20,7 +21,10 @@ func runAccount(args []string, in io.Reader, out, stderr io.Writer) error {
 	flags := flag.NewFlagSet("QuietDeskAccountHelper --account", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	stateDir := flags.String("state-dir", "", "private account state directory")
-	allowLoopback := flags.Bool("test-loopback", false, "allow isolated loopback HTTP test services")
+	var allowLoopback bool
+	if fixture.Enabled {
+		flags.BoolVar(&allowLoopback, "test-loopback", true, "allow only isolated loopback services")
+	}
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -28,7 +32,10 @@ func runAccount(args []string, in io.Reader, out, stderr io.Writer) error {
 		return errors.New("account mode requires an absolute --state-dir")
 	}
 	log.SetOutput(io.Discard)
-	return serveAccount(in, out, *stateDir, *allowLoopback)
+	if fixture.Enabled && !allowLoopback {
+		return errors.New("fixture helpers only support loopback services")
+	}
+	return serveAccount(in, out, *stateDir, allowLoopback)
 }
 
 func serveAccount(in io.Reader, out io.Writer, directory string, allowLoopbackHTTP bool) error {

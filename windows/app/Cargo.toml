@@ -23,6 +23,7 @@ required-features = ["portable-assistance"]
 
 [features]
 desktop-workspace = []
+account-fixtures = []
 portable-assistance = [
     "dep:quietdesk-assist-sdk",
     "windows/Win32_System_Console",

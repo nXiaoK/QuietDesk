@@ -49,7 +49,7 @@ enum RPC {
     enum BenchmarkPhase: String, Codable, Sendable, CaseIterable { case ready, connecting, measuring, completed, failed, skipped }
     enum BenchmarkKind: String, Codable, Sendable, CaseIterable { case session, reachability }
     enum AssistStep: String, Codable, Sendable, CaseIterable { case create, claim, reveal, hide, copy, present, stop }
-    enum AccountStep: String, Codable, Sendable, CaseIterable { case retry, clearServer, trust, reject, verify, register, forgot, deviceCode, cancelLogin, logout, web, copyId, createEnrollment, copyEnrollment, hideEnrollment, syncBook, dismissNotice }
+    enum AccountStep: String, Codable, Sendable, CaseIterable { case retry, probe, verify, register, forgot, deviceCode, cancelLogin, logout, web, copyId, createEnrollment, copyEnrollment, hideEnrollment, syncBook, dismissNotice }
     enum AccountDeviceStep: String, Codable, Sendable, CaseIterable { case rename, remove }
     enum AccountSharing: String, Codable, Sendable, CaseIterable { case incidents, connections }
     enum NoteStep: String, Codable, Sendable, CaseIterable { case list, send, open, cancel, delete }
@@ -1525,15 +1525,9 @@ enum RPC {
         var code: String?
     }
 
-    struct ServerIdentity: Codable, Equatable, Sendable {
-        var url: String
-        var fingerprint: String
-    }
-
     struct AccountLogin: Codable, Equatable, Sendable {
         var url: String
         var configured: Bool
-        var canClear: Bool
         var register: Bool
         var forgot: Bool
         var verify: Bool
@@ -1541,7 +1535,6 @@ enum RPC {
         var message: String?
         var expires: Int64?
         var code: String?
-        var pin: ServerIdentity?
         var hint: String?
     }
 
@@ -1619,10 +1612,6 @@ enum RPC {
     struct AccountRequest: Codable, Equatable, Sendable {
         var step: AccountStep
         var id: String?
-    }
-
-    struct ServerAddress: Codable, Equatable, Sendable {
-        var url: String
     }
 
     struct SignIn: Codable, Equatable, Sendable {
@@ -1911,7 +1900,6 @@ enum RPC {
         case benchmarkAction(BenchmarkRequest)
         case assistAction(AssistRequest)
         case accountAction(AccountRequest)
-        case setAccountServer(ServerAddress)
         case signIn(SignIn)
         case signInLink(AccountLink)
         case setAccountDirect(AccountDirect)
@@ -2028,7 +2016,6 @@ enum RPC {
             case "benchmarkAction": self = .benchmarkAction(try box.decode(BenchmarkRequest.self, forKey: .data))
             case "assistAction": self = .assistAction(try box.decode(AssistRequest.self, forKey: .data))
             case "accountAction": self = .accountAction(try box.decode(AccountRequest.self, forKey: .data))
-            case "setAccountServer": self = .setAccountServer(try box.decode(ServerAddress.self, forKey: .data))
             case "signIn": self = .signIn(try box.decode(SignIn.self, forKey: .data))
             case "signInLink": self = .signInLink(try box.decode(AccountLink.self, forKey: .data))
             case "setAccountDirect": self = .setAccountDirect(try box.decode(AccountDirect.self, forKey: .data))
@@ -2335,9 +2322,6 @@ enum RPC {
                 try box.encode(value, forKey: .data)
             case .accountAction(let value):
                 try box.encode("accountAction", forKey: .kind)
-                try box.encode(value, forKey: .data)
-            case .setAccountServer(let value):
-                try box.encode("setAccountServer", forKey: .kind)
                 try box.encode(value, forKey: .data)
             case .signIn(let value):
                 try box.encode("signIn", forKey: .kind)

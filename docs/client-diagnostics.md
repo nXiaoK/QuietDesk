@@ -25,7 +25,7 @@
 | iOS 和 iPadOS | 「我的 → 账号」中核对当前设备和服务器，启用发送本设备的连接诊断 |
 | Android | 在「我的」的账号管理中找到本设备的连接诊断，确认服务器并开启 |
 | Windows 开机无人值守 | 本机管理员打开「会话与工具 → 统计与诊断 → 无人值守诊断…」。服务运行时可单独核对和设置开机登记的授权 |
-| Linux | 运行 `quietdesk account telemetry connections status` 查看状态。用 `quietdesk account telemetry connections on https://你的账号服务器` 开启，对应的 `off` 命令关闭。无人值守有独立配置，在服务已停止时使用 `sudo quietdesk unattended account telemetry connections` 加相同参数 |
+| Linux | 运行 `quietdesk account telemetry connections status` 查看状态。用 `quietdesk account telemetry connections on https://desk.xiaok.eu.org` 开启，对应的 `off` 命令关闭。无人值守有独立配置，在服务已停止时使用 `sudo quietdesk unattended account telemetry connections` 加相同参数 |
 
 ### 滚动时从 P2P 切到 TCP
 
@@ -113,6 +113,6 @@ Android 登录后，前往 「我的 → 账号」查看本设备的故障统计
 
 Android 11 及以上在开启统计后，会向系统登记一个随机标记。重启应用后，只有上一主进程的标记与本机记录、授权、版本和架构一致，且退出距今不足 14 天，才尝试上报一次。系统报告的未捕获异常为 `uncaughtException`，原生崩溃为 `nativeCrash`，无响应退出为 `notResponding`。角色和阶段均为应用级。正常退出、内存回收或系统无法确认原因时跳过。应用不读取退出堆栈，不上传随机标记、进程名或退出时间。
 
-Linux 在终端运行 `quietdesk account telemetry` 查看服务器和开关状态。核对地址后用 `quietdesk account telemetry on https://你的账号服务器` 开启，运行 `quietdesk account telemetry off` 关闭。无人值守服务使用独立的账号目录。服务停止时可用 `sudo quietdesk unattended account telemetry` 和相同的参数管理。命令不会主动中断服务。
+Linux 在终端运行 `quietdesk account telemetry` 查看服务器和开关状态。核对地址后用 `quietdesk account telemetry on https://desk.xiaok.eu.org` 开启，运行 `quietdesk account telemetry off` 关闭。无人值守服务使用独立的账号目录。服务停止时可用 `sudo quietdesk unattended account telemetry` 和相同的参数管理。命令不会主动中断服务。
 
 本地授权仅对当前账号、设备和服务器有效，退出账号会清除。共享账号内核将连接线路或会话建立时遇到的网络、超时、服务不可用和内部错误归类，十分钟内合并重复故障。用户取消、登录失败和拒绝授权不作为故障发送。Windows 在下次启动时还会尝试提交最近一条异常。必须在异常出现前已经开启，并且启动后仍持有同一份授权。每条记录最多尝试一次。不会自动上传手动导出的完整诊断报告。

@@ -8,7 +8,7 @@ impl Panels {
         }
         let account = main.account.get().ok_or("stale")?;
         let state = account.current_snapshot().ok_or("stale")?;
-        if self.profile.identity.as_ref() != Some(&LoginIdentity::from(&state)) || self.profile.pin != main.account_ui.pin {
+        if self.profile.identity.as_ref() != Some(&LoginIdentity::from(&state)) {
             return Err("stale".into());
         }
         if main.account_ui.dirty || self.profile.pending.is_some() {
@@ -88,12 +88,8 @@ impl Panels {
         if let Operation::AccountAction(request) = &operation {
             let page = match request.step {
                 AccountStep::Verify if login.verify => Some(state.login.web_url.clone()),
-                AccountStep::Register if login.register && !login.pending && login.pin.is_none() => {
-                    Some(format!("{}/register", state.server.web_url.trim_end_matches('/')))
-                }
-                AccountStep::Forgot if login.forgot && !login.pending && login.pin.is_none() => {
-                    Some(format!("{}/forgot", state.server.web_url.trim_end_matches('/')))
-                }
+                AccountStep::Register if login.register && !login.pending => Some(format!("{}/register", state.server.web_url.trim_end_matches('/'))),
+                AccountStep::Forgot if login.forgot && !login.pending => Some(format!("{}/forgot", state.server.web_url.trim_end_matches('/'))),
                 _ => None,
             };
             if let Some(page) = page {
@@ -102,33 +98,12 @@ impl Panels {
             if request.step == AccountStep::CancelLogin && login.pending {
                 return self.submit_account(main, account, ("account.login.cancel", json!({})), AccountAction::Update);
             }
-            if let Some(pin) = &login.pin
-                && !login.pending
-            {
-                match request.step {
-                    AccountStep::Reject => {
-                        main.account_ui.pin = None;
-                        main.account_ui.message.clear();
-                        return Ok(());
-                    }
-                    AccountStep::Trust => {
-                        let params = json!({"url":pin.url,"fingerprint":pin.fingerprint});
-                        main.account_ui.pin = None;
-                        return self.submit_account(main, account, ("account.server.set", params), AccountAction::Probe(pin.url.clone()));
-                    }
-                    _ => return Err("stale".into()),
-                }
-            }
         }
-        if login.pending || login.pin.is_some() {
+        if login.pending {
             return Err("stale".into());
         }
         let command = match operation {
-            Operation::SetAccountServer(input) => {
-                let url = checked::server(&input.url, english())?;
-                return self.submit_account(main, account, ("account.server.set", json!({"url":url})), AccountAction::Probe(url));
-            }
-            Operation::AccountAction(input) if input.step == AccountStep::ClearServer && login.can_clear => ("account.server.clear", json!({})),
+            Operation::AccountAction(input) if input.step == AccountStep::Probe => checked::probe(),
             Operation::AccountAction(input) if input.step == AccountStep::DeviceCode && login.configured => ("account.login.deviceCode", json!({})),
             Operation::SignIn(input) if login.configured => checked::sign_in(input, english())?,
             Operation::SignInLink(input) => checked::link(&input.link, english())?,

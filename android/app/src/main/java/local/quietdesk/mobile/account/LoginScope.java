@@ -1,6 +1,5 @@
 package local.quietdesk.mobile.account;
 
-import java.net.URI;
 import org.json.JSONObject;
 
 import static local.quietdesk.mobile.account.AccountActivity.data;
@@ -14,7 +13,7 @@ public record LoginScope(String server, String account, String device, long epoc
         String user = object(state, "account").optString("id");
         String uuid = object(state, "device").optString("uuid");
         long epoch = state.optLong("directoryEpoch", -1);
-        if (origin.isEmpty() || user.isEmpty() || uuid.isEmpty() || epoch < 0) return null;
+        if (!OfficialAccount.isOrigin(origin) || user.isEmpty() || uuid.isEmpty() || epoch < 0) return null;
         return new LoginScope(origin, user, uuid, epoch);
     }
 
@@ -22,19 +21,9 @@ public record LoginScope(String server, String account, String device, long epoc
         return data("server", server, "account", account, "device", device, "directoryEpoch", epoch);
     }
 
-    // The signed server info can name a distinct web origin. Only the exact
-    // one-time URL returned for the requested destination may leave the app.
+    // Only accept one-time tokens for the official account and requested destination.
     public static boolean validLink(JSONObject snapshot, String link, String section) {
         String web = object(snapshot, "server").optString("webURL");
-        try {
-            URI address = URI.create(link);
-            String host = address.getHost();
-            if (host == null || address.getUserInfo() != null || address.getRawQuery() != null ||
-                    web.isEmpty() || !link.startsWith(web + "/link/")) return false;
-            if (!"https".equals(address.getScheme()) && !("http".equals(address.getScheme()) &&
-                    ("localhost".equals(host) || "127.0.0.1".equals(host) || "[::1]".equals(host)))) return false;
-            String token = link.substring(web.length() + 6);
-            return token.matches("[A-Za-z0-9_-]{43}" + (section.isEmpty() ? "" : "#" + java.util.regex.Pattern.quote(section)));
-        } catch (IllegalArgumentException invalid) { return false; }
+        return from(snapshot) != null && OfficialAccount.isWebLink(web, link, section);
     }
 }

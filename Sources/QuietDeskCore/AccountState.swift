@@ -1,5 +1,50 @@
 import Foundation
 
+/// Shared by the native apps, login-window host and portable assistant.
+/// Compare raw ASCII origins before Foundation can normalize an ambiguous authority.
+public enum OfficialAccount {
+    public static let origin = "https://desk.xiaok.eu.org"
+
+    public static func isOrigin(_ value: String) -> Bool {
+        guard value.utf8.allSatisfy({ $0 < 128 }) else { return false }
+        let candidate = value.lowercased()
+        return candidate == origin || candidate == origin + ":443"
+    }
+
+    public static func webURL(_ value: String) -> URL? {
+        guard value.prefix(8).lowercased() == "https://",
+              !value.contains("\\"),
+              value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        let authority = value.dropFirst(8).prefix { !"/?#".contains($0) }
+        guard isOrigin("https://" + authority),
+              let url = URL(string: value, encodingInvalidCharacters: false),
+              url.host?.lowercased() == "desk.xiaok.eu.org", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443 else { return nil }
+        return url
+    }
+
+    /// The existing wire format embeds the origin and a one-time 32-byte token.
+    /// No certificate override or extension parameter is allowed here.
+    public static func isEnrollmentLink(_ value: String) -> Bool {
+        let prefix = "quietdesk://enroll?"
+        guard value.utf8.count <= 512, value.hasPrefix(prefix) else { return false }
+        let params = value.dropFirst(prefix.count).split(separator: "&", omittingEmptySubsequences: false)
+        guard params.count == 2, let source = params.first(where: { $0.hasPrefix("s=") }),
+              let token = params.first(where: { $0.hasPrefix("t=") }),
+              let bytes = decode(source.dropFirst(2)), let server = String(data: bytes, encoding: .utf8),
+              isOrigin(server), decode(token.dropFirst(2))?.count == 32 else { return false }
+        return true
+    }
+
+    private static func decode(_ text: Substring) -> Data? {
+        let standard = text.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let padded = standard + String(repeating: "=", count: (4 - standard.utf8.count % 4) % 4)
+        guard !text.contains(where: { "+/=".contains($0) }),
+              let bytes = Data(base64Encoded: padded), bytes.base64EncodedString() == padded else { return nil }
+        return bytes
+    }
+}
+
 public enum AccountPhase: String, Codable, Sendable {
     case loggedOut, loggingIn, loggedIn, suspended
 }

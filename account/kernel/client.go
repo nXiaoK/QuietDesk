@@ -142,7 +142,7 @@ func (c *apiClient) classifyTransport(err error) error {
 	var verification *tls.CertificateVerificationError
 	if errors.As(err, &verification) {
 		var authority x509.UnknownAuthorityError
-		if c.fingerprint == "" && errors.As(verification.Err, &authority) && len(verification.UnverifiedCertificates) != 0 {
+		if c.origin != OfficialOrigin && c.fingerprint == "" && errors.As(verification.Err, &authority) && len(verification.UnverifiedCertificates) != 0 {
 			leaf := verification.UnverifiedCertificates[0]
 			if verifyLeaf(leaf, c.hostname, c.wallClock.Now()) == nil {
 				digest := sha256.Sum256(leaf.Raw)
@@ -267,8 +267,13 @@ func (c *apiClient) info(ctx context.Context, allowLoopback bool) (wire.ServerIn
 	if err != nil {
 		return wire.ServerInfo{}, err
 	}
+	web, allowed := accountOrigin(info.WebURL, allowLoopback)
+	if !allowed {
+		return wire.ServerInfo{}, ErrInternal
+	}
+	info.WebURL = web
 	if !wire.ValidServerID(info.ServerID) || !wire.ValidDeviceName(info.Name) || info.Time <= 0 ||
-		!wire.ValidServerURL(info.WebURL, allowLoopback) || info.Policy.IDConnect != nil && !info.Policy.IDConnect.Valid() ||
+		info.Policy.IDConnect != nil && !info.Policy.IDConnect.Valid() ||
 		info.Policy.PresenceInterval < 1 || info.Policy.PresenceInterval > 24*60*60 ||
 		info.Policy.CertTTL < int64((24*time.Hour).Seconds()) || info.Policy.CertTTL > int64((30*24*time.Hour).Seconds()) {
 		return wire.ServerInfo{}, ErrInternal

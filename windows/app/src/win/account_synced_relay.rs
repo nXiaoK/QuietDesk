@@ -492,7 +492,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
             let fixture = &fixture;
             async move {
                 let key = *PairingKey::generate().map_err(|error| error.to_string())?.bytes();
-                let account = Account::new_in(root.join(role), key, format!("Synthetic {role}"), "", false, ShareState::default(), native_id)
+                let account = Account::new_in(root.join(role), key, format!("Synthetic {role}"), "", true, ShareState::default(), native_id)
                     .map_err(|_| "could not start isolated account helper")?;
                 account
                     .request("account.server.set", json!({"url":fixture.origin,"fingerprint":fixture.fingerprint}))

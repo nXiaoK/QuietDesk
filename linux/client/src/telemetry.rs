@@ -3,6 +3,17 @@ use quietdesk_core::account::AccountBridge;
 use quietdesk_core::connection_report::valid_revision;
 use serde_json::{Value, json};
 
+fn consent_origin(url: &str) -> bool {
+    #[cfg(test)]
+    if url
+        .strip_prefix("https://127.0.0.1:")
+        .is_some_and(|p| p.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return true;
+    }
+    quietdesk_core::account::official_origin(url)
+}
+
 pub(super) fn command(args: &[&str], bridge: &dyn AccountBridge) -> Result<Option<bool>> {
     let (connections, args) = match args {
         ["connections", rest @ ..] => (true, rest),
@@ -25,8 +36,8 @@ pub(super) fn command(args: &[&str], bridge: &dyn AccountBridge) -> Result<Optio
     let server = &state["server"];
     let origin = server["url"]
         .as_str()
-        .filter(|v| !v.is_empty())
-        .ok_or("请先配置账号服务器")?;
+        .filter(|v| consent_origin(v))
+        .ok_or("账号来源无效，请重新登录")?;
     let account = &state["account"]["id"];
     let device = &state["device"]["uuid"];
     if state["phase"] != "loggedIn" || !account.is_string() || !device.is_string() {
@@ -164,7 +175,7 @@ mod tests {
 
     #[test]
     fn connections_require_distinct_server_support_and_account_consent() {
-        let origin = "https://account.example";
+        let origin = quietdesk_core::account::OFFICIAL_ORIGIN;
         let marker = "b".repeat(32);
         let mut fixture = Fixture {
             state: json!({"phase":"loggedIn","account":{"id":"owner"},"device":{"uuid":"viewer"},
@@ -203,7 +214,7 @@ mod tests {
 
     #[test]
     fn telemetry_only_writes_for_the_reviewed_server_and_current_local_preference() {
-        let origin = "https://account.example";
+        let origin = quietdesk_core::account::OFFICIAL_ORIGIN;
         let marker = "a".repeat(32);
         let mut fixture = Fixture {
             state: json!({"phase":"loggedIn","account":{"id":"owner"},"device":{"uuid":"viewer"},
@@ -211,6 +222,9 @@ mod tests {
             writes: Mutex::default(),
             reply: json!({"revision":marker}),
         };
+        fixture.state["server"]["url"] = json!("https://other.example");
+        assert!(command(&["on", "https://other.example"], &fixture).is_err());
+        fixture.state["server"]["url"] = json!(origin);
         command(&[], &fixture).unwrap();
         command(&["off"], &fixture).unwrap();
         assert!(command(&["on"], &fixture).is_err());

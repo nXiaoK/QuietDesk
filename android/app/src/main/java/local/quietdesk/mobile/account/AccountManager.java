@@ -157,7 +157,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 request("account.start", new JSONObject()
                         .put("storageKey", new SecureCredentialStore(app).accountStorageKey())
                         .put("stateDir", directory.getAbsolutePath()).put("device", metadata)
-                        .put("defaultServer", AccountBuildConfig.DEFAULT_SERVER).put("foreground", foreground));
+                        .put("foreground", foreground));
                 if (instanceGeneration.get() == generation) ready = true;
             } catch (Exception | LinkageError e) {
                 error = visibleError(e, MobileStrings.get(R.string.acct_engine_start_failed));
@@ -183,7 +183,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
             String error = "";
             try {
                 if (!ready) throw new IllegalStateException(MobileStrings.get(R.string.acct_engine_not_ready));
-                if (operation.equals("account.server.set") || operation.startsWith("account.login.")) {
+                if (operation.startsWith("account.login.")) {
                     preferences.edit().putBoolean("start_on_launch", true).commit();
                 }
                 result = request(operation, params);
@@ -209,7 +209,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         JSONObject result = response.getJSONObject("result");
         if (operation.startsWith("directory.book.") && result.has("cacheFile")) {
             String name = result.getString("cacheFile");
-            if (!name.matches("directory-[0-9a-f]{32}-[0-9a-f-]{36}\\.json")) {
+            if (!name.matches("official-directory-[0-9a-f]{32}-[0-9a-f-]{36}\\.json")) {
                 throw new IllegalStateException(MobileStrings.get(R.string.acct_book_cache_invalid));
             }
             File cache = new File(new File(app.getFilesDir(), "account"), name);
@@ -233,6 +233,12 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                 JSONObject params = new JSONObject();
                 if (previous >= 0) params.put("since", previous);
                 JSONObject next = request("account.state", params);
+                if (!next.optBoolean("unchanged")) {
+                    JSONObject server = next.optJSONObject("server");
+                    if (server == null || server.optBoolean("pinned") || !OfficialAccount.isOrigin(server.optString("url"))) {
+                        throw new IllegalStateException(MobileStrings.get(R.string.acct_response_invalid));
+                    }
+                }
                 main.post(() -> {
                     if (!ready || instanceGeneration.get() != generation) return;
                     boolean changed = !next.optBoolean("unchanged") && next.optLong("rev", -1) > revision;

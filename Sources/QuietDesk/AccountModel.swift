@@ -16,16 +16,10 @@ final class AccountModel: ObservableObject {
         let ip: String
         let createdAt: Int64
     }
-    struct ServerPin: Equatable, Sendable {
-        let url: String
-        let fingerprint: String
-    }
-
     private struct Empty: Encodable {}
     private struct Acknowledgement: Decodable { let ok: Bool }
     private struct Accepted: Decodable { let accepted: Bool }
-    private struct ServerRequest: Encodable { let url: String; let fingerprint: String? }
-    private struct ServerReply: Decodable { let needsPin: Bool; let fingerprint: String? }
+    private struct ServerReply: Decodable { let needsPin: Bool }
     private struct PasswordRequest: Encodable { let username: String; let password: String; let totp: String? }
     private struct LinkRequest: Encodable { let link: String }
     private struct DeviceCode: Decodable { let userCode: String; let expiresAt: Int64 }
@@ -40,14 +34,12 @@ final class AccountModel: ObservableObject {
 
     let bridge: any AccountKernelBridge
     let addressBook: AccountAddressBook
-    let defaultServer: String
     @Published private(set) var snapshot: AccountStateSnapshot?
     @Published private(set) var transportError: String?
     @Published private(set) var actionError: String?
     @Published private(set) var hostPublicationError: String?
     @Published private(set) var active = false
     @Published private(set) var busy = false
-    @Published private(set) var pendingPin: ServerPin?
     @Published private(set) var enrollmentLink: EnrollmentLink?
     @Published private(set) var pendingDevice: PendingDevice?
     @Published private(set) var pendingCode: String?
@@ -71,30 +63,27 @@ final class AccountModel: ObservableObject {
 
     convenience init(nativeDeviceID: UUID? = nil) {
         let defaults = UserDefaults.standard
-        let bundled = (Bundle.main.object(forInfoDictionaryKey: "QuietDeskAccountServer") as? String ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
         let helper = AccountHelperExecutable.accountURL
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Account", isDirectory: true)
         let process = AccountKernelProcess(executable: helper, stateDirectory: directory) {
-            try AccountKernelStart.desktop(defaultServer: bundled, nativeDeviceID: nativeDeviceID)
+            try AccountKernelStart.desktop(nativeDeviceID: nativeDeviceID)
         }
-        self.init(bridge: process, defaultServer: bundled, preferences: defaults)
+        self.init(bridge: process, preferences: defaults)
         incidentMonitor = AppleIncidentMonitor(defaults: defaults)
     }
 
-    init(bridge: any AccountKernelBridge, defaultServer: String = "", preferences: UserDefaults = .standard,
+    init(bridge: any AccountKernelBridge, preferences: UserDefaults = .standard,
          remembersConfiguration: Bool = true, snapshot: AccountStateSnapshot? = nil, transportError: String? = nil,
          openAccountURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.bridge = bridge
         self.addressBook = AccountAddressBook(defaults: preferences)
-        self.defaultServer = defaultServer
         self.preferences = preferences
         self.remembersConfiguration = remembersConfiguration
         self.openAccountURL = openAccountURL
-        self.snapshot = snapshot
+        self.snapshot = snapshot.flatMap { Self.accepts($0) ? $0 : nil }
         self.transportError = transportError
-        revision = snapshot?.rev
+        revision = self.snapshot?.rev
         pathMonitor.pathUpdateHandler = { [weak self] path in
             let signature = "\(path.status) \(path.availableInterfaces.map(\.name))"
             Task { @MainActor [weak self] in self?.networkPathChanged(signature) }
@@ -125,7 +114,15 @@ final class AccountModel: ObservableObject {
     }
 
     var isLoggedIn: Bool { snapshot?.phase == .loggedIn || snapshot?.phase == .suspended }
-    var configuredServer: String { snapshot?.server.url ?? defaultServer }
+
+    private static func accepts(_ state: AccountStateSnapshot) -> Bool {
+        #if QUIETDESK_FIXTURE
+        return true
+        #else
+        return OfficialAccount.isOrigin(state.server.url) && !state.server.pinned
+            && (state.server.webURL.isEmpty || OfficialAccount.isOrigin(state.server.webURL))
+        #endif
+    }
 
     var hasSavedConfiguration: Bool { preferences.bool(forKey: Self.configuredKey) }
 
@@ -139,7 +136,7 @@ final class AccountModel: ObservableObject {
     }
 
     private func updateHostIfNeeded() {
-        guard active, hostUpdateTask == nil, desiredHost != publishedHost else { return }
+        guard active, snapshot != nil, hostUpdateTask == nil, desiredHost != publishedHost else { return }
         hostUpdateTask = Task { [weak self] in
             guard let self else { return }
             defer { self.hostUpdateTask = nil }
@@ -210,11 +207,17 @@ final class AccountModel: ObservableObject {
         do {
             let result: AccountStateUpdate = try await bridge.call("account.state", params: AccountStateParameters(since: force ? nil : revision))
             guard !Task.isCancelled, sequence > appliedSequence else { return }
-            appliedSequence = sequence
-            transportError = nil
-            updateHostIfNeeded()
             switch result {
             case .changed(let state):
+                guard Self.accepts(state) else {
+                    snapshot = nil
+                    addressBook.invalidate()
+                    enrollmentLink = nil
+                    pendingDevice = nil
+                    pendingCode = nil
+                    incidentMonitor = nil
+                    throw AccountKernelError(code: "invalid", message: "账号来源不可用，已停止恢复，请重新登录官方账号")
+                }
                 snapshot = state
                 incidentMonitor?.reconcile(state, through: bridge)
                 revision = state.rev
@@ -229,6 +232,9 @@ final class AccountModel: ObservableObject {
             case .unchanged(let rev):
                 revision = rev
             }
+            appliedSequence = sequence
+            transportError = nil
+            updateHostIfNeeded()
             addressBook.reconcile(snapshot, through: bridge)
         } catch is CancellationError {
             return
@@ -240,29 +246,12 @@ final class AccountModel: ObservableObject {
         }
     }
 
-    func setServer(_ url: String) { configure(url, fingerprint: nil) }
-    func rejectServerPin() { pendingPin = nil }
-
-    func trustServer() {
-        guard let pin = pendingPin else { return }
-        configure(pin.url, fingerprint: pin.fingerprint)
-    }
-
-    func clearServer() {
+    func probeOfficialService() {
         perform { owner in
-            let _: Acknowledgement = try await owner.bridge.call("account.server.clear", params: Empty())
-            owner.addressBook.invalidate()
-            owner.pendingPin = nil
-        }
-    }
-
-    private func configure(_ url: String, fingerprint: String?) {
-        perform { owner in
-            let response: ServerReply = try await owner.bridge.call("account.server.set", params: ServerRequest(url: url, fingerprint: fingerprint))
-            if !response.needsPin, owner.snapshot?.server.url != url {
-                owner.addressBook.invalidate()
+            let response: ServerReply = try await owner.bridge.call("account.server.set", params: ["url": OfficialAccount.origin])
+            guard !response.needsPin else {
+                throw AccountKernelError(code: "network", message: "无法验证官方账号服务的 TLS 证书")
             }
-            owner.pendingPin = response.needsPin ? response.fingerprint.map { ServerPin(url: url, fingerprint: $0) } : nil
         }
     }
 
@@ -275,6 +264,10 @@ final class AccountModel: ObservableObject {
     }
 
     func login(link: String) {
+        guard OfficialAccount.isEnrollmentLink(link) else {
+            actionError = "请使用官方账号的登录链接。"
+            return
+        }
         perform { owner in
             let _: Accepted = try await owner.bridge.call("account.login.link", params: LinkRequest(link: link))
         }
@@ -313,14 +306,21 @@ final class AccountModel: ObservableObject {
 
     /// A one-time link that signs this Mac's login window in as its own device of this account.
     func loginWindowEnrollmentLink() async throws -> String {
+        try await validatedEnrollment().link
+    }
+
+    private func validatedEnrollment() async throws -> EnrollmentLink {
         let invite: EnrollmentLink = try await bridge.call("account.enroll.createLink", params: Empty())
-        return invite.link
+        guard OfficialAccount.isEnrollmentLink(invite.link) else {
+            throw AccountKernelError(code: "invalid", message: "无法验证官方账号登录链接")
+        }
+        return invite
     }
 
     func createEnrollmentLink() {
         enrollmentLink = nil
         perform { owner in
-            owner.enrollmentLink = try await owner.bridge.call("account.enroll.createLink", params: Empty())
+            owner.enrollmentLink = try await owner.validatedEnrollment()
         }
     }
 
@@ -367,8 +367,9 @@ final class AccountModel: ObservableObject {
     }
 
     func openPublicPage(_ path: String) {
-        guard let origin = snapshot?.server.webURL, !origin.isEmpty else { return }
-        do { try openHTTP(origin + path) } catch { actionError = message(for: error) }
+        guard let origin = snapshot?.server.webURL, OfficialAccount.isOrigin(origin),
+              path == "/register" || path == "/forgot" else { return }
+        do { try openHTTP(OfficialAccount.origin + path) } catch { actionError = message(for: error) }
     }
 
     func updateSettings(accountDirect: Bool? = nil, confirmAccountDirect: Bool? = nil) {
@@ -407,8 +408,7 @@ final class AccountModel: ObservableObject {
     }
 
     private func openHTTP(_ address: String) throws {
-        guard let url = URL(string: address), url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
-              openAccountURL(url) else {
+        guard let url = OfficialAccount.webURL(address), openAccountURL(url) else {
             throw AccountKernelError(code: "web", message: "无法打开账号网页")
         }
     }

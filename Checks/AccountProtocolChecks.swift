@@ -2,6 +2,47 @@ import Foundation
 import QuietDeskCore
 
 func runAccountProtocolChecks() {
+    run("Official account web links require an exact HTTPS origin with system TLS") {
+        let origin = OfficialAccount.origin
+        for source in [origin, origin + ":443", origin.uppercased()] {
+            try check(OfficialAccount.isOrigin(source), "Rejected official origin")
+            for path in ["/register", "/forgot", "/verify?code=123#nodes", "/#billing"] {
+                try check(OfficialAccount.webURL(source + path) != nil, "Rejected official page")
+            }
+        }
+        for invalid in ["http://desk.xiaok.eu.org", "http://127.0.0.1", origin + ".invalid", origin + ".",
+                        origin + ":8443", origin + ":0443", origin + ":", "https://%64esk.xiaok.eu.org",
+                        "https://user@desk.xiaok.eu.org", origin + "@example.invalid", origin + "\\@example.invalid",
+                        origin + "\n", "https://desk.xiaoK.eu.org"] {
+            try check(!OfficialAccount.isOrigin(invalid) && OfficialAccount.webURL(invalid + "/verify") == nil,
+                      "Accepted an invalid account authority")
+        }
+        for suffix in ["/", "/login", "?server=other", "#fragment"] {
+            try check(!OfficialAccount.isOrigin(origin + suffix), "Origin contains extra URL components")
+        }
+    }
+
+    run("Official account enrollment requires a single origin and canonical token without a certificate override") {
+        func encode(_ data: Data) -> String {
+            data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        }
+        let token = encode(Data(repeating: 0xff, count: 32))
+        func link(_ source: String) -> String {
+            "quietdesk://enroll?s=" + encode(Data(source.utf8)) + "&t=" + token
+        }
+        let official = link(OfficialAccount.origin)
+        try check(OfficialAccount.isEnrollmentLink(official) && OfficialAccount.isEnrollmentLink(link(OfficialAccount.origin + ":443")),
+                  "Rejected official enrollment invitation")
+        for invalid in [link("https://example.invalid"), link(OfficialAccount.origin + ":8443"),
+                        link(OfficialAccount.origin + "@example.invalid"), link("http://localhost"),
+                        official + "&f=" + String(repeating: "a", count: 64), official + "&t=" + token,
+                        official + "&s=extra", official + "&other=extra", official + "#fragment",
+                        String(official.dropLast()), official + "=", official + "&"] {
+            try check(!OfficialAccount.isEnrollmentLink(invalid), "Accepted unsafe enrollment data")
+        }
+    }
+
     run("Tool traffic approvals are bound to target, price class and size and never saved") {
         let json = """
         {"kind":"relay","node":"rfixture","endpoint":"tls://desk.test:4100","deviceID":"11111111-1111-4111-8111-111111111111",

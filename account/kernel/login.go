@@ -36,9 +36,12 @@ func bindContext(lifetime, caller context.Context) (context.Context, func()) {
 
 func (k *Kernel) SetServer(caller context.Context, origin, fingerprint string) (ServerProbe, error) {
 	var err error
-	origin = strings.TrimSpace(origin)
+	origin, valid := accountOrigin(origin, k.loopback)
+	if !valid || !k.loopback && fingerprint != "" {
+		return ServerProbe{}, ErrInvalid
+	}
 	fingerprint, err = normalizeFingerprint(fingerprint)
-	if err != nil || !wire.ValidServerURL(origin, k.loopback) || fingerprint != "" && !strings.HasPrefix(origin, "https://") {
+	if err != nil || fingerprint != "" && !strings.HasPrefix(origin, "https://") {
 		return ServerProbe{}, ErrInvalid
 	}
 	k.mu.Lock()
@@ -70,7 +73,7 @@ func (k *Kernel) SetServer(caller context.Context, origin, fingerprint string) (
 			k.refreshLocked()
 		}
 		var candidate pinCandidate
-		if errors.As(err, &candidate) {
+		if k.loopback && errors.As(err, &candidate) {
 			return ServerProbe{NeedsPin: true, Fingerprint: candidate.fingerprint}, nil
 		}
 		return ServerProbe{}, err
@@ -80,13 +83,20 @@ func (k *Kernel) SetServer(caller context.Context, origin, fingerprint string) (
 	if err := k.storeLocked(next); err != nil {
 		return ServerProbe{}, err
 	}
-	k.resetWorkLocked()
+	// A capability refresh must not invalidate the login form, reset its
+	// one-shot probe or interrupt a standalone assistance session.
+	if k.client == nil || k.client.origin != origin || k.client.fingerprint != fingerprint {
+		k.resetWorkLocked()
+	}
 	k.installClientLocked(c)
 	k.refreshLocked()
 	return ServerProbe{Name: info.Name, Registration: info.Registration}, nil
 }
 
 func (k *Kernel) ClearServer() error {
+	if !k.loopback {
+		return ErrInvalid
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed || k.loggingOut || k.phase != LoggedOut {
@@ -193,9 +203,10 @@ func (k *Kernel) password(work loginWork, input PasswordLogin) error {
 
 func (k *Kernel) LoginLink(raw string) error {
 	link, err := wire.ParseEnrollmentLink(strings.TrimSpace(raw), k.loopback)
-	if err != nil {
+	if err != nil || !validEnrollment(link, k.loopback) {
 		return ErrInvalid
 	}
+	link.ServerURL, _ = accountOrigin(link.ServerURL, k.loopback)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	client := k.client

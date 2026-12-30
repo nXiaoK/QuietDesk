@@ -113,7 +113,6 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
         -derivedDataPath "$derived/sim" \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
-        QUIETDESK_ACCOUNT_SERVER="${QUIETDESK_ACCOUNT_SERVER:-}" \
         QUIETDESK_BROADCAST_GROUP="$broadcast_group" \
         SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskAccountHelper" \
         OTHER_LDFLAGS="\$(inherited) $sim_account_lib -framework Security -framework CoreFoundation -lresolv" \
@@ -141,7 +140,6 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
         ONLY_ACTIVE_ARCH=NO \
         MARKETING_VERSION="$version" \
         CURRENT_PROJECT_VERSION="$build" \
-        QUIETDESK_ACCOUNT_SERVER="${QUIETDESK_ACCOUNT_SERVER:-}" \
         QUIETDESK_BROADCAST_GROUP="$broadcast_group" \
         SWIFT_INCLUDE_PATHS="$PWD/ios/QuietDeskAccountHelper" \
         OTHER_LDFLAGS="\$(inherited) $dev_account_lib -framework Security -framework CoreFoundation -lresolv" \

@@ -64,3 +64,36 @@ func TestMobileAccountHandleSupportsConcurrentRequestsAndStops(t *testing.T) {
 		t.Fatal("mobile bridge restart replaced the device identity")
 	}
 }
+
+func TestMobileStartCannotOverrideAccountOrigin(t *testing.T) {
+	for _, platform := range []string{"ios", "android"} {
+		t.Run(platform, func(t *testing.T) {
+			foreground := true
+			dir := filepath.Join(t.TempDir(), "account")
+			config := accountStartConfig{StateDir: dir, StartParams: bridge.StartParams{
+				StorageKey: base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xc4}, 32)),
+				Device:     kernel.DeviceMetadata{Name: "Synthetic mobile client", Platform: platform, AppVersion: "0.8.0"}, Foreground: &foreground}}
+			for _, raw := range []string{"https://desk.xiaok.eu.org.invalid", "http://127.0.0.1:1", ""} {
+				config.DefaultServer = raw
+				var start accountStartResult
+				if err := json.Unmarshal(StartAccountJSON(accountJSON(config)), &start); err != nil {
+					t.Fatal(err)
+				}
+				if start.OK {
+					defer StopAccount(start.Handle)
+				}
+				if start.OK != (raw == "") {
+					t.Fatalf("unexpected acceptance of origin %q", raw)
+				}
+				if !start.OK {
+					continue
+				}
+				request := bridge.Request{ID: 1, Op: "account.state", Params: json.RawMessage("{}")}
+				var reply struct{ Result kernel.Snapshot }
+				if err := json.Unmarshal(RequestAccountJSON(start.Handle, accountJSON(request)), &reply); err != nil || reply.Result.Server.URL != kernel.OfficialOrigin || reply.Result.Server.Pinned {
+					t.Fatal("mobile startup did not use the official origin and system TLS")
+				}
+			}
+		})
+	}
+}

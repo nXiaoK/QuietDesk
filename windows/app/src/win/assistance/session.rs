@@ -455,18 +455,12 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
     }
 }
 
-pub(super) async fn run(
-    server: String,
-    code: String,
-    mut decisions: mpsc::UnboundedReceiver<Decision>,
-    mut stop: watch::Receiver<Option<&'static str>>,
-    ui: Sender<Update>,
-) {
+pub(super) async fn run(code: String, mut decisions: mpsc::UnboundedReceiver<Decision>, mut stop: watch::Receiver<Option<&'static str>>, ui: Sender<Update>) {
     // Keep guest cleanup (including the kernel's network close) outside the local session future.
     let mut guest = None;
     let result = async {
         let guest = guest.insert(Guest(Arc::new(Mutex::new(Process::launch()?))));
-        let _: bool = guest.request(json!({"server":server})).await?;
+        let _: bool = guest.request(json!({"server":quietdesk_core::account::OFFICIAL_ORIGIN})).await?;
         invitation(guest, code, &mut decisions, &ui).await
     };
     let result = tokio::select! {

@@ -1,34 +1,25 @@
-import { Fingerprint, Globe, Link2, Monitor } from "lucide-react"
+import { useEffect, useRef } from "react"
+import { RefreshCw, Globe, Link2, Monitor } from "lucide-react"
 import { useDesktop, useDraft } from "@/lib/controller"
 import type { AccountLogin, AccountStep } from "@/lib/rpc"
 import { Button } from "./ui/button"
 import { Card, TextField } from "./Controls"
 
 export function SignIn({ data, busy }: { data: AccountLogin; busy: boolean }) {
-  const { t, run, confirm } = useDesktop()
-  const server = useDraft({ url: data.url })
+  const { t, run } = useDesktop()
   const login = useDraft({ username: "", password: "", totp: "" })
   const link = useDraft({ link: "" })
   const act = (step: AccountStep) => run({ kind: "accountAction", data: { step } })
-  const pin = data.pin
-  const blocked = !data.configured || busy || server.dirty
-  const clear = async () => {
-    if (await confirm(t("清除账号服务器配置？", "Clear server configuration?"), data.url) && await act("clearServer")) {
-      server.clear()
-      login.clear()
-    }
-  }
-  async function trust() {
-    if (pin && await confirm(t("已通过可信渠道核对服务器指纹？", "Verified this fingerprint through a trusted channel?"),
-      [pin.url, pin.fingerprint].join("\n"), t("确认信任", "Trust"))) await act("trust")
-  }
-  if (pin && !data.pending) return <Card title={t("核对服务器指纹", "Verify server fingerprint")} hint={pin.url} extra={<Fingerprint size={26} />}>
-    <code className="block select-text rounded-lg bg-surface p-3 break-all">{pin.fingerprint}</code>
-    <div className="flex justify-end gap-2">
-      <Button variant="outline" disabled={busy} onClick={() => void act("reject")}>{t("取消", "Cancel")}</Button>
-      <Button disabled={busy} onClick={() => void trust()}>{t("信任服务器", "Trust server")}</Button>
-    </div>
-  </Card>
+  const probed = useRef(false)
+  const official = data.url === "https://desk.xiaok.eu.org"
+  const blocked = !official || !data.configured || busy
+  useEffect(() => {
+    if (!official || busy || data.pending || probed.current) return
+    probed.current = true
+    void run({ kind: "accountAction", data: { step: "probe" } })
+  }, [busy, data.pending, official, run])
+
+  if (!official) return <p role="alert">{t("账号服务来源无效，请更新客户端。", "Invalid account service. Update QuietDesk to sign in.")}</p>
   return <>
     {data.verify && <Card title={t("两步验证", "Two-factor authentication")}>
       <Button disabled={busy} onClick={() => void act("verify")}><Globe />{t("在网页开启", "Configure in browser")}</Button>
@@ -38,21 +29,9 @@ export function SignIn({ data, busy }: { data: AccountLogin; busy: boolean }) {
       {data.expires && <p className="hint">{t("有效期至", "Expires")} {new Date(data.expires * 1000).toLocaleString()}</p>}
       <Button variant="outline" disabled={busy} onClick={() => void act("cancelLogin")}>{t("取消登录", "Cancel sign-in")}</Button>
     </Card> : <>
-      <Card title={t("账号服务器", "Account server")}>
-        <form className="flex flex-wrap items-end gap-2" onSubmit={async event => {
-          event.preventDefault()
-          if (!busy && await run({ kind: "setAccountServer", data: { url: server.value.url.trim() } })) server.clear()
-        }}>
-          <div className="min-w-48 flex-1">
-            <TextField label={t("服务地址", "Server URL")} field="url" value={server.value.url} onValue={url => server.change({ url })}
-              placeholder="https://example.com" disabled={busy} maxLength={512} />
-          </div>
-          {data.canClear && <Button type="button" variant="outline" disabled={busy} onClick={() => void clear()}>{t("清除", "Clear")}</Button>}
-          <Button type="submit" variant={data.configured && !server.dirty ? "outline" : "default"} disabled={busy}>{t("连接服务器", "Connect")}</Button>
-        </form>
-        {server.dirty && <p className="hint">{t("请先连接新地址，再登录。", "Connect to the new server before signing in.")}</p>}
-      </Card>
-      <Card title={t("密码登录", "Password sign-in")} hint={data.hint ?? undefined}>
+      <Card title={t("密码登录", "Password sign-in")} hint={data.hint ?? undefined}
+        extra={<Button size="sm" variant="ghost" disabled={busy} onClick={() => void act("probe")}>
+          <RefreshCw />{t("重试连接", "Retry connection")}</Button>}>
         <form className="space-y-4" onSubmit={async event => {
           event.preventDefault()
           if (!blocked && await run({ kind: "signIn", data: login.value })) login.clear()

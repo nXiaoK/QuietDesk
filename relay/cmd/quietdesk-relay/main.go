@@ -65,6 +65,10 @@ func main() {
 	}
 	var updates *relay.NodeUpdates
 	var err error
+	if *usageURL != "" && (!strings.HasSuffix(*usageURL, relay.UsagePath) || !enrollmentOrigin(strings.TrimSuffix(*usageURL, relay.UsagePath))) {
+		fmt.Fprintln(os.Stderr, "invalid QuietDesk account usage endpoint")
+		os.Exit(2)
+	}
 	if !*check && *updateDir != "" && *usageURL != "" {
 		updates, err = relay.OpenNodeUpdates(*updateDir)
 		if err == nil && os.Getenv(relay.UpdateWorkerEnv) != "1" {

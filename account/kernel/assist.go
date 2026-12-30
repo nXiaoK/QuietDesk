@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -84,8 +83,11 @@ func (k *Kernel) NewAssistGuest() (*AssistGuest, error) {
 
 // OpenPortableAssistGuest opens a single invitation without initializing account storage or device identity.
 func OpenPortableAssistGuest(ctx context.Context, origin string, allowLoopback bool) (*AssistGuest, error) {
-	origin = strings.TrimSpace(origin)
-	if !wire.ValidServerURL(origin, allowLoopback) {
+	if origin == "" && !allowLoopback {
+		origin = OfficialOrigin
+	}
+	origin, ok := accountOrigin(origin, allowLoopback)
+	if !ok {
 		return nil, ErrInvalid
 	}
 	client := newAPIClient(origin, "", nil, realClock{}, rand.Reader, 0)

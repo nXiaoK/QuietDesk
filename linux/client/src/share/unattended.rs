@@ -54,11 +54,10 @@ const PENDING_CONNECTIONS: usize = 16;
 const MAX_GRANT_MS: u64 = 12 * 60 * 60 * 1000;
 
 pub const USAGE: &str = "\
-  sudo quietdesk unattended account server HTTPS_URL [CERT_SHA256]
   sudo quietdesk unattended account login USERNAME
   sudo quietdesk unattended account status
-  sudo quietdesk unattended account telemetry [status|on SERVER_URL|off]
-  sudo quietdesk unattended account telemetry connections [status|on SERVER_URL|off]
+  sudo quietdesk unattended account telemetry [status|on https://desk.xiaok.eu.org|off]
+  sudo quietdesk unattended account telemetry connections [status|on https://desk.xiaok.eu.org|off]
   sudo quietdesk unattended account logout
   sudo quietdesk unattended enable [--x11] [IP:PORT]
   sudo quietdesk unattended password
@@ -93,12 +92,51 @@ fn host_name() -> String {
 
 fn open_account(directory: &Path) -> Result<Bridge> {
     // The account offers a device to viewers only when it says it can host an account exchange.
-    Bridge::open_at(directory.join("account"), &host_name(), &["host", "qdax1"])
+    let bridge = Bridge::open_at(directory.join("account"), &host_name(), &["host", "qdax1"])?;
+    // The bridge holds the account lock. Handle a legacy verifier before any
+    // new sign-in can give an unrelated identity the same account UUID.
+    if let Some(policy) = stored_policy(directory)
+        && policy.account.parse::<Uuid>().is_ok()
+    {
+        let state = AccountState::read(&bridge)?;
+        migrate_policy(directory, policy, &state)?;
+    }
+    Ok(bridge)
+}
+
+fn migrate_policy(directory: &Path, mut policy: Policy, state: &AccountState) -> Result<()> {
+    let previous = directory.join(format!("password-pre-official-{}.json", Uuid::new_v4()));
+    fs::rename(directory.join("password.json"), previous)?;
+    if let Some(owner) = state.account.as_ref()
+        && matches!(state.phase.as_str(), "loggedIn" | "suspended")
+        && owner.id == policy.account
+        && let Some(scope) = state.scope()
+    {
+        policy.account = scope;
+        write_policy(directory, &policy)?;
+    } else {
+        eprintln!(
+            "已隔离原无人值守密码。登录官方账号后，请运行 sudo quietdesk unattended password 重新设置。"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct AccountServer {
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct AccountDevice {
+    uuid: Uuid,
 }
 
 #[derive(Deserialize)]
 struct AccountState {
     phase: String,
+    server: AccountServer,
+    device: AccountDevice,
     account: Option<AccountOwner>,
     #[serde(default)]
     revoked: Vec<Uuid>,
@@ -117,8 +155,21 @@ impl AccountState {
         )?)
     }
 
-    fn owner(&self) -> Option<&AccountOwner> {
-        self.account.as_ref().filter(|_| self.phase == "loggedIn")
+    fn scope(&self) -> Option<String> {
+        let id = self.account.as_ref()?.id.parse::<Uuid>().ok()?;
+        let origin = quietdesk_core::account::OFFICIAL_ORIGIN;
+        (quietdesk_core::account::official_origin(&self.server.url)
+            && !id.is_nil()
+            && !self.device.uuid.is_nil())
+        .then(|| format!("{origin}/{id}/{}", self.device.uuid))
+    }
+
+    fn active_scope(&self) -> Option<String> {
+        if self.phase == "loggedIn" {
+            self.scope()
+        } else {
+            None
+        }
     }
 }
 
@@ -275,10 +326,7 @@ impl Host {
         let mut owner = None;
         loop {
             let state = AccountState::read(&self.bridge).ok();
-            let current = state
-                .as_ref()
-                .and_then(|state| state.owner())
-                .map(|owner| owner.id.clone());
+            let current = state.as_ref().and_then(AccountState::active_scope);
             let policy = stored_policy(&directory)
                 .filter(|policy| Some(&policy.account) == current.as_ref());
             {
@@ -850,16 +898,19 @@ fn save_password(directory: &Path) -> Result<()> {
     // old one admitted, and cannot admit another with it in between.
     with_account(directory, |bridge| {
         let state = AccountState::read(bridge)?;
-        let owner = state
-            .owner()
+        let scope = state
+            .active_scope()
             .ok_or("本机尚未登录账号。请先运行 sudo quietdesk unattended account login 用户名。")?;
-        println!("账号 {}", owner.username);
-        let policy = Policy::new(&pin, &owner.id).ok_or("无法保存无人值守密码")?;
-        store_policy(directory, &policy)
+        println!("账号 {}", state.account.as_ref().ok_or("未登录")?.username);
+        let policy = Policy::new(&pin, &scope).ok_or("无法保存无人值守密码")?;
+        write_policy(directory, &policy)?;
+        // Left by the pairing-code version of this service.
+        let _ = fs::remove_file(directory.join("key"));
+        Ok(())
     })
 }
 
-fn store_policy(directory: &Path, policy: &Policy) -> Result<()> {
+fn write_policy(directory: &Path, policy: &Policy) -> Result<()> {
     let temporary = directory.join("password.json.tmp");
     let _ = fs::remove_file(&temporary);
     let mut file = fs::OpenOptions::new()
@@ -870,8 +921,6 @@ fn store_policy(directory: &Path, policy: &Policy) -> Result<()> {
     file.write_all(&serde_json::to_vec(policy)?)?;
     file.sync_all()?;
     fs::rename(temporary, directory.join("password.json"))?;
-    // Left by the pairing-code version of this service.
-    let _ = fs::remove_file(directory.join("key"));
     Ok(())
 }
 
@@ -928,9 +977,11 @@ pub fn run(arguments: &[&str]) -> Result<()> {
             // Never interrupt a running desktop session to change diagnostics.
             crate::account_command(&arguments[1..], &open_account(&directory())?)
         }
-        ["account", rest @ ..] => {
+        ["account", "login", _] | ["account", "status" | "logout"] => {
             require_root()?;
-            with_account(&directory(), |bridge| crate::account_command(rest, bridge))
+            with_account(&directory(), |bridge| {
+                crate::account_command(&arguments[1..], bridge)
+            })
         }
         ["status"] => {
             require_root()?;
@@ -981,6 +1032,46 @@ pub fn run(arguments: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_password_never_binds_to_a_new_login_or_another_origin() {
+        let account = Uuid::new_v4().to_string();
+        let device = Uuid::new_v4();
+        let origin = quietdesk_core::account::OFFICIAL_ORIGIN;
+        let policy = Policy::new("123456", &account).unwrap();
+        for (phase, url, restore) in [
+            ("loggedIn", origin, true),
+            ("suspended", origin, true),
+            ("loggedIn", "https://other.invalid", false),
+            ("loggedOut", origin, false),
+        ] {
+            let directory = std::env::temp_dir().join(Uuid::new_v4().to_string());
+            fs::create_dir(&directory).unwrap();
+            let state: AccountState = serde_json::from_value(json!({
+                "phase": phase, "server":{"url":url}, "device":{"uuid":device},
+                "account":{"id":account,"username":"fixture"}
+            }))
+            .unwrap();
+            write_policy(&directory, &policy).unwrap();
+            let previous = fs::read(directory.join("password.json")).unwrap();
+            migrate_policy(&directory, policy.clone(), &state).unwrap();
+            assert_eq!(
+                stored_policy(&directory).map(|p| p.account),
+                restore.then(|| format!("{origin}/{account}/{device}"))
+            );
+            assert_eq!(
+                state.active_scope().is_some(),
+                restore && phase == "loggedIn"
+            );
+            assert!(fs::read_dir(&directory).unwrap().flatten().any(|file| {
+                file.file_name()
+                    .to_string_lossy()
+                    .starts_with("password-pre-official-")
+                    && fs::read(file.path()).unwrap() == previous
+            }));
+            fs::remove_dir_all(&directory).unwrap();
+        }
+    }
 
     #[test]
     fn default_port_matches_desktop_and_preserves_an_explicit_listener() {

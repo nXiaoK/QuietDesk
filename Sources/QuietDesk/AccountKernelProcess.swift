@@ -19,11 +19,13 @@ struct AccountKernelStart: Encodable, Sendable {
     let foreground: Bool
     var outboundProxy: OutboundProxy? = nil
 
-    static func desktop(defaultServer: String, nativeDeviceID: UUID?) throws -> Self {
+    static func desktop(nativeDeviceID: UUID?) throws -> Self {
         let keyAccount = "account.kernel.storage"
         let key: Data
-        if let stored = try? KeyStore.loadSecret(account: keyAccount),
-           let decoded = Data(base64Encoded: stored), decoded.count == 32 {
+        if let stored = try KeyStore.loadSecret(account: keyAccount) {
+            guard let decoded = Data(base64Encoded: stored), decoded.count == 32 else {
+                throw AccountKernelError(code: "storage", message: "无法读取本机账号存储密钥，已保留原始数据")
+            }
             key = decoded
         } else {
             var generated = Data(count: 32)
@@ -50,7 +52,7 @@ struct AccountKernelStart: Encodable, Sendable {
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             caps: ["host", "viewer", "qdax1", "scope-full1", "public-nodes1", "dial-back1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
-        ), defaultServer: defaultServer, foreground: true, outboundProxy: try OutboundProxyRouting.proxy(.account))
+        ), defaultServer: OfficialAccount.origin, foreground: true, outboundProxy: try OutboundProxyRouting.proxy(.account))
     }
 
     private static func hardwareModel() -> String {
@@ -128,7 +130,9 @@ actor AccountKernelProcess: AccountKernelBridge {
     private let startParameters: @Sendable () throws -> AccountKernelStart
     private let requestTimeout: Duration
     private let restartInterval: Duration
+    #if QUIETDESK_FIXTURE
     private let testLoopback: Bool
+    #endif
     private let clock = ContinuousClock()
     private var child: Child?
     private var launchTask: Task<Void, Error>?
@@ -148,7 +152,9 @@ actor AccountKernelProcess: AccountKernelBridge {
         self.stateDirectory = stateDirectory
         self.requestTimeout = requestTimeout
         self.restartInterval = restartInterval
+        #if QUIETDESK_FIXTURE
         self.testLoopback = testLoopback
+        #endif
         self.startParameters = startParameters
     }
 
@@ -213,12 +219,18 @@ actor AccountKernelProcess: AccountKernelBridge {
             throw AccountKernelError(code: "helper_missing", message: "找不到账号辅助程序，请重新安装 QuietDesk")
         }
         let parameters = try startParameters()
+        #if !QUIETDESK_FIXTURE
+        guard OfficialAccount.isOrigin(parameters.defaultServer) else { throw Self.badMessage }
+        #endif
         let process = Process()
         let stdin = Pipe()
         let stdout = Pipe()
         let generation = UUID()
         process.executableURL = executable
-        process.arguments = ["--account", "--state-dir", stateDirectory.path] + (testLoopback ? ["--test-loopback"] : [])
+        process.arguments = ["--account", "--state-dir", stateDirectory.path]
+        #if QUIETDESK_FIXTURE
+        if testLoopback { process.arguments?.append("--test-loopback") }
+        #endif
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice

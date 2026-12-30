@@ -15,7 +15,7 @@ use quietdesk_core::relay::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::{Arc, LazyLock, Mutex};
 use uuid::Uuid;
 
@@ -79,6 +79,7 @@ fn ensure_abi_locked(slot: &mut Option<MobileAbi>) -> Result<MobileAbi> {
     }
     for candidate in [
         c"libquietdesk_account_helper.so",
+        #[cfg(not(target_os = "android"))]
         c"libquietdesk_account_helper.dylib",
     ] {
         let lib = unsafe { dlopen(candidate.as_ptr(), RTLD_NOW) };
@@ -112,8 +113,9 @@ pub(crate) fn mobile_library_handle() -> Result<usize> {
     ensure_abi_locked(&mut MOBILE_ABI.lock().unwrap()).map(|abi| abi.library)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn load_library_from_path(path: &str) -> Result<()> {
-    let c_path = CString::new(path).map_err(|_| DeskError::invalid("动态库路径无效"))?;
+    let c_path = std::ffi::CString::new(path).map_err(|_| DeskError::invalid("动态库路径无效"))?;
     let lib = unsafe { dlopen(c_path.as_ptr(), RTLD_NOW) };
     let Some(abi) = (unsafe { MobileAbi::from_handle(lib) }) else {
         return Err(DeskError::platform(format!(

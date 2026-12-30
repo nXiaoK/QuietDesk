@@ -28,13 +28,12 @@ struct MobileAccountSheet: View {
     @ObservedObject var account: MobileAccountManager
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var serverAddress = ""
     @State private var username = ""
     @State private var password = ""
     @State private var totp = ""
     @State private var showScanner = false
     @State private var pendingLink: MobileEnrollmentLink?
-    @State private var pinReview: PinReview?
+    @State private var loadingOptions = false
     @State private var actionError: String?
     @State private var busy = false
     @State private var logoutConfirmation = false
@@ -44,11 +43,6 @@ struct MobileAccountSheet: View {
     @State private var deviceCode = ""
     @State private var pendingDevice: MobileAccountManager.PendingDevice.Device?
     @State private var reviewedCode: String?
-
-    private struct PinReview {
-        let origin: String
-        let fingerprint: String
-    }
 
     init(account: MobileAccountManager, initialLink: MobileEnrollmentLink? = nil) {
         self.account = account
@@ -66,6 +60,9 @@ struct MobileAccountSheet: View {
                         Text(error).font(.footnote).foregroundStyle(MobilePalette.danger)
                             .accessibilityIdentifier("accountError")
                     }
+                    if let notice = state?.notices.first(where: { $0.type == "officialAccountRequired" }) {
+                        noticeList([notice])
+                    }
                     if account.isStarting {
                         ProgressView("正在打开账号…")
                     }
@@ -74,7 +71,7 @@ struct MobileAccountSheet: View {
                     } else {
                         signIn
                     }
-                    if let notices = state?.notices, !notices.isEmpty {
+                    if let notices = state?.notices.filter({ $0.type != "officialAccountRequired" }), !notices.isEmpty {
                         noticeList(notices)
                     }
                 }
@@ -92,11 +89,13 @@ struct MobileAccountSheet: View {
         .task {
             await activate()
         }
-        .onChange(of: state?.phase) { _, phase in
+        .onChange(of: state?.phase) { previous, phase in
             if phase == .loggedIn {
                 password = ""
                 totp = ""
                 pendingLink = nil
+            } else if phase == .loggedOut, previous == .loggedIn || previous == .suspended {
+                Task { await refreshOptions() }
             }
         }
         .sheet(isPresented: $showScanner) {
@@ -136,10 +135,23 @@ struct MobileAccountSheet: View {
     private func activate() async {
         do {
             try await account.activate()
-            if serverAddress.isEmpty { serverAddress = account.snapshot?.server.url ?? "" }
+            actionError = nil
+            await refreshOptions()
         } catch is CancellationError {
         } catch {
             actionError = error.localizedDescription
+        }
+    }
+
+    private func refreshOptions() async {
+        guard !loadingOptions, state?.phase == .loggedOut else { return }
+        loadingOptions = true
+        defer { loadingOptions = false }
+        actionError = nil
+        do { try await account.refreshLoginOptions() }
+        catch is CancellationError {}
+        catch {
+            if state?.phase == .loggedOut { actionError = error.localizedDescription }
         }
     }
 
@@ -149,14 +161,10 @@ struct MobileAccountSheet: View {
             Button("重试") { Task { await activate() } }.buttonStyle(MobileActionStyle())
         }
         if let pendingLink {
-            card("确认登录服务器") {
+            card("确认登录") {
                 Text(pendingLink.server.absoluteString).font(.subheadline.monospaced()).textSelection(.enabled)
                     .foregroundStyle(MobilePalette.ink)
                     .accessibilityIdentifier("accountEnrollmentOrigin")
-                if let fingerprint = pendingLink.fingerprint {
-                    Text(fingerprint).font(.caption.monospaced()).textSelection(.enabled)
-                        .foregroundStyle(MobilePalette.muted)
-                }
                 Button("确认登录") {
                     run {
                         try await account.login(link: pendingLink.value)
@@ -179,13 +187,18 @@ struct MobileAccountSheet: View {
         if let login = state?.login, state?.phase == .loggingIn {
             loginProgress(login)
         } else {
-            serverEditor
+            if loadingOptions {
+                ProgressView("正在连接账号服务…")
+            } else if state?.server.reachable == false {
+                Text("账号服务暂不可用，仍可使用局域网和本机中继。")
+                    .font(.footnote).foregroundStyle(MobilePalette.muted)
+                Button("重试") { Task { await refreshOptions() } }.buttonStyle(MobileActionStyle()).disabled(busy)
+            }
             if let error = state?.login.error {
                 Text(error.message).font(.footnote).foregroundStyle(MobilePalette.danger)
                     .accessibilityIdentifier("accountLoginError")
             }
-            if let address = state?.login.webURL, let url = URL(string: address),
-               url.scheme == "https", url.host != nil, url.user == nil, url.password == nil {
+            if let address = state?.login.webURL, let url = OfficialAccount.webURL(address) {
                 Button("在网页开启两步验证") { openURL(url) }
                     .buttonStyle(MobileActionStyle())
             }
@@ -206,6 +219,17 @@ struct MobileAccountSheet: View {
                 .buttonStyle(MobileActionStyle())
                 .disabled(!serverConfigured || username.isEmpty || password.isEmpty || busy)
             }
+            if let server = state?.server, OfficialAccount.isOrigin(server.webURL) {
+                HStack {
+                    if ["open", "invite"].contains(server.registration),
+                       let register = OfficialAccount.webURL(OfficialAccount.origin + "/register") {
+                        Link("注册账号", destination: register)
+                    }
+                    if let forgot = OfficialAccount.webURL(OfficialAccount.origin + "/forgot") {
+                        Link("忘记密码", destination: forgot)
+                    }
+                }
+            }
             Button("使用设备码登录") { run { try await account.requestDeviceCode() } }
                 .buttonStyle(MobileActionStyle())
                 .disabled(!serverConfigured || busy)
@@ -215,51 +239,9 @@ struct MobileAccountSheet: View {
         }
     }
 
-    private var serverConfigured: Bool { state?.server.url.isEmpty == false }
-
-    private var serverEditor: some View {
-        card("账号服务器") {
-            TextField("https://", text: $serverAddress)
-                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityIdentifier("accountServerAddress")
-            Button("连接服务器") {
-                let origin = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-                run {
-                    let probe = try await account.configureServer(origin)
-                    if probe.needsPin, let fingerprint = probe.fingerprint {
-                        pinReview = PinReview(origin: origin, fingerprint: fingerprint)
-                    }
-                }
-            }
-            .buttonStyle(MobileActionStyle())
-            .disabled(serverAddress.isEmpty || state == nil || busy)
-            if let review = pinReview {
-                Text("此服务器使用自签证书。请向管理员核对指纹后再信任：\(review.fingerprint)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(MobilePalette.ink)
-                    .textSelection(.enabled)
-                HStack {
-                    Button("信任并连接") {
-                        run {
-                            let result = try await account.configureServer(review.origin, fingerprint: review.fingerprint)
-                            if !result.needsPin { pinReview = nil }
-                        }
-                    }
-                    .buttonStyle(MobileActionStyle())
-                    Button("取消") { pinReview = nil }
-                }
-                .disabled(busy)
-            }
-            if serverConfigured {
-                Text(state?.server.reachable == true ? "服务器已连接" : "尚无法连接账号服务")
-                    .font(.caption).foregroundStyle(MobilePalette.muted)
-                Button("清除服务器") {
-                    run { try await account.clearServer(); serverAddress = ""; pinReview = nil }
-                }
-                .disabled(busy)
-            }
-        }
+    private var serverConfigured: Bool {
+        guard let server = state?.server else { return false }
+        return !server.pinned && OfficialAccount.isOrigin(server.url)
     }
 
     private func loginProgress(_ login: AccountLoginState) -> some View {

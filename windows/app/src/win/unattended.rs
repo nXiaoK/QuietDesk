@@ -487,6 +487,10 @@ fn enable(request: &std::path::Path) -> Result<(), &'static str> {
     let bytes = std::fs::read(request);
     let _ = step("delete request", std::fs::remove_file(request));
     let Request { link, pin } = step("parse request JSON", serde_json::from_slice(&step("read request", bytes)?))?;
+    // Validate again after elevation, before touching the installed profile.
+    if !quietdesk_desktop_native::account::official_link(&link) {
+        return Err("invalid account enrollment link");
+    }
     let mut remaining = CLEANUP_WAIT;
     step("remove previous state", remove_machine_state(&mut remaining))?;
     step("create machine directory", create_private_directory(&state_directory().ok_or("missing installation directory")?))?;
@@ -597,6 +601,9 @@ pub(super) fn request_disable(window: windows::Win32::Foundation::HWND) -> bool 
 /// Asks an administrator to enroll this computer with `link` and start the boot service.
 pub(super) fn request_enable(window: windows::Win32::Foundation::HWND, link: &str, pin: &str) -> bool {
     use std::io::Write;
+    if !quietdesk_desktop_native::account::official_link(link) {
+        return false;
+    }
     let Ok(directory) = super::account_helper::helper_root() else { return false };
     let path = directory.join(format!("unattended-{}.json", uuid::Uuid::new_v4()));
     let written = serde_json::to_vec(&Request { link: link.into(), pin: pin.into() }).ok().is_some_and(|mut request| {

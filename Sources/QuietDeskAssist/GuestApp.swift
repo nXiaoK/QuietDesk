@@ -212,7 +212,6 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
 private struct GuestView: View {
     @ObservedObject var session: GuestSession
-    @State private var server = ""
     @State private var code = ""
     @State private var approvedApp: ApprovedApplication?
     @State private var registrationError: String?
@@ -266,16 +265,12 @@ private struct GuestView: View {
                 Button(session.controlling ? "撤回键鼠控制" : "允许键鼠控制", action: session.toggleControl)
                     .disabled(!session.inputAllowed)
             } else if !session.running && !session.exiting {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("账号服务器", text: $server, prompt: Text("https://"))
-                    TextField("协助码", text: $code)
-                }
-                .textFieldStyle(.roundedBorder)
+                TextField("协助码", text: $code)
+                    .textFieldStyle(.roundedBorder)
                 HStack {
                     Button("生成协助码") { start(claiming: false) }
-                        .disabled(server.isEmpty)
                     Button("领取邀请") { start(claiming: true) }
-                        .disabled(server.isEmpty || code.isEmpty)
+                        .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if #available(macOS 15.2, *) {
                     applicationShortcut
@@ -350,7 +345,7 @@ private struct GuestView: View {
     }
 
     private func start(claiming: Bool) {
-        session.start(server: server, code: claiming ? code.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
+        session.start(code: claiming ? code.trimmingCharacters(in: .whitespacesAndNewlines) : nil)
         code = ""
     }
 

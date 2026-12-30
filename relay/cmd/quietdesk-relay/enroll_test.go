@@ -18,6 +18,7 @@ import (
 
 func TestEnrollmentPortAndNodeFlags(t *testing.T) {
 	for _, args := range [][]string{
+		{"enroll", "--server", officialAccount + ".invalid"}, {"enroll", "--server", "http://127.0.0.1"},
 		{"enroll", "--port=0"}, {"enroll", "--port=65536"}, {"enroll", "--port=-1"},
 		{"enroll", "--port=0x10"}, {"enroll", "--port="}, {"enroll", "--port=1", "--port=2"},
 		{"enroll", "--expect-node=../r1"}, {"enroll", "--expect-node="},
@@ -82,9 +83,9 @@ func TestPlatformEnrollmentPort(t *testing.T) {
 			}))
 			defer server.Close()
 			old := http.DefaultClient
-			http.DefaultClient = server.Client()
+			http.DefaultClient = &http.Client{Transport: fixtureTransport{server}}
 			defer func() { http.DefaultClient = old }()
-			args := []string{"enroll", "--server", server.URL, "--dir", dir, "--token-stdin", "--expect-node", "r1", "--configure-only"}
+			args := []string{"enroll", "--server", officialAccount, "--dir", dir, "--token-stdin", "--expect-node", "r1", "--configure-only"}
 			if test.port != "" {
 				args = append(args, "--port", test.port)
 			}
@@ -106,4 +107,15 @@ func TestPlatformEnrollmentPort(t *testing.T) {
 			}
 		})
 	}
+}
+
+type fixtureTransport struct{ server *httptest.Server }
+
+func (f fixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Scheme+"://"+r.URL.Host != officialAccount {
+		return nil, errors.New("unexpected origin")
+	}
+	request := r.Clone(r.Context())
+	request.URL.Host = f.server.Listener.Addr().String()
+	return f.server.Client().Transport.RoundTrip(request)
 }

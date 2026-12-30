@@ -71,20 +71,20 @@ extension MobileHubScope {
 
     enum Section: String { case nodes, billing, home = "" }
 
-    /// A server may have a different signed web origin. No other host, path,
-    /// query, credentials or fragment may be introduced by a response.
+    /// Only a one-time token for the requested section on the official site can leave the app.
     func webDestination(_ raw: String, base: String, section: Section) -> URL? {
-        guard let origin = URLComponents(string: base), let host = origin.host, !host.isEmpty,
-              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
-              origin.scheme == "https" || (origin.scheme == "http" && ["127.0.0.1", "localhost", "[::1]"].contains(host)),
-              raw.hasPrefix(base + "/link/") else { return nil }
+        guard raw.hasPrefix(base + "/link/") else { return nil }
         let suffix = raw.dropFirst(base.count + 6)
         let token = suffix.prefix(43)
         let hash = section == .home ? "" : "#" + section.rawValue
         guard token.utf8.count == 43, suffix.dropFirst(43) == hash,
               token.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }),
               let url = URL(string: raw), url.absoluteString == raw else { return nil }
-        return url
+        #if os(macOS) && QUIETDESK_FIXTURE
+        if server == base, MobileEnrollmentLink.fixtureOrigin(base) { return url }
+        #endif
+        guard OfficialAccount.isOrigin(server), OfficialAccount.isOrigin(base) else { return nil }
+        return OfficialAccount.webURL(raw)
     }
 
     @MainActor

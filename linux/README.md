@@ -62,7 +62,7 @@ Open **Sharing**, or use `quietdesk share` to open the workspace with the sharin
 
 Use this only on a computer where the owner has authorized login-screen access. The system service runs as root, uses its own device and account state and follows the active X11 seat, including the login screen and locked desktop. A local sign-in or sign-out can end a connection. Reconnect to the active seat after it changes. Wayland's per-session chooser makes unattended Wayland capture unavailable.
 
-1. Check `quietdesk --help`. Configure `sudo quietdesk unattended account server HTTPS_URL` and sign in with `sudo quietdesk unattended account login USERNAME` using protected standard input. Verify the account using `sudo quietdesk unattended account status`.
+1. Check `quietdesk --help`. Sign in with `sudo quietdesk unattended account login USERNAME` using protected standard input. Verify the account using `sudo quietdesk unattended account status`.
 2. With X11 already selected, run `sudo quietdesk unattended enable` and choose a six-digit password. It enables `quietdesk-unattended.service`. Use a different `IP:PORT` if the normal sharing listener already owns port 5908. The optional `--x11` flag changes `WaylandEnable` in `/etc/gdm3/custom.conf` when available. That change affects the display manager and can require a reboot. Review the display-manager configuration before choosing it.
 3. Check `sudo quietdesk unattended status` and `journalctl -u quietdesk-unattended.service`. Connect from another device on the same account with the unattended password. Change it using `sudo quietdesk unattended password`.
 4. Use `sudo quietdesk unattended disable` to stop boot sharing. Sign out of the service account separately if you no longer need it. The service state under `/var/lib/quietdesk/unattended` and the desktop user's account state are separate. Removing the package can leave local state behind.
@@ -72,7 +72,6 @@ Use this only on a computer where the owner has authorized login-screen access. 
 Run `quietdesk --help` for the installed build. Use protected standard input for pairing secrets, invitations, account passwords and optional second-line TOTP codes. Avoid putting them in shell history or process arguments. Examples using Bash follow.
 
 ```bash
-quietdesk account server https://your-account-server.example
 read -rsp 'Account password: ' password
 printf '\n'
 printf '%s\n' "$password" | quietdesk account login USERNAME
@@ -82,7 +81,7 @@ quietdesk account telemetry status
 quietdesk account telemetry connections status
 ```
 
-For a private server, verify its certificate fingerprint independently before configuring the optional pin. Error reporting and connection reporting are separate opt-ins. The system service has its own preferences. Stop the service before editing a busy service account.
+Both desktop and service accounts use https://desk.xiaok.eu.org. On upgrade, sign-ins from other services are preserved separately on this machine. Sign in again with an official account. Nine-digit IDs, balances and node ownership do not migrate. LAN pairing and local relay settings are retained. A legacy unattended password is kept active only for a matching signed-in or suspended official account. Otherwise, after signing in, set a new one with `sudo quietdesk unattended password`. Error reporting and connection reporting are separate opt-ins. The system service has its own preferences. Stop the service before editing a busy service account.
 
 ```bash
 read -rsp 'Pairing code: ' pairing

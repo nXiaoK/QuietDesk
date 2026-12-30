@@ -17,7 +17,6 @@ pub(super) struct Profile {
     approval: Option<(String, rpc::OptionName)>,
     notes: Vec<(String, Note)>,
     group: Uuid,
-    pin: Option<(String, String)>,
 }
 
 enum ReplyData {
@@ -35,7 +34,7 @@ impl Profile {
     fn accept(&mut self, reply: ReplyData) {
         match reply {
             ReplyData::Enrollment(link, expiry) => {
-                if self.reveal {
+                if self.reveal && checked::official_link(&link) {
                     self.enrollment = Some((link, expiry, Uuid::new_v4().to_string()));
                 }
             }
@@ -95,8 +94,8 @@ impl Panels {
             return result;
         };
         let identity = LoginIdentity::from(&state);
-        if self.profile.identity.as_ref() != Some(&identity) || self.profile.pin != main.account_ui.pin {
-            self.profile = Profile { identity: Some(identity), group: Uuid::new_v4(), pin: main.account_ui.pin.clone(), ..Profile::default() };
+        if self.profile.identity.as_ref() != Some(&identity) {
+            self.profile = Profile { identity: Some(identity), group: Uuid::new_v4(), ..Profile::default() };
             self.owner = state.membership();
             self.token = Uuid::new_v4().to_string();
             self.problem = None;
@@ -131,20 +130,17 @@ impl Panels {
     fn login(&self, state: &Snapshot) -> rpc::AccountLogin {
         let pending = state.phase == Phase::LoggingIn;
         let server = &state.server;
-        let web = !server.web_url.is_empty();
-        let url = if server.url.is_empty() { env!("QUIETDESK_ACCOUNT_SERVER") } else { &server.url };
+        let web = checked::official_origin(&server.web_url);
         rpc::AccountLogin {
-            url: url.into(),
-            configured: !url.is_empty(),
-            can_clear: !server.url.is_empty(),
+            url: checked::OFFICIAL_ORIGIN.into(),
+            configured: true,
             pending,
             register: web && matches!(server.registration.as_str(), "open" | "invite"),
             forgot: web,
-            verify: !state.login.web_url.is_empty() && web,
+            verify: checked::web_allowed(&server.web_url, &state.login.web_url),
             message: pending.then(|| state.login.message.clone()),
             expires: (pending && state.login.expiry > 0).then_some(state.login.expiry),
             code: (pending && state.login.stage == "deviceCode").then(|| state.login.code.clone()),
-            pin: self.profile.pin.as_ref().map(|(url, fingerprint)| rpc::ServerIdentity { url: url.clone(), fingerprint: fingerprint.clone() }),
             hint: (server.features.mail_configured == Some(false)).then(|| t("服务器未配置邮件。", "Email is not configured on this server.").into()),
         }
     }

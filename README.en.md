@@ -8,6 +8,10 @@ This repository contains the five clients, the shared protocols, the account cli
 
 ![Connect by ID, invitation or address in the shared desktop workspace](docs/images/workspace-devices-en.png)
 
+## Before upgrading
+
+Account features now use [QuietDesk's official service](https://desk.xiaok.eu.org) exclusively. If you used a different service, keep your [previous installer](https://github.com/nXiaoK/QuietDesk/releases) and local files. The client preserves the old account separately and asks you to sign in again. Device IDs, balances and node ownership do not migrate automatically. LAN access, local relays and connection history remain available.
+
 ## Choose a download
 
 | Platform | Package | Roles and requirements |

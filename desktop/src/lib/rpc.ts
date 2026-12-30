@@ -47,7 +47,7 @@ export type BenchmarkStep = "prepare" | "duration" | "reload" | "selectAll" | "d
 export type BenchmarkPhase = "ready" | "connecting" | "measuring" | "completed" | "failed" | "skipped"
 export type BenchmarkKind = "session" | "reachability"
 export type AssistStep = "create" | "claim" | "reveal" | "hide" | "copy" | "present" | "stop"
-export type AccountStep = "retry" | "clearServer" | "trust" | "reject" | "verify" | "register" | "forgot" | "deviceCode" | "cancelLogin" | "logout" | "web" | "copyId" | "createEnrollment" | "copyEnrollment" | "hideEnrollment" | "syncBook" | "dismissNotice"
+export type AccountStep = "retry" | "probe" | "verify" | "register" | "forgot" | "deviceCode" | "cancelLogin" | "logout" | "web" | "copyId" | "createEnrollment" | "copyEnrollment" | "hideEnrollment" | "syncBook" | "dismissNotice"
 export type AccountDeviceStep = "rename" | "remove"
 export type AccountSharing = "incidents" | "connections"
 export type NoteStep = "list" | "send" | "open" | "cancel" | "delete"
@@ -1523,15 +1523,9 @@ export interface AssistRequest {
   code?: string | null
 }
 
-export interface ServerIdentity {
-  url: string
-  fingerprint: string
-}
-
 export interface AccountLogin {
   url: string
   configured: boolean
-  canClear: boolean
   register: boolean
   forgot: boolean
   verify: boolean
@@ -1539,7 +1533,6 @@ export interface AccountLogin {
   message?: string | null
   expires?: number | null
   code?: string | null
-  pin?: ServerIdentity | null
   hint?: string | null
 }
 
@@ -1617,10 +1610,6 @@ export interface AccountState {
 export interface AccountRequest {
   step: AccountStep
   id?: string | null
-}
-
-export interface ServerAddress {
-  url: string
 }
 
 export interface SignIn {
@@ -1818,7 +1807,6 @@ export type Operation =
   | { kind: "benchmarkAction"; data: BenchmarkRequest }
   | { kind: "assistAction"; data: AssistRequest }
   | { kind: "accountAction"; data: AccountRequest }
-  | { kind: "setAccountServer"; data: ServerAddress }
   | { kind: "signIn"; data: SignIn }
   | { kind: "signInLink"; data: AccountLink }
   | { kind: "setAccountDirect"; data: AccountDirect }

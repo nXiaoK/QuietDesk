@@ -6,9 +6,46 @@ private actor OfflineAccount: AccountKernelBridge {
     func request(_ json: Data) async throws -> Data { throw URLError(.notConnectedToInternet) }
 }
 
+/// Synthetic helper. Never starts a child process, reads saved credentials or opens a URL.
+private actor AccountProbe: AccountKernelBridge {
+    private struct Request: Decodable {
+        let id: UInt64
+        let op: String
+        let params: [String: String]?
+        private enum CodingKeys: String, CodingKey { case id, op, params }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            id = try values.decode(UInt64.self, forKey: .id)
+            op = try values.decode(String.self, forKey: .op)
+            params = try? values.decode([String: String].self, forKey: .params)
+        }
+    }
+    private struct Reply: Encodable {
+        let id: UInt64
+        let result: AccountStateSnapshot
+    }
+    private let snapshot: AccountStateSnapshot
+    private(set) var observedProbe = false
+
+    init(_ snapshot: AccountStateSnapshot) { self.snapshot = snapshot }
+
+    func request(_ json: Data) async throws -> Data {
+        let request = try JSONDecoder().decode(Request.self, from: json)
+        switch request.op {
+        case "account.state":
+            return try JSONEncoder().encode(Reply(id: request.id, result: snapshot))
+        case "account.server.set":
+            precondition(request.params == ["url": OfficialAccount.origin])
+            observedProbe = true
+            return Data(#"{"id":\#(request.id),"result":{"needsPin":false}}"#.utf8)
+        default: preconditionFailure("Unexpected account operation")
+        }
+    }
+}
+
 @main
 struct WorkspaceDomainChecks {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         guard Bundle.main.bundleIdentifier == "local.quietdesk.checks.domain",
               let root = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"] else {
             fatalError("Use the isolated domain check bundle")
@@ -34,18 +71,69 @@ struct WorkspaceDomainChecks {
         } catch let error as RPC.Failure { precondition(error.code == "stale") }
         print("PASS assistance code normalization and offline membership rejection")
         let normalized = try panels.enrollmentCode("abCD-EFgh")
-        let address = try panels.checkedServer(" https://example.invalid:8443/ ")
-        precondition(normalized == "ABCDEFGH" && address == "https://example.invalid:8443")
-        for invalid in ["http://example.invalid", "https://name@example.invalid", "https://example.invalid?token", "https://example.invalid:65536"] {
-            do { _ = try panels.checkedServer(invalid); preconditionFailure("Invalid origin") }
-            catch let error as RPC.Failure { precondition(error.field == "url") }
+        precondition(normalized == "ABCDEFGH")
+        let initialLogin = panels.accountLogin(account)
+        precondition(initialLogin.configured && initialLogin.url == OfficialAccount.origin)
+        for raw in [#"{"kind":"setAccountServer","data":{"url":"https://example.invalid"}}"#,
+                    #"{"kind":"accountAction","data":{"step":"clearServer"}}"#,
+                    #"{"kind":"accountAction","data":{"step":"trust"}}"#] {
+            precondition((try? JSONDecoder().decode(RPC.Operation.self, from: Data(raw.utf8))) == nil)
         }
+        let invalidLink = "quietdesk://enroll?s=aHR0cHM6Ly9leGFtcGxlLmludmFsaWQ&t=" + String(repeating: "A", count: 43)
+        do {
+            try panels.changeLogin(.signInLink(.init(link: invalidLink)), account)
+            preconditionFailure("Cross-origin login link")
+        } catch let failure as RPC.Failure { precondition(failure.field == "link") }
+        account.login(link: invalidLink)
+        precondition(!account.active && account.actionError != nil)
+        let device = AccountLocalDeviceState(uuid: UUID(), name: "Synthetic Mac")
+        for invalid in [AccountServerState(url: "https://example.invalid"), .init(url: OfficialAccount.origin, pinned: true),
+                        .init(url: OfficialAccount.origin, webURL: "https://example.invalid")] {
+            let state = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: invalid,
+                account: .init(id: UUID(), username: "fixture", displayName: "Synthetic"), device: device)
+            let stale = AccountModel(bridge: AccountProbe(state), remembersConfiguration: false, snapshot: state)
+            precondition(stale.snapshot == nil)
+            await stale.refresh()
+            precondition(stale.snapshot == nil && stale.transportError != nil && !stale.isLoggedIn)
+        }
+        let official = AccountServerState(url: OfficialAccount.origin, reachable: true,
+                                          registration: "open", webURL: OfficialAccount.origin)
+        let probe = AccountProbe(.init(rev: 2, phase: .loggedOut, server: official, device: device))
+        var pages = [String]()
+        let login = AccountModel(bridge: probe, remembersConfiguration: false, openAccountURL: {
+            pages.append($0.absoluteString)
+            return true
+        })
+        try panels.changeLogin(.accountAction(.init(step: .probe)), login)
+        for _ in 0..<100 where login.busy { try await Task.sleep(for: .milliseconds(10)) }
+        let sent = await probe.observedProbe
+        precondition(sent && !login.busy && login.snapshot?.server == official)
+        try panels.changeLogin(.accountAction(.init(step: .register)), login)
+        try panels.changeLogin(.accountAction(.init(step: .forgot)), login)
+        precondition(pages == [OfficialAccount.origin + "/register", OfficialAccount.origin + "/forgot"])
+        login.stop()
         do { try panels.checkCredentials(.init(username: "preview", password: "", totp: "")); preconditionFailure("Missing password") }
         catch let error as RPC.Failure { precondition(error.field == "password") }
         let signIn = try JSONEncoder().encode(panels.accountLogin(account))
         let signInJSON = String(decoding: signIn, as: UTF8.self)
         precondition(!signInJSON.contains("password") && !signInJSON.contains("totp"))
         print("PASS account login scope, enrollment code and server verification without credential writes")
+        let fixture = URL(fileURLWithPath: root).appendingPathComponent(UUID().uuidString)
+        let profile = fixture.appendingPathComponent("synthetic-profile")
+        let files = FileManager.default
+        try files.createDirectory(at: profile.appendingPathComponent("Account"), withIntermediateDirectories: true)
+        let saved = Data("isolated sample data".utf8)
+        try saved.write(to: profile.appendingPathComponent("Account/kernel.state.previous-origin-test"))
+        try saved.write(to: profile.appendingPathComponent("Account/kernel.state"))
+        try saved.write(to: profile.appendingPathComponent("synthetic-storage"))
+        try LoginWindowHost.retireProfile(at: profile)
+        let archives = try files.contentsOfDirectory(at: fixture, includingPropertiesForKeys: nil)
+        precondition(archives.count == 1 && !files.fileExists(atPath: profile.path))
+        let archive = archives[0]
+        precondition(!files.fileExists(atPath: archive.appendingPathComponent("Account/kernel.state").path))
+        precondition(files.contents(atPath: archive.appendingPathComponent("Account/kernel.state.previous-origin-test").path) == saved)
+        precondition(files.contents(atPath: archive.appendingPathComponent("synthetic-storage").path) == saved)
+        print("PASS synthetic login-window profile keeps isolated account files and clears the active sign-in")
         panels.open("benchmark")
         let target = ConnectionRecord(address: "192.0.2.12", port: 5908, name: "Synthetic plan")
         panels.benchmark = RouteQualityBenchmarkRunner(model: viewer, record: target)

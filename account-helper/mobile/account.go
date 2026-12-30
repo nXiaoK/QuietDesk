@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"quietdesk/account-helper/internal/fixture"
 	"quietdesk/account/kernel"
 	"quietdesk/account/kernel/bridge"
 )
@@ -53,7 +54,7 @@ func StartAccountJSON(data []byte) []byte {
 	}
 	initMobileRuntime()
 	_, cancel := context.WithCancel(context.Background())
-	instance := bridge.New(kernel.Options{StateDir: config.StateDir})
+	instance := bridge.New(kernel.Options{StateDir: config.StateDir, AllowLoopbackHTTP: fixture.Enabled})
 	if _, err := instance.Start(config.StartParams); err != nil {
 		cancel()
 		return accountJSON(accountStartResult{Error: kernel.PublicError(err).Message})

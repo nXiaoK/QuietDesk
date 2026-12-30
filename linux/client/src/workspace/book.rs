@@ -16,15 +16,7 @@ pub(super) struct Book {
 }
 
 fn cache(name: &str, account: &str) -> Option<Value> {
-    let (server, user) = name
-        .strip_prefix("directory-")?
-        .strip_suffix(".json")?
-        .split_once('-')?;
-    if server.len() != 32
-        || !server.bytes().all(|c| c.is_ascii_hexdigit())
-        || user.parse::<Uuid>().is_err()
-        || user != account
-    {
+    if !quietdesk_desktop_native::account::directory_cache_matches(name, account) {
         return None;
     }
     let path = crate::account::state_directory()

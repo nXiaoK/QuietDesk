@@ -93,7 +93,10 @@ func (b *Bridge) deviceDirectory(ctx context.Context, k *kernel.Kernel, request 
 		if !wire.ValidServerID(scope.ServerID) || !wire.ValidUUID(scope.AccountID) {
 			return nil, kernel.ErrInvalid
 		}
-		path := filepath.Join(b.options.StateDir, "directory-"+scope.ServerID+"-"+scope.AccountID+".json")
+		// Legacy server/account IDs alone cannot prove the issuer of a
+		// queued local edit. Leave old caches untouched and fetch the book
+		// under an origin-specific namespace.
+		path := filepath.Join(b.options.StateDir, "official-directory-"+scope.ServerID+"-"+scope.AccountID+".json")
 		cache := directoryCache{}
 		if data, err := os.ReadFile(path); err == nil {
 			if err := json.Unmarshal(data, &cache); err != nil {

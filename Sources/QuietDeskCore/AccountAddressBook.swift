@@ -56,7 +56,9 @@ public final class AccountAddressBook: ObservableObject {
     struct Scope: Codable, Equatable {
         let serverID: String
         let accountID: String
-        var storageKey: String { "account.addressBook.\(serverID).\(accountID)" }
+        // Old drafts were keyed by IDs chosen by the former service. Keep them on
+        // disk, but never replay them under an official account with matching IDs.
+        var storageKey: String { "account.official.addressBook.\(serverID).\(accountID)" }
     }
 
     struct Write: Codable {

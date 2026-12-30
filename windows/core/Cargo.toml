@@ -1,0 +1,38 @@
+[package]
+name = "quietdesk-core"
+version = "0.1.0"
+description = "QuietDesk wire protocol, pairing transport and session logic shared by native clients and interoperability checks"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32fast = "1.5.5"
+flate2 = "1.1.11"
+foreign-types = "0.3.2"
+log.workspace = true
+openssl.workspace = true
+openssl-sys = "0.9.118"
+opus = "0.4.0"
+png = "0.18.1"
+serde.workspace = true
+serde_json.workspace = true
+socket2 = "0.6.5"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+tokio-openssl.workspace = true
+unicode-segmentation = "1.12"
+uuid.workspace = true
+
+[target.'cfg(all(any(windows, target_os = "android"), target_arch = "aarch64"))'.dependencies]
+opusic-sys = { version = "0.7.7", default-features = false, features = ["bundled", "no-runtime-feature-detection"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_IO", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

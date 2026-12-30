@@ -1,0 +1,266 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  select-macos:
+    uses: ./.github/workflows/select-macos-runners.yml
+    with:
+      candidates: check:quietdesk-gui windows-cross
+    secrets:
+      runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
+
+  relay-docker:
+    uses: ./.github/workflows/relay-docker.yml
+
+  windows-cross:
+    needs: select-macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross || 'macos-26' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+      - name: Set up Go for the account helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: account-helper/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
+          cache-dependency-path: account-helper/go.sum
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
+          rustup target add --toolchain "$channel" x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm
+      - name: Set up Node for the desktop workspace
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Run Windows Rust and macOS interop checks
+        run: |
+          source scripts/windows-toolchain.sh
+          (cd windows && cargo fmt --check)
+          (cd windows && cargo clippy --locked --all-targets -- -D warnings)
+          (cd windows && cargo clippy --locked --target x86_64-pc-windows-gnullvm -p quietdesk-app --all-targets -- -D warnings)
+          (cd windows && cargo clippy --locked --target aarch64-pc-windows-gnullvm -p quietdesk-app --all-targets -- -D warnings)
+          ./scripts/run-windows-interop-checks.sh
+      - name: Build Windows x64 and ARM64 portable packages
+        run: ./scripts/build-windows.sh all
+      - name: Check the packaged Windows workspace adapters
+        run: |
+          source scripts/windows-toolchain.sh
+          for target in x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm; do
+            (cd windows && QUIETDESK_WORKSPACE_DIR="$CARGO_TARGET_DIR/$target/release" cargo clippy --locked --target "$target" -p quietdesk-app --features desktop-workspace --all-targets -- -D warnings)
+          done
+      - name: Upload Windows portable packages for installer build
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: QuietDesk-Windows-CI
+          path: |
+            outputs/windows/QuietDesk-*-Windows-x64.zip
+            outputs/windows/QuietDesk-*-Windows-arm64.zip
+            outputs/windows/SHA256SUMS-*-Windows.txt
+          if-no-files-found: error
+
+  windows-installer:
+    needs: windows-cross
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download cross-built Windows portable packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path outputs/windows | Out-Null
+          gh run download "$env:GITHUB_RUN_ID" --repo "$env:GITHUB_REPOSITORY" --name QuietDesk-Windows-CI --dir outputs/windows
+      - name: Set up Go for the native account helper check
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: account-helper/go.mod
+          cache-dependency-path: account-helper/go.sum
+      - name: Check account helper and mobile bridge on Windows
+        run: go -C account-helper test -mod=readonly ./...
+      - name: Package Windows x64 and ARM64 Inno Setup installers
+        shell: pwsh
+        run: python scripts/package-windows-installer.py --dist-dir outputs/windows
+      - name: Verify silent install and uninstall on Windows x64
+        shell: pwsh
+        run: |
+          $version = (python scripts/version.py current)[0].Trim()
+          $setup = Resolve-Path "outputs/windows/QuietDesk-$version-Windows-x64-Setup.exe"
+          $armSetup = Resolve-Path "outputs/windows/QuietDesk-$version-Windows-arm64-Setup.exe"
+          if ((Get-Item $armSetup).Length -le 0) { throw "Empty ARM64 installer" }
+          $installDir = Join-Path $env:RUNNER_TEMP "quietdesk-ci-install"
+          $proc = Start-Process -FilePath $setup -ArgumentList @("/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL", "/DIR=$installDir") -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer exited with $($proc.ExitCode)" }
+          foreach ($file in @("QuietDesk.exe", "LICENSE", "THIRD-PARTY-OPUS.txt", "unins000.exe")) {
+            if (-not (Test-Path (Join-Path $installDir $file))) { throw "Missing installed file: $file" }
+          }
+          $unins = Start-Process -FilePath (Join-Path $installDir "unins000.exe") -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") -Wait -PassThru
+          if ($unins.ExitCode -ne 0) { throw "Uninstaller exited with $($unins.ExitCode)" }
+          for ($i = 0; $i -lt 50 -and (Test-Path (Join-Path $installDir "QuietDesk.exe")); $i++) {
+            Start-Sleep -Milliseconds 200
+          }
+          if (Test-Path (Join-Path $installDir "QuietDesk.exe")) { throw "QuietDesk.exe remained after uninstall" }
+
+  linux-client:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      # Any version other than the checked-in one, to exercise the release override.
+      QUIETDESK_VERSION: 9.8.7
+      QUIETDESK_BUILD_NUMBER: 654
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up Go for the account helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: account-helper/go.mod
+          cache-dependency-path: account-helper/go.sum
+      - name: Set up Node for the desktop workspace
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config dpkg-dev \
+            libsdl2-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev libavcodec-dev libavutil-dev \
+            libswscale-dev libgstreamer-plugins-base1.0-dev libpipewire-0.3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
+      - name: Install pinned Rust toolchain
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal
+      - name: Build Linux desktop client package
+        run: ./scripts/build-linux-client.sh ${{ matrix.architecture }}
+      - name: Check the package carries the requested version
+        run: |
+          package="outputs/linux-client/quietdesk-client_9.8.7-654_${{ matrix.architecture }}.deb"
+          (cd outputs/linux-client && sha256sum -c "$(basename "$package").sha256")
+          [[ "$(dpkg-deb -f "$package" Version)" == 9.8.7-654 ]]
+          [[ "$(dpkg-deb -f "$package" Architecture)" == "${{ matrix.architecture }}" ]]
+      - name: Check unattended sharing on a virtual X display
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool dbus-x11 openbox
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          cargo "+$channel" test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop
+          QUIETDESK_ISOLATED_X11_CHECK=1 xvfb-run -a cargo "+$channel" test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop --bin quietdesk isolated_x11_admission -- --ignored
+          QUIETDESK_ISOLATED_X11_CHECK=1 timeout 45 xvfb-run -a cargo "+$channel" test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop --test applications isolated_application_window_picker -- --ignored
+          dpkg-deb -x "outputs/linux-client/quietdesk-client_9.8.7-654_${{ matrix.architecture }}.deb" "$RUNNER_TEMP/quietdesk-client"
+          test -f "$RUNNER_TEMP/quietdesk-client/usr/lib/systemd/system/quietdesk-unattended.service"
+          test -x "$RUNNER_TEMP/quietdesk-client/usr/lib/quietdesk/QuietDeskWorkspace"
+          test -s "$RUNNER_TEMP/quietdesk-client/usr/share/doc/quietdesk-client/workspace-licenses.md"
+          bash scripts/run-linux-workspace-checks.sh "$RUNNER_TEMP/quietdesk-client/usr/bin/quietdesk"
+
+  check:
+    needs: select-macos
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check || 'macos-26' }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Select latest stable Xcode
+        if: runner.environment == 'github-hosted'
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+        with:
+          xcode-version: latest-stable
+      - name: Show Apple build toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun --sdk macosx --show-sdk-version
+          xcrun --sdk macosx --show-sdk-path
+      - name: Set up Go for the account helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: account-helper/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
+          cache-dependency-path: account-helper/go.sum
+      - name: Set up Node for the desktop workspace
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install Rust for both macOS architectures
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          rustup toolchain install "$channel" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Verify the shared workspace
+        run: |
+          (cd desktop && npm ci --ignore-scripts --no-audit --no-fund && npm test)
+          (cd windows && cargo test --locked -p quietdesk-workspace-protocol)
+      - name: Verify relay build toolchain
+        run: go version
+      - name: Run project checks
+        run: ./scripts/run-all-checks.sh
+      - name: Build iOS Simulator application
+        run: ./scripts/build-ios.sh simulator
+      - name: Generate temporary update signing key
+        run: |
+          swift build --product QuietDeskUpdateTool
+          tool="$(swift build --show-bin-path)/QuietDeskUpdateTool"
+          public_key="$("$tool" generate-key --out "$RUNNER_TEMP/quietdesk-update-test-key")"
+          echo "QUIETDESK_UPDATE_PUBLIC_KEYS=[$public_key]" >> "$GITHUB_ENV"
+      - name: Build Universal application
+        env:
+          QUIETDESK_SIGNING_CONFIG: /dev/null
+          QUIETDESK_ADHOC_SIGNING: "1"
+          QUIETDESK_BUNDLE_IDENTIFIER: local.quietdesk.checks.updater
+          QUIETDESK_UPDATE_FEED_URL: http://127.0.0.1:1/QuietDesk-update.json
+        run: ./build-app.sh
+      - name: Sign and verify temporary update manifest
+        run: |
+          tool="$(swift build --show-bin-path)/QuietDeskUpdateTool"
+          version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/QuietDesk.app/Contents/Info.plist)"
+          archive="$RUNNER_TEMP/QuietDesk-$version-macOS-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/QuietDesk.app "$archive"
+          export QUIETDESK_UPDATE_SIGNING_KEY="$(cat "$RUNNER_TEMP/quietdesk-update-test-key")"
+          "$tool" sign --app dist/QuietDesk.app --archive "$archive" --tag "v$version" --repository nXiaoK/QuietDesk --out "$RUNNER_TEMP/QuietDesk-update.json"
+          "$tool" verify --app dist/QuietDesk.app --archive "$archive" --manifest "$RUNNER_TEMP/QuietDesk-update.json"
+          python3 scripts/check-update-tool.py --tool "$tool" --work "$RUNNER_TEMP/quietdesk-update-tool-checks"
+      - name: Remove temporary update signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/quietdesk-update-test-key"
+      - name: Build Linux relay packages
+        run: ./scripts/build-relay.sh
+      - name: Check application metadata
+        run: |
+          plutil -lint dist/QuietDesk.app/Contents/Info.plist
+          xcrun lipo dist/QuietDesk.app/Contents/MacOS/QuietDesk -verify_arch arm64 x86_64
+          xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk

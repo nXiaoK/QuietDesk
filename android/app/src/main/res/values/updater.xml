@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="updater_daily">空闲时每日自动检查新版（远控进行中绝不弹窗或下载）</string>
+    <string name="updater_help">点击「立即检查」获取 GitHub Releases 最新签名更新清单。</string>
+    <string name="updater_title">检查软件更新</string>
+    <string name="updater_check">立即检查</string>
+    <string name="updater_verifying">正在连接 GitHub 并校验 Ed25519 签名清单…</string>
+    <string name="updater_unknown_error">未知错误</string>
+    <string name="updater_manual">发现新版格式清单，请前往 GitHub 发布页手动下载升级</string>
+    <string name="updater_install">下载校验并安装更新</string>
+    <string name="updater_release_page">查看 GitHub 发布页</string>
+    <string name="updater_skip">跳过此版本</string>
+    <string name="updater_verified_prompt">已通过内置 Ed25519 签名验证，是否打开更新面板下载升级？</string>
+    <string name="updater_skip_prompt">跳过此版</string>
+    <string name="updater_later">稍后</string>
+    <string name="updater_view">查看更新</string>
+    <string name="updater_busy">当前远程会话正在运行或刚结束，请稍后再升级</string>
+    <string name="updater_permission">请先授予「允许安装应用内更新」权限后再点击升级</string>
+    <string name="updater_downloading">正在通过 HTTPS 下载新版 APK…</string>
+    <string name="updater_hash_failed">APK SHA-256 校验失败</string>
+    <string name="updater_deferred">检测到远程控制会话已启动，已暂缓安装更新</string>
+    <string name="updater_verified">SHA-256 校验通过，已拉起系统安装器确认升级。</string>
+    <string name="updater_response_too_large">响应超过安全大小上限</string>
+    <string name="updater_invalid_size">期望 APK 大小超出安全范围</string>
+    <string name="updater_mismatched_size">下载数据超出签名清单声明的大小</string>
+    <string name="updater_insecure_url">拒绝非 HTTPS 或携带凭据的更新地址</string>
+    <string name="updater_missing_location">重定向缺少 Location</string>
+    <string name="updater_redirect_limit">更新地址重定向次数过多</string>
+    <string name="updater_installed">当前已安装版本：%1$s (Build %2$s · ABI %3$s)</string>
+    <string name="updater_check_failed">检查更新失败：%1$s</string>
+    <string name="updater_verify_failed">更新校验失败：%1$s</string>
+    <string name="updater_latest">当前已是最新版本（%1$s）</string>
+    <string name="updater_requires_android">新版本需要 Android API %1$d 或更高系统</string>
+    <string name="updater_skipped">已跳过版本 %1$s</string>
+    <string name="updater_found">发现 QuietDesk 新版本 %1$s</string>
+    <string name="updater_progress">正在下载 APK：%1$d%%</string>
+    <string name="updater_download_failed">更新下载或校验失败：%1$s</string>
+    <string name="updater_rejected_host">拒绝跳转到非 GitHub 官方域名的更新地址：%1$s</string>
+    <string name="updater_http_error">HTTP 状态异常：%1$d</string>
+    <string name="updater_summary">发现新版本 %1$s (Build %2$d · %3$.2f MiB)\nSHA-256: %4$s%5$s</string>
+    <string name="updater_install_complete">QuietDesk 更新安装完成</string>
+    <string name="updater_install_failed">取消或无法完成更新安装</string>
+    <string name="updater_install_error">取消或无法完成更新安装：%1$s</string>
+</resources>

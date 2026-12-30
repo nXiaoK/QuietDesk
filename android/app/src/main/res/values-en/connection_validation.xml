@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wol_mac_required">Enter the MAC address of the network adapter.</string>
+    <string name="wol_mac_length">Use 12 hexadecimal digits for the MAC address, such as AA:BB:CC:DD:EE:FF.</string>
+    <string name="wol_mac_invalid">The MAC address contains an invalid hexadecimal digit.</string>
+    <string name="wol_mac_unicast">Enter a valid unicast MAC address for a physical network adapter.</string>
+    <string name="wol_broadcast_failed">Could not send the Wake-on-LAN broadcast.</string>
+    <string name="record_address_invalid">Enter a valid address and a port from 1 to 65535.</string>
+    <string name="record_relay_required">Choose or enter a self-hosted relay address.</string>
+    <string name="record_uuid_required">Enter the 36-character UUID of the target device on the relay.</string>
+    <string name="record_relay_device">Relay device %1$s</string>
+    <string name="record_relay_only">Relay only · %1$s</string>
+    <string name="record_relay_automatic">%1$s · Automatic relay</string>
+    <string name="record_relay_forced">%1$s · Always use relay</string>
+    <string name="record_relay_account">%1$s · From account</string>
+    <string name="credentials_pairing_length">Enter all 64 hexadecimal digits of the pairing code.</string>
+    <string name="credentials_iv_invalid">Secure storage returned an invalid initialization vector length.</string>
+    <string name="credentials_lock_save">Could not save the lock screen password.</string>
+    <string name="credentials_invalid">The remote device returned invalid connection credentials.</string>
+    <string name="credentials_approved_save">Could not save credentials for the approved device.</string>
+    <string name="credentials_relay_length">The relay access key must contain 64 hexadecimal digits (256 bits).</string>
+    <string name="credentials_trusted_save">Could not save credentials for the trusted device.</string>
+    <string name="credentials_account_save">Could not save the account storage key.</string>
+</resources>

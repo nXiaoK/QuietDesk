@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mapping_bad_ip">Enter a loopback or private LAN IP address.</string>
+    <string name="mapping_bad_target">Enter a port from 1 to 65535.</string>
+    <string name="mapping_bad_local">Use 0 to assign a port automatically or enter 1 to 65535.</string>
+    <string name="mapping_invalid_records">Cannot read the current mappings. Saved rules were not changed.</string>
+    <string name="mapping_changed">The selected device changed. Select it again.</string>
+    <string name="mapping_description">Reach a service on a remote computer through an encrypted connection to a local port on 127.0.0.1.</string>
+    <string name="mapping_title">TCP port forwarding</string>
+    <string name="mapping_add">New rule</string>
+    <string name="mapping_refresh">Refresh</string>
+    <string name="mapping_close">Close</string>
+    <string name="mapping_empty">No mappings yet</string>
+    <string name="mapping_hint">Choose a saved or account device, then enter the destination and local port.</string>
+    <string name="mapping_unknown">Unknown device</string>
+    <string name="mapping_listening">Ready · 127.0.0.1:%1$d · %2$d active</string>
+    <string name="mapping_waiting">Waiting for remote approval…</string>
+    <string name="mapping_failed">Failed · %1$s</string>
+    <string name="mapping_off_auto">Stopped · Automatic port</string>
+    <string name="mapping_off_set">Stopped · 127.0.0.1:%1$d</string>
+    <string name="mapping_start">Start</string>
+    <string name="mapping_stop">Stop</string>
+    <string name="mapping_copy">Copy address</string>
+    <string name="mapping_copied">Copied 127.0.0.1:%1$d</string>
+    <string name="mapping_delete">Delete</string>
+    <string name="mapping_no_devices">Add a remote device first.</string>
+    <string name="mapping_device">Remote device</string>
+    <string name="mapping_host">Destination IP</string>
+    <string name="mapping_target_port">Destination port</string>
+    <string name="mapping_auto">0 for automatic</string>
+    <string name="mapping_local_port">Loopback port (0 for automatic)</string>
+    <string name="mapping_new">New TCP forwarding rule</string>
+    <string name="mapping_create">Save and start</string>
+    <string name="mapping_missing_device">Linked device not found.</string>
+    <string name="mapping_missing_key">This device needs a pairing code.</string>
+    <string name="mapping_missing_relay">This account relay is unavailable.</string>
+    <string name="mapping_traffic_denied">Cannot confirm traffic authorization.</string>
+    <string name="mapping_start_error">Cannot start port mapping.</string>
+</resources>

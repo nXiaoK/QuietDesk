@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="acct_last_online">Offline · Last online %1$s</string>
+    <string name="acct_engine_start_failed">Could not start the account service on this device.</string>
+    <string name="acct_engine_not_ready">The account service has not started yet.</string>
+    <string name="acct_action_failed">The account operation failed.</string>
+    <string name="acct_response_invalid">The account service returned an invalid response ID.</string>
+    <string name="acct_book_cache_invalid">The address book cache file name is invalid.</string>
+    <string name="acct_book_read_failed">Could not read the local address book cache.</string>
+    <string name="acct_state_failed">Could not load the account status.</string>
+    <string name="acct_route_state_failed">Could not update the connection status for this account.</string>
+    <string name="acct_directory_changed">The device list changed. Go back and select the device again.</string>
+    <string name="acct_device_platform">Platform</string>
+    <string name="acct_device_model">Model</string>
+    <string name="acct_address_book">Address book</string>
+    <string name="acct_device_refresh">The device status changed. Refresh and try again.</string>
+    <string name="acct_status_online">● Online · %1$s</string>
+    <string name="book_conflict_pending">Conflict to resolve</string>
+    <string name="book_sync_pending">Waiting to sync</string>
+    <string name="book_new_group">New group</string>
+    <string name="book_keep_server">Keep the server version</string>
+    <string name="book_overwrite_server">Replace the server version</string>
+    <string name="book_merge_edits">Merge my changes</string>
+    <string name="book_draft_pending">This draft is waiting to sync.</string>
+    <string name="book_discard_draft">Discard draft</string>
+    <string name="book_group_name">Group name</string>
+    <string name="book_device_alias">Device nickname</string>
+    <string name="book_tags">Tags (one per line)</string>
+    <string name="book_pin">Pin to top</string>
+    <string name="book_ungrouped">Ungrouped</string>
+    <string name="book_group">Group</string>
+    <string name="book_delete_group">Delete group</string>
+    <string name="book_clear_profile">Clear details</string>
+    <string name="book_deleted">Deleted</string>
+    <string name="book_empty">Empty</string>
+    <string name="book_default_name">Default name</string>
+    <string name="book_unpinned">Not pinned</string>
+    <string name="book_outside_directory">%1$s · Not in the current directory</string>
+    <string name="book_conflict_details">%1$s\nServer: %2$s\nMy draft: %3$s</string>
+    <string name="book_group_value">Group · %1$s</string>
+    <string name="book_tag_separator">,\u0020</string>
+    <string name="book_pinned">Pinned</string>
+</resources>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dialogs_language_zh">Simplified Chinese</string>
+    <string name="dialogs_language_en">English</string>
+    <string name="dialogs_qr">QR code</string>
+    <string name="dialogs_pair_missing">No secure pairing code found. Edit the device to enter one or scan a QR code.</string>
+    <string name="dialogs_sign_in">Sign in to QuietDesk first</string>
+    <string name="dialogs_id_required">Use Connect by device ID to enter the verification code.</string>
+    <string name="dialogs_peer_update">The remote device needs an update. You can use a pairing code instead.</string>
+    <string name="dialogs_code_hint">Verification code or permanent password</string>
+    <string name="dialogs_code">Verification code</string>
+    <string name="dialogs_save_device">Save to devices</string>
+    <string name="dialogs_invalid_id">Enter a 9-digit device ID</string>
+    <string name="dialogs_missing_code">Enter the verification code from the remote user</string>
+    <string name="dialogs_save_error">Could not save the device</string>
+    <string name="dialogs_wake_sent">Wake packet sent to %1$s</string>
+    <string name="dialogs_list_separator">", "</string>
+    <string name="dialogs_wake_failed">Could not send wake packet: %1$s</string>
+    <string name="dialogs_imported">Connection details imported from %1$s</string>
+    <string name="dialogs_direct">Direct only</string>
+    <string name="dialogs_auto">Automatic (prefer direct)</string>
+    <string name="dialogs_relay">Relay only</string>
+    <string name="dialogs_strategy">Connection strategy</string>
+    <string name="dialogs_endpoint">tls://IP or hostname:port</string>
+    <string name="dialogs_address">Self-hosted relay address</string>
+    <string name="dialogs_saved_relays">Choose from saved relays</string>
+    <string name="dialogs_choose_relay">Choose relay</string>
+    <string name="dialogs_uuid_hint">36-character device ID</string>
+    <string name="dialogs_uuid">Remote device UUID</string>
+    <string name="dialogs_tcp">TCP only</string>
+    <string name="dialogs_wake_address">Wake-on-LAN address (optional)</string>
+    <string name="dialogs_invalid_port">Invalid port number</string>
+</resources>

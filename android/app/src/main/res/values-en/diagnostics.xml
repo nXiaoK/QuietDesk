@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="diagnostics_description">Latest outgoing connection. Uncollected fields are blank and GPU usage is unknown. To delete a saved report, touch and hold it in Files.\n\n%1$s</string>
+    <string name="diagnostics_choose">Choose where to save…</string>
+    <string name="diagnostics_picker_missing">System file picker unavailable.</string>
+    <string name="diagnostics_failed">Could not generate the report.</string>
+    <string name="diagnostics_save_failed">Report not saved. Check the location and available space.</string>
+    <string name="diagnostics_incomplete">Report not saved. Check Files and delete any incomplete report.</string>
+    <string name="diagnostics_saved">Report saved</string>
+    <string name="diagnostics_delete_hint">To delete this report, touch and hold it in Files.</string>
+    <string name="diagnostics_delete">Delete report</string>
+    <string name="diagnostics_deleted">Report deleted.</string>
+    <string name="diagnostics_delete_failed">Delete this report in Files.</string>
+</resources>

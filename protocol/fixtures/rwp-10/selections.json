@@ -1,0 +1,56 @@
+[
+  {
+    "name": "H.264-only decoder on an HEVC host",
+    "viewer": {"decoders":[{"codec":"h264","maximumFrameRate":60,"maximumMegabits":100}],"displayRefreshHz":60},
+    "advertised": {"hevcVideoV1":true,"extendedVideoSettings":true,"highRefreshVideoSettings":true},
+    "user": {"longestEdge":3840,"framesPerSecond":60,"megabits":30},
+    "settings": {"longestEdge":3840,"framesPerSecond":60,"megabits":30},
+    "codec": "h264"
+  },
+  {
+    "name": "HEVC-only decoder bounded by the host and the decoder",
+    "viewer": {"decoders":[{"codec":"hevc","maximumFrameRate":60,"maximumMegabits":28}],"displayRefreshHz":75},
+    "advertised": {"hevcVideoV1":true,"extendedVideoSettings":true,"highRefreshVideoSettings":true,"maximumVideoSettings":{"longestEdge":2560,"framesPerSecond":60,"megabits":60}},
+    "user": {"longestEdge":3840,"framesPerSecond":90,"megabits":60},
+    "settings": {"longestEdge":2560,"framesPerSecond":60,"megabits":25},
+    "codec": "hevc"
+  },
+  {
+    "name": "144 Hz display with a decoder and host that can deliver 120",
+    "viewer": {"decoders":[{"codec":"h264","maximumFrameRate":120,"maximumMegabits":100}],"displayRefreshHz":144},
+    "advertised": {"extendedVideoSettings":true,"highRefreshVideoSettings":true,"higherFrameRateVideoV1":true},
+    "user": {"longestEdge":1920,"framesPerSecond":165,"megabits":20},
+    "settings": {"longestEdge":1920,"framesPerSecond":120,"megabits":20},
+    "codec": "h264"
+  },
+  {
+    "name": "Unknown refresh and old Hello preserve the legacy ladder",
+    "viewer": {"decoders":[{"codec":"h264","maximumFrameRate":120,"maximumMegabits":100}]},
+    "advertised": {"videoProfile":"future-video-profile"},
+    "user": {"longestEdge":8192,"framesPerSecond":120,"megabits":10},
+    "settings": {"longestEdge":3840,"framesPerSecond":30,"megabits":8},
+    "codec": "h264"
+  },
+  {
+    "name": "No common decoder with an old host",
+    "viewer": {"decoders":[{"codec":"hevc","maximumFrameRate":60,"maximumMegabits":100}],"displayRefreshHz":60},
+    "advertised": {},
+    "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8}
+  },
+  {
+    "name": "AV1 offer with an H.264-only viewer",
+    "viewer": {"decoders":[{"codec":"h264","maximumFrameRate":60,"maximumMegabits":100}]},
+    "advertised": {"av1VideoV1":true},
+    "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "settings": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "codec": "h264"
+  },
+  {
+    "name": "AV1 viewer connected to an old host",
+    "viewer": {"decoders":[{"codec":"av1","maximumFrameRate":60,"maximumMegabits":30},{"codec":"h264","maximumFrameRate":60,"maximumMegabits":100}]},
+    "advertised": {},
+    "user": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "settings": {"longestEdge":1920,"framesPerSecond":30,"megabits":8},
+    "codec": "h264"
+  }
+]

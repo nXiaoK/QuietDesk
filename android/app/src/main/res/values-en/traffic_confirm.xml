@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="traffic_confirm_transfer">Session file transfer</string>
+    <string name="traffic_confirm_port">Port forwarding</string>
+    <string name="traffic_confirm_files">Files</string>
+    <string name="traffic_confirm_unknown">Unknown total. Charged for actual usage.</string>
+    <string name="traffic_confirm_browse">Browse only. Confirm transfers separately.</string>
+    <string name="traffic_confirm_message">%1$s\nBalance %2$s · Platform remaining %3$s\nEstimated usage %4$s</string>
+    <string name="traffic_confirm_large">Confirm large transfer</string>
+    <string name="traffic_confirm_limit">Usage may exceed %1$s</string>
+    <string name="traffic_confirm_accept">Confirm usage</string>
+</resources>

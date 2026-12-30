@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=QuietDesk
+Icon=quietdesk
+Comment=Connect to a remote desktop
+Comment[zh_CN]=连接远程桌面
+Exec=quietdesk workbench
+Terminal=false
+Categories=Network;RemoteAccess;
+Actions=Share;
+
+[Desktop Action Share]
+Name=Share this desktop
+Name[zh_CN]=共享本机桌面
+Exec=quietdesk share

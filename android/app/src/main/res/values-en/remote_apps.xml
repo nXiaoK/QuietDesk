@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_apps_restore">Restore window</string>
+    <string name="remote_apps_no_restore">Control required to restore</string>
+    <string name="remote_apps_only">Apps only</string>
+    <string name="remote_apps_only_hint">Pick an app or window on the Mac without opening the full desktop.</string>
+    <string name="remote_apps_choose">Choose app or window</string>
+    <string name="remote_apps_only_required">This connection requires Apps only. Update QuietDesk on the remote Mac.</string>
+    <string name="remote_apps">Remote apps</string>
+    <string name="remote_apps_refresh">Refresh</string>
+    <string name="remote_apps_close">Close</string>
+    <string name="remote_apps_desktop">Full desktop</string>
+    <string name="remote_apps_search">Search apps or windows</string>
+    <string name="remote_apps_list">Apps</string>
+    <string name="remote_apps_window">Windows</string>
+    <string name="remote_apps_favorites">Favorites</string>
+    <string name="remote_apps_window_hint">Only the selected window is shown. Other windows and separate dialogs stay hidden.</string>
+    <string name="remote_apps_hint">Shows the app’s windows on one display. Keep the app in front to control it.</string>
+    <string name="remote_apps_failed">Couldn’t send the request. Select the app again.</string>
+    <string name="remote_apps_timeout">The app list timed out. Refresh to try again.</string>
+    <string name="remote_apps_loading">Loading windows…</string>
+    <string name="remote_apps_confirm">Open this app on the remote Mac?</string>
+    <string name="remote_apps_launch">Open app</string>
+    <string name="remote_apps_switching">Switching views…</string>
+    <string name="remote_apps_enable">Turn on Remote apps under Share this device on the remote Mac.</string>
+    <string name="remote_apps_not_found">No matching apps or windows</string>
+    <string name="remote_apps_star_hint">Tap the star beside an app to add a favorite.</string>
+    <string name="remote_apps_empty">No shareable windows</string>
+    <string name="remote_apps_count">Windows · %1$d</string>
+    <string name="remote_apps_no_launch">Control permission required to open</string>
+    <string name="remote_apps_remove">Remove app from favorites</string>
+    <string name="remote_apps_star">Add app to favorites</string>
+    <string name="remote_apps_focus">Select the app again to bring it to the front.</string>
+</resources>

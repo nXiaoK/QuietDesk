@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="notes_refresh">刷新留言</string>
+    <string name="notes_read_failed">账号服务未返回可查看的留言，请刷新后重试。</string>
+    <string name="notes_unavailable">账号服务暂不可用。</string>
+    <string name="notes_login_changed">当前登录的会后留言已不可用。</string>
+    <string name="notes_processing">正在处理…</string>
+    <string name="notes_some_expired">部分留言已过期。</string>
+    <string name="notes_none">暂无会后留言。</string>
+    <string name="notes_policy">仅限对方单独授权且成功结束的设备 ID 会话。授权和留言最多保留 7 天。</string>
+    <string name="notes_unconfirmed">待发 · 上次投递未确认</string>
+    <string name="notes_retry">重试投递</string>
+    <string name="notes_stop_retry">放弃重试</string>
+    <string name="notes_write">写留言</string>
+    <string name="notes_revoke">撤销授权</string>
+    <string name="notes_open">打开留言</string>
+    <string name="notes_pending">待接收 · 等待对方打开</string>
+    <string name="notes_retract">撤回留言</string>
+    <string name="notes_view">查看留言</string>
+    <string name="notes_delivered">已接收</string>
+    <string name="notes_delete_both">删除双方服务器记录</string>
+    <string name="notes_body">留言内容</string>
+    <string name="notes_compose">写会后留言</string>
+    <string name="notes_send">投递至此设备</string>
+    <string name="notes_length">请输入 1 至 2048 字节的留言。</string>
+    <string name="notes_from">来自 %1$s · %2$d</string>
+    <string name="notes_to">发往 %1$s · %2$d</string>
+    <string name="notes_expires">到期时间 %1$s</string>
+</resources>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_terminal_default">终端</string>
+    <string name="session_terminal_more">更多</string>
+    <string name="session_terminal_user">Mac 用户短名称</string>
+    <string name="session_terminal_create">创建终端</string>
+    <string name="session_terminal_invalid">请检查账户短名称和桌面控制权限</string>
+    <string name="session_terminal_requirements">需 Mac 已启用远程登录并允许密码认证。每次创建都要由主机用户批准。</string>
+    <string name="session_terminal_lifetime">返回列表可继续使用。离开应用、切到仅观看、小窗、撤销权限或断开桌面会结束终端。</string>
+    <string name="session_terminal_fingerprint">通过可信渠道向主机用户确认指纹。无法核对时请终止连接。</string>
+    <string name="session_terminal_continue">指纹一致，继续</string>
+    <string name="session_terminal_password_hint">仅用于本次 SSH 登录</string>
+    <string name="session_terminal_password_invalid">密码为空或过长</string>
+    <string name="session_terminal_sign_in">登录</string>
+    <string name="session_terminal_stop">终止</string>
+    <string name="session_terminal_input">逐行输入</string>
+    <string name="session_terminal_input_failed">未发送，请检查单行长度或稍后再试</string>
+    <string name="session_terminal_actions">会话操作</string>
+    <string name="session_terminal_rename">重命名</string>
+    <string name="session_terminal_name">名称</string>
+    <string name="session_terminal_rename_title">重命名终端</string>
+    <string name="session_terminal_stop_title">终止终端会话？</string>
+    <string name="session_terminal_stop_detail">终端连接将关闭，重新连接需要主机批准。远程桌面会继续运行。</string>
+    <string name="session_terminal_requested">等待 Mac 上的用户批准</string>
+    <string name="session_terminal_connecting">正在连接 Mac 的 SSH 服务</string>
+    <string name="session_terminal_verify">请与主机用户核对 SSH 指纹</string>
+    <string name="session_terminal_password">输入远端系统账户密码</string>
+    <string name="session_terminal_authenticating">正在验证账户</string>
+    <string name="session_terminal_denied">主机未批准本次请求</string>
+    <string name="session_terminal_revoked">主机已撤销权限</string>
+    <string name="session_terminal_expired">授权已到期，请重新申请</string>
+    <string name="session_terminal_auth_failed">认证失败，请检查账户及密码登录设置</string>
+    <string name="session_terminal_unavailable">当前桌面会话无法使用终端</string>
+    <string name="session_terminal_ended">终端已结束</string>
+    <string name="session_terminal_failed">连接失败，请检查 Mac 的远程登录设置</string>
+    <string name="session_terminal_idle">暂无终端会话</string>
+    <string name="session_terminal_remaining">%1$s · 剩余 %2$d:%3$02d</string>
+</resources>

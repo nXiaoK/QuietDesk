@@ -1,0 +1,4 @@
+module QuietDeskAccountHelper {
+    header "QuietDeskAccountHelper.h"
+    export *
+}

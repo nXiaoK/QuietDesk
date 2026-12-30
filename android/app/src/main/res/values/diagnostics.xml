@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="diagnostics_description">最近一次主控连接。未采集的字段留空，GPU 使用率为未知。可在「文件」中长按已保存的报告并删除。\n\n%1$s</string>
+    <string name="diagnostics_choose">选择保存位置…</string>
+    <string name="diagnostics_picker_missing">找不到系统文件选择器。</string>
+    <string name="diagnostics_failed">无法生成诊断报告。</string>
+    <string name="diagnostics_save_failed">报告未保存。请检查位置和可用空间。</string>
+    <string name="diagnostics_incomplete">报告未保存。请在「文件」中检查并删除未完成的报告。</string>
+    <string name="diagnostics_saved">报告已保存</string>
+    <string name="diagnostics_delete_hint">可在「文件」中长按该报告并删除。</string>
+    <string name="diagnostics_delete">删除此报告</string>
+    <string name="diagnostics_deleted">报告已删除。</string>
+    <string name="diagnostics_delete_failed">请在「文件」中删除此报告。</string>
+    <!-- Fixed schema values from the native engine, never displayed as UI labels. -->
+    <string-array name="diagnostic_route_reasons" translatable="false">
+        <item>配置顺序</item>
+        <item>已测会话往返延迟</item>
+        <item>已测建连耗时</item>
+        <item>其他线路容量已满</item>
+        <item>目标在其他中继离线</item>
+        <item>其他线路连接失败</item>
+        <item>其他线路会话断开</item>
+        <item>其他线路未返回账号握手</item>
+    </string-array>
+</resources>

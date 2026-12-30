@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "QuietDesk",
+  "identifier": "local.quietdesk.workspace",
+  "version": "../../version.json",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "QuietDesk",
+      "width": 1112,
+      "height": 752,
+      "minWidth": 760,
+      "minHeight": 536,
+      "center": true,
+      "visible": false,
+      "dragDropEnabled": false
+    }],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": []
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["../../windows/app/resources/QuietDesk.ico", "../../ios/QuietDeskMobile/Assets.xcassets/QuietDeskBrand.imageset/QuietDeskBrand.png"],
+    "macOS": { "minimumSystemVersion": "14.0" }
+  }
+}

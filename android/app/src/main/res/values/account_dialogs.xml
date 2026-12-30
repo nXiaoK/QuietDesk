@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="acct_last_online">离线 · 最后在线 %1$s</string>
+    <string name="acct_engine_start_failed">无法启动账号内核</string>
+    <string name="acct_engine_not_ready">账号内核尚未启动</string>
+    <string name="acct_action_failed">账号操作失败</string>
+    <string name="acct_response_invalid">账号响应编号无效</string>
+    <string name="acct_book_cache_invalid">地址簿缓存文件名无效</string>
+    <string name="acct_book_read_failed">无法读取本机地址簿缓存</string>
+    <string name="acct_state_failed">无法读取账号状态</string>
+    <string name="acct_route_state_failed">无法切换账号线路状态</string>
+    <string name="acct_directory_changed">设备目录已更新，请返回列表重新选择设备。</string>
+    <string name="acct_device_platform">平台</string>
+    <string name="acct_device_model">型号</string>
+    <string name="acct_address_book">地址簿</string>
+    <string name="acct_device_refresh">设备状态已变化，请刷新后重试。</string>
+    <string name="acct_status_online">● 在线 · %1$s</string>
+    <string name="book_conflict_pending">待处理冲突</string>
+    <string name="book_sync_pending">待同步</string>
+    <string name="book_new_group">新建分组</string>
+    <string name="book_keep_server">使用服务器资料</string>
+    <string name="book_overwrite_server">覆盖服务器资料</string>
+    <string name="book_merge_edits">合并我修改的字段</string>
+    <string name="book_draft_pending">草稿等待同步。</string>
+    <string name="book_discard_draft">撤销草稿</string>
+    <string name="book_group_name">分组名称</string>
+    <string name="book_device_alias">设备别名</string>
+    <string name="book_tags">标签（每行一个）</string>
+    <string name="book_pin">置顶</string>
+    <string name="book_ungrouped">未分组</string>
+    <string name="book_group">分组</string>
+    <string name="book_delete_group">删除分组</string>
+    <string name="book_clear_profile">清除资料</string>
+    <string name="book_deleted">已删除</string>
+    <string name="book_empty">空</string>
+    <string name="book_default_name">默认名称</string>
+    <string name="book_unpinned">未置顶</string>
+    <string name="book_outside_directory">%1$s · 不在当前目录</string>
+    <string name="book_conflict_details">%1$s\n服务器：%2$s\n我的草稿：%3$s</string>
+    <string name="book_group_value">分组 · %1$s</string>
+    <string name="book_tag_separator">、</string>
+    <string name="book_pinned">已置顶</string>
+</resources>

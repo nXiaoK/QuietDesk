@@ -1,0 +1,10 @@
+**
+!go.mod
+!go.sum
+!*.go
+!cmd/
+!cmd/quietdesk-relay/
+!cmd/quietdesk-relay/*.go
+!docker/
+!docker/provision.sh
+!docker/entrypoint.sh

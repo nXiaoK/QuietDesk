@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="notes_refresh">Refresh notes</string>
+    <string name="notes_read_failed">The account service returned no readable note. Refresh and try again.</string>
+    <string name="notes_unavailable">The account service is temporarily unavailable.</string>
+    <string name="notes_login_changed">Session notes are no longer available for this sign-in.</string>
+    <string name="notes_processing">Working…</string>
+    <string name="notes_some_expired">Some notes have expired.</string>
+    <string name="notes_none">No session notes yet.</string>
+    <string name="notes_policy">You can leave a note only after a device ID session ends successfully and the other person grants permission. Permissions and notes expire within 7 days.</string>
+    <string name="notes_unconfirmed">Pending · Delivery not confirmed</string>
+    <string name="notes_retry">Retry delivery</string>
+    <string name="notes_stop_retry">Discard retry</string>
+    <string name="notes_write">Write a note</string>
+    <string name="notes_revoke">Revoke permission</string>
+    <string name="notes_open">Open note</string>
+    <string name="notes_pending">Waiting for the recipient to open this note</string>
+    <string name="notes_retract">Recall note</string>
+    <string name="notes_view">View note</string>
+    <string name="notes_delivered">Received</string>
+    <string name="notes_delete_both">Delete server records for both parties</string>
+    <string name="notes_body">Note</string>
+    <string name="notes_compose">Write a session note</string>
+    <string name="notes_send">Send to this device</string>
+    <string name="notes_length">Enter a note between 1 and 2048 bytes long.</string>
+    <string name="notes_from">From %1$s · %2$d</string>
+    <string name="notes_to">To %1$s · %2$d</string>
+    <string name="notes_expires">Expires %1$s</string>
+</resources>

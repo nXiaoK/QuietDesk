@@ -1,0 +1,8 @@
+[
+  {"name":"unknown ID is ignored","enabled":true,"offers":[[255,254]],"error":null,"negotiated":[],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":false}]},
+  {"name":"known IDs intersect despite unknown IDs and duplicate entries","enabled":true,"offers":[[0,1,255,254,0,1]],"error":null,"negotiated":[1],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":true},{"viewerAllows":false,"hostAllows":true,"permitsChat":false},{"viewerAllows":true,"hostAllows":false,"permitsChat":false}]},
+  {"name":"legacy peer sending an unexpected offer","enabled":false,"offers":[[0,1]],"error":"unexpected","negotiated":[],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":false}]},
+  {"name":"truncated capability ID","enabled":true,"offers":[[0]],"error":"truncated","negotiated":[],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":false}]},
+  {"name":"duplicate offer after an empty offer","enabled":true,"offers":[[],[0,1]],"error":"duplicate","negotiated":[],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":false}]},
+  {"name":"oversized offer","enabled":true,"offers":[[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"error":"oversized","negotiated":[],"authorizations":[{"viewerAllows":true,"hostAllows":true,"permitsChat":false}]}
+]

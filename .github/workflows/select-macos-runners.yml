@@ -1,0 +1,37 @@
+name: Select local macOS runners
+
+on:
+  workflow_call:
+    inputs:
+      candidates:
+        description: Space-separated job IDs, each optionally followed by a colon and a required runner label.
+        type: string
+        required: true
+    secrets:
+      runner_read_token:
+        required: false
+    outputs:
+      routes:
+        value: ${{ jobs.select.outputs.routes }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    continue-on-error: true
+    outputs:
+      routes: ${{ steps.select.outputs.routes }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check runner availability
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.runner_read_token }}
+          CANDIDATE_JOBS: ${{ inputs.candidates }}
+        run: python3 scripts/select-macos-runners.py

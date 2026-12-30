@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="field_camera_lost">Sharing stopped because camera access was disabled or the video was interrupted.</string>
+    <string name="field_camera_intro">Enter or scan the assistance code from your technician, or create a new invitation.</string>
+    <string name="field_camera_code">Assistance code</string>
+    <string name="field_camera_use">Use code</string>
+    <string name="field_camera_scan">Scan code</string>
+    <string name="field_camera_create">Create code</string>
+    <string name="field_camera_lens">Rear camera</string>
+    <string name="field_camera_lens_number">Rear camera %1$d</string>
+    <string name="field_camera_missing">No rear camera is available on this device.</string>
+    <string name="field_camera_approve">Allow and share the rear camera</string>
+    <string name="field_camera_deny">Decline invitation</string>
+    <string name="field_camera_preview">Shared view</string>
+    <string name="field_camera_freeze">Freeze frame</string>
+    <string name="field_camera_talking">Talking</string>
+    <string name="field_camera_focus">Audio device or focus changed. Turn voice chat back on to resume.</string>
+    <string name="field_camera_voice_on">Enable two-way audio</string>
+    <string name="field_camera_audio_unavailable">Audio is unavailable. You can continue using the camera.</string>
+    <string name="field_camera_stopped">Camera assistance stopped</string>
+    <string name="field_camera_invalid">Enter a valid 16-character assistance code.</string>
+    <string name="field_camera_login">Sign in to a server with temporary assistance enabled.</string>
+    <string name="field_camera_contact">Contacting the assistance service…</string>
+    <string name="field_camera_stop">Stop</string>
+    <string name="field_camera_mic_granted">Microphone access granted. Hold to talk again.</string>
+    <string name="field_camera_mic_denied">Microphone access denied. You can continue using the camera.</string>
+    <string name="field_camera_denied">Camera access denied. Sharing did not start.</string>
+    <string name="field_camera_changed">The technician changed. Send a new invitation.</string>
+    <string name="field_camera_ended">Camera assistance ended</string>
+    <string name="field_camera_connecting">Connecting to the technician…</string>
+    <string name="field_camera_declining">Declining invitation…</string>
+    <string name="field_camera_retry_voice">Voice chat unavailable. Hold to talk again.</string>
+    <string name="field_camera_voice_off">Disable two-way audio</string>
+    <string name="field_camera_waiting">Waiting for the technician to accept</string>
+    <string name="field_camera_invitation">Share this code with the technician\n%1$s</string>
+    <string name="field_camera_identity">Verify the technician’s identity\n%1$s</string>
+    <string name="field_camera_encrypting">Establishing an encrypted connection…</string>
+    <string name="field_camera_starting">Starting the rear camera…</string>
+    <string name="field_camera_invalid_response">Invalid camera assistance response</string>
+    <string name="field_camera_mic_revoked">Microphone access was revoked. You can continue using the camera.</string>
+    <string name="field_camera_live">Sharing the rear camera</string>
+    <string name="field_camera_next_frame">Waiting for a new frame from the rear camera…</string>
+    <string name="field_camera_frozen">Frame frozen. The technician can annotate it.</string>
+    <string name="field_camera_resume">Resume live video</string>
+    <string name="field_camera_left">You left camera assistance. A new invitation and approval are required to share again.</string>
+    <string name="field_camera_marks">Frozen frame. Marks: %1$d</string>
+</resources>

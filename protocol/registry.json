@@ -1,0 +1,1365 @@
+{
+  "version": 1,
+  "messages": [
+    {
+      "id": 1,
+      "swift": "hello",
+      "rust": "Hello",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "authenticated control",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-01/swift.json#legacyHello"
+    },
+    {
+      "id": 2,
+      "swift": "video",
+      "rust": "Video",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "legacy video",
+      "max_payload_bytes": 16777215,
+      "example": "fixtures/rwp-01/swift.json#legacyFirstFrame"
+    },
+    {
+      "id": 3,
+      "swift": "acknowledgement",
+      "rust": "Acknowledgement",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "legacy video",
+      "max_payload_bytes": 4,
+      "example": "fixtures/rwp-01/swift.json#legacyAcknowledgement"
+    },
+    {
+      "id": 4,
+      "swift": "input",
+      "rust": "Input",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "local input permission",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 5,
+      "swift": "ping",
+      "rust": "Ping",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk",
+        "mapping",
+        "files"
+      ],
+      "requires": "authenticated connection",
+      "max_payload_bytes": 8,
+      "example": "../windows/core/src/wire.rs"
+    },
+    {
+      "id": 6,
+      "swift": "pong",
+      "rust": "Pong",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk",
+        "mapping",
+        "files"
+      ],
+      "requires": "authenticated connection",
+      "max_payload_bytes": 8,
+      "example": "../windows/core/src/wire.rs"
+    },
+    {
+      "id": 7,
+      "swift": "clipboard",
+      "rust": "Clipboard",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 1048576,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 8,
+      "swift": "requestClipboard",
+      "rust": "RequestClipboard",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 0,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 9,
+      "swift": "releaseInput",
+      "rust": "ReleaseInput",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "authenticated control",
+      "max_payload_bytes": 0,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 10,
+      "swift": "inputStatus",
+      "rust": "InputStatus",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "inputActions or applicationInputActionsV1 for an active application selection",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 11,
+      "swift": "clipboardSettings",
+      "rust": "ClipboardSettings",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "clipboardSync",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 12,
+      "swift": "clipboardBegin",
+      "rust": "ClipboardBegin",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboardSync and local clipboard policy",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 13,
+      "swift": "clipboardEntry",
+      "rust": "ClipboardEntry",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 14,
+      "swift": "clipboardChunk",
+      "rust": "ClipboardChunk",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 262176,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 15,
+      "swift": "clipboardEnd",
+      "rust": "ClipboardEnd",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 16,
+      "swift": "clipboardReceipt",
+      "rust": "ClipboardReceipt",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 17,
+      "swift": "clipboardCancel",
+      "rust": "ClipboardCancel",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "clipboard transfer",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 18,
+      "swift": "streamSettingsRequest",
+      "rust": "StreamSettingsRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "liveSettings",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/LiveSettingsChecks.swift",
+      "optional_fields": {
+        "presetID": "qualityPreset"
+      }
+    },
+    {
+      "id": 19,
+      "swift": "streamSettingsResult",
+      "rust": "StreamSettingsResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "liveSettings",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/LiveSettingsChecks.swift"
+    },
+    {
+      "id": 20,
+      "swift": "controlStatus",
+      "rust": "ControlStatus",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "controlStatusUpdates",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 21,
+      "swift": "deviceIdentity",
+      "rust": "DeviceIdentity",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "deviceIdentityExchange",
+      "max_payload_bytes": 4096,
+      "example": "../AppChecks/WindowsInteropChecks.swift"
+    },
+    {
+      "id": 22,
+      "swift": "sessionEffectsRequest",
+      "rust": "SessionEffectsRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionEffects",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionEffectsChecks.swift"
+    },
+    {
+      "id": 23,
+      "swift": "sessionEffectsResult",
+      "rust": "SessionEffectsResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionEffects",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionEffectsChecks.swift"
+    },
+    {
+      "id": 24,
+      "swift": "sessionPauseRequest",
+      "rust": "SessionPauseRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPause and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionIdleChecks.swift"
+    },
+    {
+      "id": 25,
+      "swift": "sessionPauseResult",
+      "rust": "SessionPauseResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPause",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionIdleChecks.swift"
+    },
+    {
+      "id": 26,
+      "swift": "mediaControl",
+      "rust": "MediaControl",
+      "direction": "both",
+      "channels": [
+        "control",
+        "media",
+        "bulk"
+      ],
+      "requires": "mediaTransportV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/MediaSessionProtocolChecks.swift"
+    },
+    {
+      "id": 27,
+      "swift": "mediaFrame",
+      "rust": "MediaFrame",
+      "direction": "host",
+      "channels": [
+        "control",
+        "media"
+      ],
+      "requires": "negotiated media stream",
+      "max_payload_bytes": 16777215,
+      "example": "../Checks/MediaSessionProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 28,
+      "swift": "mediaFeedback",
+      "rust": "MediaFeedback",
+      "direction": "viewer",
+      "channels": [
+        "control",
+        "media"
+      ],
+      "requires": "negotiated media stream",
+      "max_payload_bytes": 1100,
+      "example": "../Checks/MediaSessionProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 29,
+      "swift": "cursorControl",
+      "rust": "CursorControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/CursorProtocolChecks.swift"
+    },
+    {
+      "id": 30,
+      "swift": "cursorShape",
+      "rust": "CursorShape",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 262224,
+      "example": "../Checks/CursorProtocolChecks.swift"
+    },
+    {
+      "id": 31,
+      "swift": "cursorPosition",
+      "rust": "CursorPosition",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "independentCursorV1",
+      "max_payload_bytes": 49,
+      "example": "../Checks/CursorProtocolChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 32,
+      "swift": "sessionUnlockRequest",
+      "rust": "SessionUnlockRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionUnlockV1 and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionUnlockChecks.swift"
+    },
+    {
+      "id": 33,
+      "swift": "sessionUnlockResult",
+      "rust": "SessionUnlockResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionUnlockV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/SessionUnlockChecks.swift"
+    },
+    {
+      "id": 34,
+      "swift": "sessionTermination",
+      "rust": "SessionTermination",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionTerminationV1 and viewer subscription",
+      "max_payload_bytes": 4096,
+      "example": "../AppChecks/SessionTerminationChecks.swift"
+    },
+    {
+      "id": 35,
+      "swift": "desktopActionRequest",
+      "rust": "DesktopActionRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopActionsV1 and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DesktopActionsChecks.swift"
+    },
+    {
+      "id": 36,
+      "swift": "desktopActionResult",
+      "rust": "DesktopActionResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopActionsV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DesktopActionsChecks.swift",
+      "optional_fields": {
+        "powerOutcome": "powerActionOutcome"
+      }
+    },
+    {
+      "id": 37,
+      "swift": "displayControl",
+      "rust": "DisplayControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "displaySwitchingV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/DisplaySelectionChecks.swift"
+    },
+    {
+      "id": 38,
+      "swift": "audioControl",
+      "rust": "AudioControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "remoteAudioV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/RemoteAudioChecks.swift"
+    },
+    {
+      "id": 39,
+      "swift": "audioFrame",
+      "rust": "AudioFrame",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "remoteAudioV1 and active subscription",
+      "max_payload_bytes": 1100,
+      "example": "../Checks/RemoteAudioChecks.swift",
+      "datagram_equivalent": "Separate DTLS record kind"
+    },
+    {
+      "id": 40,
+      "swift": "qualityProbeControl",
+      "rust": "QualityProbeControl",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "qualityProbeV1",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/RouteQualityBenchmarkChecks.swift"
+    },
+    {
+      "id": 41,
+      "swift": "clipboardManifest",
+      "rust": "ClipboardManifest",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "onDemandClipboard on both peers",
+      "max_payload_bytes": 2097152,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 42,
+      "swift": "clipboardPull",
+      "rust": "ClipboardPull",
+      "direction": "both",
+      "channels": [
+        "control",
+        "bulk"
+      ],
+      "requires": "onDemandClipboard on both peers",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/src/clipboard/tests.rs"
+    },
+    {
+      "id": 43,
+      "swift": "mappingControl",
+      "rust": "MappingControl",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "mapping ALPN and local permission",
+      "max_payload_bytes": 4096,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 44,
+      "swift": "mappingData",
+      "rust": "MappingData",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "accepted mapping stream",
+      "max_payload_bytes": 16384,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 45,
+      "swift": "mappingEOF",
+      "rust": "MappingEof",
+      "direction": "both",
+      "channels": [
+        "mapping"
+      ],
+      "requires": "accepted mapping stream",
+      "max_payload_bytes": 0,
+      "example": "../Sources/QuietDeskCore/PortMapping.swift"
+    },
+    {
+      "id": 46,
+      "swift": "typeTextRequest",
+      "rust": "TypeTextRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "typeTextV1 and local input permission",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 47,
+      "swift": "typeTextResult",
+      "rust": "TypeTextResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "typeTextV1",
+      "max_payload_bytes": 4096,
+      "example": "../windows/core/tests/loopback.rs"
+    },
+    {
+      "id": 48,
+      "swift": "hostUpdateRestart",
+      "rust": null,
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "supportsUpdateRestart subscription",
+      "max_payload_bytes": 4096,
+      "example": "../Checks/UpdateManifestChecks.swift"
+    },
+    {
+      "id": 49,
+      "swift": "fileControl",
+      "rust": "FileControl",
+      "direction": "both",
+      "channels": [
+        "files"
+      ],
+      "requires": "file ALPN and local permission",
+      "max_payload_bytes": 393216,
+      "example": "../Sources/QuietDeskCore/FileTransferProtocol.swift"
+    },
+    {
+      "id": 50,
+      "swift": "fileData",
+      "rust": "FileData",
+      "direction": "both",
+      "channels": [
+        "files"
+      ],
+      "requires": "accepted file transfer",
+      "max_payload_bytes": 262168,
+      "example": "../Sources/QuietDeskCore/FileTransferProtocol.swift"
+    },
+    {
+      "id": 51,
+      "swift": "capabilityOffer",
+      "rust": "CapabilityOffer",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "capabilityNegotiationV1; viewer offers first",
+      "max_payload_bytes": 128,
+      "example": "fixtures/rwp-01/swift.json#offer"
+    },
+    {
+      "id": 52,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 53,
+      "swift": "sessionChat",
+      "rust": "SessionChat",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "textChat + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/textChat.bin"
+    },
+    {
+      "id": 54,
+      "swift": "recordingRequest",
+      "rust": "RecordingRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 55,
+      "swift": "recordingDecision",
+      "rust": "RecordingDecision",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingDecision.bin"
+    },
+    {
+      "id": 56,
+      "swift": "recordingStop",
+      "rust": "RecordingStop",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "recordingConsent + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/recordingStop.bin"
+    },
+    {
+      "id": 57,
+      "swift": "sessionSystemSummaryRequest",
+      "rust": "SessionSystemSummaryRequest",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 58,
+      "swift": "sessionSystemSummaryResult",
+      "rust": "SessionSystemSummaryResult",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "systemSummary + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-18/swift/systemSummaryResult.bin"
+    },
+    {
+      "id": 59,
+      "swift": "annotationUpdate",
+      "rust": "AnnotationUpdate",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "annotation + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 60,
+      "swift": "penUpdate",
+      "rust": "PenUpdate",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "penInput + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 61,
+      "swift": "touchUpdate",
+      "rust": "TouchUpdate",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "touchInput + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 62,
+      "swift": "talkControl",
+      "rust": "TalkControl",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "(talkToHost or talkToViewer by direction) + sessionPermissions + current local consent",
+      "max_payload_bytes": 4096,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 63,
+      "swift": "talkFrame",
+      "rust": "TalkFrame",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "(talkToHost or talkToViewer by direction) + sessionPermissions + current local consent",
+      "max_payload_bytes": 1108,
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 64,
+      "swift": "cameraControl",
+      "rust": "CameraControl",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "localCamera + sessionPermissions + current local camera lease",
+      "max_payload_bytes": 256,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 65,
+      "swift": "cameraJPEG",
+      "rust": "CameraJpeg",
+      "direction": "host",
+      "channels": ["control"],
+      "requires": "localCamera + sessionPermissions + current local camera lease",
+      "max_payload_bytes": 98320,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 66,
+      "swift": "pdfPrintControl",
+      "rust": "PdfPrintControl",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
+      "max_payload_bytes": 256,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 67,
+      "swift": "pdfPrintFile",
+      "rust": "PdfPrintFile",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer grant",
+      "max_payload_bytes": 32817,
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 68,
+      "swift": "terminalSession",
+      "rust": "TerminalSession",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "interactiveTerminal + owner approval for stream traffic",
+      "max_payload_bytes": 11264,
+      "example": "InteractiveTerminal.md"
+    },
+    {
+      "id": 69,
+      "swift": "gamepadState",
+      "rust": "GamepadState",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "gamepad + current input permission",
+      "max_payload_bytes": 4096,
+      "example": "SessionGamepads.md"
+    },
+    {
+      "id": 70,
+      "swift": "gamepadFeedback",
+      "rust": "GamepadFeedback",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "gamepad + matching live device lease",
+      "max_payload_bytes": 4096,
+      "example": "SessionGamepads.md"
+    },
+    {
+      "id": 71,
+      "swift": "participantPointer",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "participantPointers + sessionPermissions + annotate",
+      "max_payload_bytes": 4096,
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 72,
+      "swift": "controlHandoff",
+      "rust": "ControlHandoff",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "controlHandoff + sessionPermissions",
+      "max_payload_bytes": 32,
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 73,
+      "swift": "reverseShareControl",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "reverseShare + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 74,
+      "swift": "reverseShareVideo",
+      "rust": null,
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "reverseShare + current bilateral view-only consent",
+      "max_payload_bytes": 524288,
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 75,
+      "swift": "serialBridge",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "serialBridge + sessionPermissions + bilateral device consent for stream traffic",
+      "max_payload_bytes": 1041,
+      "example": "SessionSerialBridge.md"
+    },
+    {
+      "id": 76,
+      "swift": "presentation",
+      "rust": null,
+      "direction": "both",
+      "requires": "presentation capability + authenticated presentation membership",
+      "example": "Presentation.md",
+      "channels": [
+        "control"
+      ],
+      "max_payload_bytes": 128
+    },
+    {
+      "id": 77,
+      "swift": "sessionMicrophone",
+      "rust": "SessionMicrophone",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "sessionMicrophone + bilateral consent for PCM",
+      "max_payload_bytes": 1929,
+      "example": "SessionMicrophone.md"
+    },
+    {
+      "id": 78,
+      "swift": "desktopTransition",
+      "rust": "DesktopTransition",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopTransitionV1 and sessionPermissions on a separately authenticated, explicitly admitted control connection",
+      "max_payload_bytes": 81,
+      "example": "DesktopTransition.md"
+    },
+    {
+      "id": 79,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "remoteApplication + sessionPermissions + local host policy",
+      "max_payload_bytes": 196608,
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 80,
+      "swift": "directPaste",
+      "rust": null,
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
+      "max_payload_bytes": 266240,
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 81,
+      "swift": "applicationCandidates",
+      "rust": null,
+      "direction": "host",
+      "channels": ["control"],
+      "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
+      "max_payload_bytes": 98320,
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 82,
+      "swift": "inputBlockNotice",
+      "rust": "InputBlockNotice",
+      "direction": "host",
+      "channels": ["control"],
+      "max_payload_bytes": 1,
+      "requires": "negotiated inputBlockNotice and blocked remote input",
+      "example": "README.md"
+    }
+  ],
+  "capabilities": [
+    {
+      "id": 1,
+      "swift": "textChat",
+      "rust": "TextChat",
+      "direction": "both",
+      "requires": "mutual capability plus current host and viewer chat consent",
+      "example": "fixtures/rwp-01/vectors.json"
+    },
+    {
+      "id": 2,
+      "swift": "sessionPermissions",
+      "rust": "SessionPermissions",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/sessionPermissions.bin"
+    },
+    {
+      "id": 3,
+      "swift": "recordingConsent",
+      "rust": "RecordingConsent",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/recordingConsent.bin"
+    },
+    {
+      "id": 4,
+      "swift": "systemSummary",
+      "rust": "SystemSummary",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/systemSummary.bin"
+    },
+    {
+      "id": 5,
+      "swift": "qualityPreset",
+      "rust": "QualityPreset",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/qualityPreset.bin"
+    },
+    {
+      "id": 6,
+      "swift": "powerActionOutcome",
+      "rust": "PowerActionOutcome",
+      "direction": "both",
+      "requires": "mutual capability; see README.md for current permission and role requirements",
+      "example": "fixtures/rwp-18/swift/powerActionOutcome.bin"
+    },
+    {
+      "id": 7,
+      "swift": "annotation",
+      "rust": "Annotation",
+      "direction": "both",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 8,
+      "swift": "penInput",
+      "rust": "PenInput",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 9,
+      "swift": "touchInput",
+      "rust": "TouchInput",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 10,
+      "swift": "talkToHost",
+      "rust": "TalkToHost",
+      "direction": "viewer",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 11,
+      "swift": "talkToViewer",
+      "rust": "TalkToViewer",
+      "direction": "host",
+      "requires": "sessionPermissions",
+      "example": "fixtures/rwp-33/swift.json"
+    },
+    {
+      "id": 12,
+      "swift": "localCamera",
+      "rust": "LocalCamera",
+      "direction": "host",
+      "requires": "sessionPermissions",
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 13,
+      "swift": "sessionPDFPrint",
+      "rust": "SessionPDFPrint",
+      "direction": "host",
+      "requires": "sessionPermissions + filesToViewer",
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 14,
+      "swift": "interactiveTerminal",
+      "rust": "InteractiveTerminal",
+      "direction": "both",
+      "requires": "macOS desktop session with eligible credentials",
+      "example": "InteractiveTerminal.md"
+    },
+    {
+      "id": 15,
+      "swift": "gamepad",
+      "rust": "Gamepad",
+      "direction": "both",
+      "requires": "sessionPermissions + available host virtual gamepad backend",
+      "example": "SessionGamepads.md"
+    },
+    {
+      "id": 16,
+      "swift": "participantPointers",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + annotation",
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 17,
+      "swift": "controlHandoff",
+      "rust": "ControlHandoff",
+      "direction": "both",
+      "requires": "sessionPermissions + native control review UI",
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 18,
+      "swift": "reverseShare",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + native reverse share UI",
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 19,
+      "swift": "sessionPrintQueue",
+      "rust": "SessionPrintQueue",
+      "direction": "both",
+      "requires": "sessionPDFPrint + sessionPermissions + filesToViewer",
+      "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 20,
+      "swift": "serialBridge",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + native serial approval UI",
+      "example": "SessionSerialBridge.md"
+    },
+    {
+      "id": 21,
+      "swift": "presentation",
+      "rust": null,
+      "direction": "both",
+      "requires": "presentation capability + authenticated presentation membership",
+      "example": "Presentation.md"
+    },
+    {
+      "id": 22,
+      "swift": "sessionMicrophone",
+      "rust": "SessionMicrophone",
+      "direction": "both",
+      "requires": "native session microphone consent UI",
+      "example": "SessionMicrophone.md"
+    },
+    {
+      "id": 23,
+      "swift": "surroundSystemAudio",
+      "rust": "SurroundSystemAudio",
+      "direction": "both",
+      "requires": "remoteAudioV1 and native system capture and render layout negotiation",
+      "example": "README.md"
+    },
+    {
+      "id": 24,
+      "swift": "unattendedTerminal",
+      "rust": null,
+      "direction": "both",
+      "requires": "interactiveTerminal and a host-configured grant for an authenticated device",
+      "example": "README.md"
+    },
+    {
+      "id": 25,
+      "swift": "desktopTransitionV1",
+      "rust": "DesktopTransitionV1",
+      "direction": "both",
+      "requires": "sessionPermissions, a dedicated admission path and local presentation or clearing confirmation",
+      "example": "DesktopTransition.md"
+    },
+    {
+      "id": 26,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "requires": "Mac session with host-approved application sources",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 27,
+      "swift": "applicationOnly",
+      "rust": "ApplicationOnly",
+      "direction": "both",
+      "requires": "applicationOnlyV1 in Hello, remoteApplication and sessionPermissions",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 28,
+      "swift": "directPaste",
+      "rust": null,
+      "direction": "both",
+      "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 29,
+      "swift": "applicationCandidates",
+      "rust": null,
+      "direction": "host",
+      "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 30,
+      "swift": "applicationText",
+      "rust": null,
+      "direction": "viewer",
+      "requires": "Committed keyboard text for the selected single Mac window with remoteApplication and sessionPermissions",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 31,
+      "swift": "inputBlockNotice",
+      "rust": "InputBlockNotice",
+      "direction": "host",
+      "requires": "negotiated inputBlockNotice and blocked remote input",
+      "example": "README.md"
+    },
+    {
+      "id": 32,
+      "swift": "independentAnnotations",
+      "rust": "IndependentAnnotations",
+      "direction": "both",
+      "requires": "annotation and sessionPermissions with a committed canvas and explicit view and annotate grants",
+      "example": "README.md"
+    }
+  ],
+  "fixtures": "fixtures/rwp-01",
+  "hello_optional_fields": {
+    "source": "Sources/QuietDeskCore/Protocol.swift and windows/core/src/messages.rs",
+    "encoding": "JSON object with unknown fields ignored",
+    "swift": [
+      "presentationV1",
+      "applicationOnlyV1",
+      "applicationInputActionsV1",
+      "inputActions",
+      "clipboardSync",
+      "physicalFilePasteV1",
+      "liveSettings",
+      "controlStatusUpdates",
+      "extendedVideoSettings",
+      "preferredSettings",
+      "deviceID",
+      "deviceIdentityExchange",
+      "highRefreshVideoSettings",
+      "preferredHighRefreshSettings",
+      "sessionEffects",
+      "sessionPause",
+      "mediaTransportV1",
+      "independentCursorV1",
+      "relayTransportV1",
+      "relayDeviceID",
+      "sessionLockV1",
+      "adaptiveVideoV1",
+      "sessionUnlockV1",
+      "screenLocked",
+      "maximumVideoSettings",
+      "higherFrameRateVideoV1",
+      "preferredHigherFrameRateSettings",
+      "displayDimmingV1",
+      "builtInDisplayDimmable",
+      "sessionTerminationV1",
+      "desktopActionsV1",
+      "showDesktopV1",
+      "lockScreenActionV1",
+      "restartSystemV1",
+      "shutDownSystemV1",
+      "hostPlatform",
+      "hevcVideoV1",
+      "av1VideoV1",
+      "initialStreamNegotiationV1",
+      "hevc444VideoV1",
+      "displaySwitchingV1",
+      "displays",
+      "selectedDisplayID",
+      "remoteAudioV1",
+      "relativeMouseV1",
+      "inputOnlyV1",
+      "trackpadGesturesV1",
+      "initialCursorNegotiationV1",
+      "qualityProbeV1",
+      "typeTextV1",
+      "automaticDefaultQualityV1",
+      "videoViewportV1",
+      "hostUpdateRestartV1",
+      "capabilityNegotiationV1",
+      "relayNodeDigests"
+    ],
+    "rust": [
+      "applicationOnlyV1",
+      "applicationInputActionsV1",
+      "capabilityNegotiationV1",
+      "deviceID",
+      "deviceIdentityExchange",
+      "inputActions",
+      "clipboardSync",
+      "remoteAudioV1",
+      "physicalFilePasteV1",
+      "relativeMouseV1",
+      "inputOnlyV1",
+      "trackpadGesturesV1",
+      "liveSettings",
+      "controlStatusUpdates",
+      "extendedVideoSettings",
+      "preferredSettings",
+      "highRefreshVideoSettings",
+      "preferredHighRefreshSettings",
+      "maximumVideoSettings",
+      "adaptiveVideoV1",
+      "sessionPause",
+      "mediaTransportV1",
+      "independentCursorV1",
+      "sessionTerminationV1",
+      "initialStreamNegotiationV1",
+      "initialCursorNegotiationV1",
+      "displaySwitchingV1",
+      "displays",
+      "selectedDisplayID",
+      "typeTextV1",
+      "sessionEffects",
+      "sessionLockV1",
+      "displayDimmingV1",
+      "builtInDisplayDimmable",
+      "sessionUnlockV1",
+      "screenLocked",
+      "desktopActionsV1",
+      "showDesktopV1",
+      "lockScreenActionV1",
+      "restartSystemV1",
+      "shutDownSystemV1",
+      "hostPlatform"
+    ]
+  }
+}

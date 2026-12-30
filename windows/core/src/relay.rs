@@ -1,0 +1,1459 @@
+//! Self-hosted relay service protocol v1 (`RelayTLSChannel`, `RelayDatagram` `QDR1`,
+//! and `RelayPeerAgent` `QDP1` HKDF-SHA256 direct UDP hole punching) matching
+//! `Sources/QuietDeskCore/Relay*.swift` and `docs/relay-protocol.md`.
+
+use crate::error::{DeskError, Result};
+use crate::outbound_proxy::{self, Scope};
+use openssl::asn1::Asn1Time;
+use openssl::hash::MessageDigest;
+use openssl::memcmp;
+use openssl::pkey::PKey;
+use openssl::sha::sha256;
+use openssl::sign::Signer;
+use openssl::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam, X509VerifyParamRef};
+use openssl::x509::{X509, X509PurposeId, X509Ref, X509StoreContext};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::Instant;
+use tokio_openssl::SslStream;
+use uuid::Uuid;
+
+#[cfg(any(target_os = "android", test))]
+mod android_trust;
+#[cfg(target_os = "android")]
+pub use android_trust::install_android_relay_system_anchors;
+mod budget;
+mod desktop;
+mod diagnostics;
+pub(crate) use desktop::DesktopCandidates;
+pub use desktop::PeerGrant;
+pub(crate) use diagnostics::Round as ProbeRound;
+pub use diagnostics::{PeerObserver, RelayPeerObservation};
+mod host;
+mod mux;
+mod peer;
+mod viewer;
+pub use host::{RelayHostConfig, RelayHostRegistration, RelayHostStatus};
+pub use peer::{PeerAction, RelayPeerAgent};
+pub use viewer::{RelayViewerBridge, RelayViewerConfig};
+mod sockets;
+mod udp;
+#[cfg(windows)]
+mod windows_trust;
+
+pub const RELAY_VERSION: u8 = 1;
+pub const MAX_RELAY_MESSAGE_BYTES: usize = 8_192;
+pub const MAX_DATAGRAM_PAYLOAD: usize = 1_152;
+pub const DATAGRAM_OVERHEAD: usize = 64;
+pub const SHORT_DATAGRAM_OVERHEAD: usize = 39;
+pub const MAX_LOCAL_CANDIDATES: usize = 4;
+pub const MAX_PEER_CANDIDATES: usize = 8;
+pub const MAX_CERT_BYTES: usize = 65_536;
+pub const MAX_RELAY_TICKET_BYTES: usize = 1_024;
+
+// MARK: - Minimal RFC 4648 Base64 for JSON byte fields
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn base64_decode(raw: &str) -> Option<Vec<u8>> {
+    let filtered: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.is_empty() {
+        return Some(Vec::new());
+    }
+    if !filtered.len().is_multiple_of(4) {
+        return None;
+    }
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, quad) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let last = idx + 1 == filtered.len() / 4;
+        let pad = if quad[3] == b'=' {
+            if !last {
+                return None;
+            }
+            if quad[2] == b'=' { 2 } else { 1 }
+        } else {
+            if quad[2] == b'=' {
+                return None;
+            }
+            0
+        };
+        let v0 = u32::from(val(quad[0])?);
+        let v1 = u32::from(val(quad[1])?);
+        let v2 = if pad >= 2 { 0 } else { u32::from(val(quad[2])?) };
+        let v3 = if pad >= 1 { 0 } else { u32::from(val(quad[3])?) };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+mod opt_b64 {
+    use super::*;
+    pub fn serialize<S: Serializer>(val: &Option<Vec<u8>>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match val {
+            Some(bytes) => s.serialize_str(&base64_encode(bytes)),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Vec<u8>>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        match opt {
+            Some(text) => base64_decode(&text).map(Some).ok_or_else(|| serde::de::Error::custom("invalid base64")),
+            None => Ok(None),
+        }
+    }
+}
+
+// MARK: - Endpoint, Certificate Pinning & Access Key
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RelayEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+impl RelayEndpoint {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let body = if let Some(rest) = trimmed.strip_prefix("tls://") {
+            rest
+        } else if trimmed.contains("://") {
+            return Err(DeskError::invalid("中继地址协议必须为 tls://"));
+        } else {
+            trimmed
+        };
+        if body.is_empty() || body.chars().any(|c| matches!(c, '/' | '@' | '?' | '#' | '\\' | '%') || c.is_control()) {
+            return Err(DeskError::invalid("中继地址应为 tls://IP或域名:端口，不包含路径或凭据"));
+        }
+        let (host_part, port) = if let Some(rest) = body.strip_prefix('[') {
+            let Some((v6, after)) = rest.split_once(']') else {
+                return Err(DeskError::invalid("中继 IPv6 地址缺少右括号"));
+            };
+            let port = if after.is_empty() {
+                443
+            } else if let Some(p_str) = after.strip_prefix(':') {
+                p_str.parse::<u16>().map_err(|_| DeskError::invalid("中继端口无效"))?
+            } else {
+                return Err(DeskError::invalid("中继 IPv6 地址格式无效"));
+            };
+            if v6.parse::<Ipv6Addr>().is_err() {
+                return Err(DeskError::invalid("中继 IPv6 地址无效"));
+            }
+            (v6.to_string(), port)
+        } else if let Some((h, p_str)) = body.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(DeskError::invalid("IPv6 中继地址请使用 [IPv6]:端口 格式"));
+            }
+            let port = p_str.parse::<u16>().map_err(|_| DeskError::invalid("中继端口无效"))?;
+            (h.trim().to_string(), port)
+        } else {
+            (body.to_string(), 443)
+        };
+        if host_part.is_empty() || port == 0 {
+            return Err(DeskError::invalid("中继主机或端口无效"));
+        }
+        Ok(Self { host: host_part, port })
+    }
+
+    pub fn address(&self) -> String {
+        if self.host.contains(':') { format!("tls://[{}]:{}", self.host, self.port) } else { format!("tls://{}:{}", self.host, self.port) }
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
+}
+
+pub fn parse_access_key(raw: &str) -> Result<[u8; 32]> {
+    let clean: String = raw.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut out = [0u8; 32];
+        for (i, pair) in clean.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let s = std::str::from_utf8(pair).unwrap();
+            out[i] = u8::from_str_radix(s, 16).map_err(|_| DeskError::invalid("中继接入密钥格式无效"))?;
+        }
+        return Ok(out);
+    }
+    if let Some(decoded) = base64_decode(raw.trim())
+        && decoded.len() == 32
+    {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        return Ok(out);
+    }
+    Err(DeskError::invalid("中继接入密钥必须为 64 位十六进制字符（256-bit）"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayNodeCertificate {
+    der: Vec<u8>,
+}
+
+impl RelayNodeCertificate {
+    pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        if data.is_empty() || data.len() > MAX_CERT_BYTES {
+            return Err(DeskError::Pairing("中继节点证书长度无效".into()));
+        }
+        let der = if let Ok(text) = std::str::from_utf8(data)
+            && text.contains("-----BEGIN")
+        {
+            let trimmed = text.trim();
+            const START: &str = "-----BEGIN CERTIFICATE-----";
+            const END: &str = "-----END CERTIFICATE-----";
+            if !trimmed.starts_with(START) || !trimmed.ends_with(END) {
+                return Err(DeskError::Pairing("中继节点 PEM 证书仅允许单张叶证书".into()));
+            }
+            let body: String = trimmed[START.len()..trimmed.len() - END.len()].chars().filter(|c| !c.is_whitespace()).collect();
+            base64_decode(&body).ok_or_else(|| DeskError::Pairing("中继节点 PEM 证书 Base64 无效".into()))?
+        } else {
+            data.to_vec()
+        };
+        let cert = X509::from_der(&der).map_err(|_| DeskError::Pairing("无法解析中继节点 X.509 证书".into()))?;
+        let reencoded = cert.to_der().map_err(|_| DeskError::Pairing("中继节点证书编码不一致".into()))?;
+        if reencoded != der {
+            return Err(DeskError::Pairing("中继节点证书 DER 非规范编码".into()));
+        }
+        Ok(Self { der })
+    }
+
+    pub fn from_base64_or_pem(text: &str) -> Result<Self> {
+        let trimmed = text.trim();
+        if trimmed.contains("-----BEGIN") {
+            return Self::from_bytes(trimmed.as_bytes());
+        }
+        let bytes = base64_decode(trimmed).ok_or_else(|| DeskError::Pairing("中继证书 Base64 无效".into()))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    pub fn fingerprint_sha256(&self) -> String {
+        let digest = sha256(&self.der);
+        digest.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+    }
+
+    pub fn to_x509(&self) -> Result<X509> {
+        X509::from_der(&self.der).map_err(|_| DeskError::Pairing("无法加载固定证书".into()))
+    }
+
+    pub fn validate_for(&self, endpoint: &RelayEndpoint) -> Result<()> {
+        let cert = self.to_x509()?;
+        validate_node_certificate(&cert, endpoint, false)
+    }
+}
+
+fn set_relay_identity(param: &mut X509VerifyParamRef, endpoint: &RelayEndpoint) -> Result<()> {
+    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        param.set_ip(ip).map_err(|_| DeskError::Pairing("中继证书 IP 校验参数无效".into()))
+    } else {
+        param.set_host(&endpoint.host).map_err(|_| DeskError::Pairing("中继证书域名校验参数无效".into()))
+    }
+}
+
+fn validate_node_certificate(cert: &X509Ref, endpoint: &RelayEndpoint, trust_leaf: bool) -> Result<()> {
+    let now = Asn1Time::days_from_now(0).map_err(|_| DeskError::platform("无法读取当前系统时间"))?;
+    if cert.not_before() > now || now > cert.not_after() {
+        return Err(DeskError::Pairing("中继节点证书尚未生效或已过期".into()));
+    }
+    let mut store_builder = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
+    store_builder.add_cert(cert.to_owned()).map_err(|_| DeskError::Pairing("无法锚定中继节点证书".into()))?;
+    let mut param = X509VerifyParam::new().map_err(|e| DeskError::platform(format!("VerifyParam: {e}")))?;
+    set_relay_identity(&mut param, endpoint)?;
+    if trust_leaf {
+        param
+            .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+            .and_then(|()| param.set_purpose(X509PurposeId::SSL_SERVER))
+            .map_err(|_| DeskError::Pairing("无法设置中继叶证书的校验用途".into()))?;
+    }
+    store_builder.set_param(&param).map_err(|_| DeskError::Pairing("无法应用中继证书校验参数".into()))?;
+    let store = store_builder.build();
+    let chain = openssl::stack::Stack::new().map_err(|e| DeskError::platform(format!("Stack: {e}")))?;
+    let mut ctx = X509StoreContext::new().map_err(|e| DeskError::platform(format!("X509StoreContext: {e}")))?;
+    let ok = ctx.init(&store, cert, &chain, |c| c.verify_cert()).map_err(|_| DeskError::Pairing("中继证书信任链校验异常".into()))?;
+    if !ok {
+        return Err(DeskError::Pairing("中继节点证书与目标 IP/域名不匹配或用途无效".into()));
+    }
+    Ok(())
+}
+
+// MARK: - Relay Protocol v1 Messages & Framing
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayPeerAssistMode {
+    Automatic,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayConnectionStrategy {
+    Direct,
+    Automatic,
+    Relay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayCandidateKind {
+    Host,
+    Srflx,
+    Prflx,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RelayCandidate {
+    pub kind: RelayCandidateKind,
+    pub address: String,
+    pub port: u16,
+}
+
+impl RelayCandidate {
+    pub fn canonical_ip(text: &str, allow_loopback: bool) -> Option<IpAddr> {
+        if text.contains('%') || text.contains('/') {
+            return None;
+        }
+        let ip: IpAddr = text.parse().ok()?;
+        let normalized = match ip {
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    IpAddr::V4(v4)
+                } else {
+                    IpAddr::V6(v6)
+                }
+            }
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+        };
+        match normalized {
+            IpAddr::V4(v4) => {
+                if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() || v4.is_link_local() || (!allow_loopback && v4.is_loopback()) {
+                    return None;
+                }
+                Some(IpAddr::V4(v4))
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_unicast_ll = (seg0 & 0xffc0) == 0xfe80;
+                if v6.is_unspecified() || v6.is_multicast() || is_unicast_ll || (!allow_loopback && v6.is_loopback()) {
+                    return None;
+                }
+                Some(IpAddr::V6(v6))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayPeerPathState {
+    Relay,
+    Checking,
+    Direct(RelayCandidateKind),
+    RelayFaster,
+    Unreachable,
+}
+
+impl RelayPeerPathState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Relay => "relay",
+            Self::Checking => "checking",
+            Self::Direct(RelayCandidateKind::Host) => "directHost",
+            Self::Direct(RelayCandidateKind::Srflx) => "directSrflx",
+            Self::Direct(RelayCandidateKind::Prflx) => "directPrflx",
+            Self::RelayFaster => "relayFaster",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayOp {
+    Register,
+    Registered,
+    Connect,
+    Accept,
+    Ready,
+    Datagram,
+    DatagramReady,
+    Incoming,
+    IncomingDatagram,
+    DatagramClosed,
+    Ping,
+    Pong,
+    Error,
+    Info,
+    NodeInfo,
+    Assist,
+    PeerCandidates,
+    Mux,
+    MuxReady,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RelayMessage {
+    pub version: u8,
+    pub op: RelayOp,
+    #[serde(rename = "accessKey", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub access_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    #[serde(rename = "deviceID", default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(rename = "ownerKey", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub owner_key: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<String>,
+    #[serde(rename = "circuitID", default, skip_serializing_if = "Option::is_none")]
+    pub circuit_id: Option<String>,
+    #[serde(rename = "datagramID", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub datagram_id: Option<Vec<u8>>,
+    #[serde(rename = "datagramKey", default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub datagram_key: Option<Vec<u8>>,
+    #[serde(rename = "udpPort", default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
+    #[serde(rename = "probeUDPPort", default, skip_serializing_if = "Option::is_none")]
+    pub probe_udp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assist: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<RelayCandidate>>,
+    #[serde(rename = "serverVersion", default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(rename = "deviceOnline", default, skip_serializing_if = "Option::is_none")]
+    pub device_online: Option<bool>,
+    /// Multiplexed sessions: the node issues both; the client returns both to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub resume: Option<Vec<u8>>,
+    /// A viewer's hint on `connect`, passed to the host with `incoming`: the circuit carries bulk traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<bool>,
+}
+
+impl fmt::Debug for RelayMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayMessage").field("version", &self.version).field("op", &self.op).finish_non_exhaustive()
+    }
+}
+
+impl RelayMessage {
+    pub fn new(op: RelayOp) -> Self {
+        Self {
+            version: RELAY_VERSION,
+            op,
+            access_key: None,
+            ticket: None,
+            device_id: None,
+            owner_key: None,
+            registration: None,
+            circuit_id: None,
+            datagram_id: None,
+            datagram_key: None,
+            udp_port: None,
+            probe_udp_port: None,
+            error: None,
+            assist: None,
+            candidates: None,
+            server_version: None,
+            capabilities: None,
+            device_online: None,
+            session: None,
+            resume: None,
+            bulk: None,
+        }
+    }
+
+    pub fn error_description(code: Option<&str>) -> String {
+        match code.unwrap_or("protocol") {
+            "unauthorized" => "中继接入凭据不正确；它与桌面配对码是两组独立凭据".into(),
+            "offline" => "目标设备当前未连接此中继，或尚未开启共享".into(),
+            "busy" => "目标设备标识正由另一个实例占用".into(),
+            "owner_mismatch" => "中继上的设备登记凭据不匹配，拒绝接管".into(),
+            "capacity" => "中继节点连接资源暂时已满".into(),
+            "timeout" => "中继未在期限内接通目标设备".into(),
+            "expired" => "中继会话绑定已失效，请重新连接".into(),
+            "storage" => "中继节点状态存储异常".into(),
+            "unsupported" => "中继协议版本或操作不受支持".into(),
+            _ => "中继返回了无效协议响应".into(),
+        }
+    }
+}
+
+async fn write_relay_message<S: AsyncWrite + Unpin>(stream: &mut S, msg: &RelayMessage) -> Result<()> {
+    if msg.ticket.as_ref().is_some_and(|ticket| !(1..=MAX_RELAY_TICKET_BYTES).contains(&ticket.len())) {
+        return Err(DeskError::invalid("账号中继票据长度无效"));
+    }
+    let mut payload = serde_json::to_vec(msg).map_err(|_| DeskError::invalid("无法序列化中继消息"))?;
+    if payload.is_empty() || payload.len() > MAX_RELAY_MESSAGE_BYTES {
+        return Err(DeskError::invalid("中继控制消息超出大小限制"));
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.append(&mut payload);
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_relay_message<S: AsyncRead + Unpin>(stream: &mut S, timeout_dur: Duration) -> Result<RelayMessage> {
+    read_relay_message_into(stream, &mut Vec::new(), timeout_dur).await
+}
+
+/// Reads one message without taking a byte beyond it. A read abandoned midway resumes from `partial`,
+/// which matters on a session stream, where a message's prefix and body may arrive a reconnect apart.
+async fn read_relay_message_into<S: AsyncRead + Unpin>(stream: &mut S, partial: &mut Vec<u8>, timeout_dur: Duration) -> Result<RelayMessage> {
+    let fut = async {
+        loop {
+            let wanted = match partial.first_chunk::<4>() {
+                None => 4,
+                Some(prefix) => {
+                    let len = u32::from_be_bytes(*prefix) as usize;
+                    if len == 0 || len > MAX_RELAY_MESSAGE_BYTES {
+                        return Err(DeskError::invalid("中继响应长度无效"));
+                    }
+                    4 + len
+                }
+            };
+            if wanted > 4 && partial.len() == wanted {
+                break;
+            }
+            let mut chunk = [0u8; 1024];
+            let room = (wanted - partial.len()).min(chunk.len());
+            let count = stream.read(&mut chunk[..room]).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            partial.extend_from_slice(&chunk[..count]);
+        }
+        let body = std::mem::take(partial);
+        let decoded: RelayMessage = serde_json::from_slice(&body[4..]).map_err(|_| DeskError::invalid("中继响应 JSON 无效"))?;
+        if decoded.version != RELAY_VERSION {
+            return Err(DeskError::invalid("中继协议版本不受支持"));
+        }
+        Ok(decoded)
+    };
+    match tokio::time::timeout(timeout_dur, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(DeskError::Network("等待中继响应超时".into())),
+    }
+}
+
+// MARK: - Service TLS Connection, Certificate Probe & Node Inspector
+
+pub type RelayTicketProvider = Arc<dyn Fn(RelayOp) -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
+
+#[derive(Clone)]
+pub enum RelayCredential {
+    AccessKey([u8; 32]),
+    Ticket(RelayTicketProvider),
+}
+
+impl RelayCredential {
+    /// Requests the current ticket once per new outer TLS connection, after authenticating the node.
+    pub fn ticket<F, Task>(provider: F) -> Self
+    where
+        F: Fn() -> Task + Send + Sync + 'static,
+        Task: Future<Output = Result<String>> + Send + 'static,
+    {
+        Self::Ticket(Arc::new(move |_| Box::pin(provider())))
+    }
+
+    pub fn viewer_ticket<F, Task>(provider: F) -> Self
+    where
+        F: Fn(Option<&'static str>) -> Task + Send + Sync + 'static,
+        Task: Future<Output = Result<String>> + Send + 'static,
+    {
+        Self::Ticket(Arc::new(move |op| {
+            Box::pin(provider(match op {
+                RelayOp::Info => Some("info"),
+                RelayOp::Mux => Some("mux"),
+                RelayOp::Connect => Some("connect"),
+                _ => None,
+            }))
+        }))
+    }
+
+    fn uses_ticket(&self) -> bool {
+        matches!(self, Self::Ticket(_))
+    }
+
+    async fn open(
+        &self,
+        endpoint: &RelayEndpoint,
+        trust: &RelayTrust,
+        mut message: RelayMessage,
+        reply_timeout: Duration,
+    ) -> Result<(SslStream<TcpStream>, RelayMessage)> {
+        let mut stream = connect_relay_tls(endpoint, trust).await?;
+        self.authorize(&mut message).await?;
+        write_relay_message(&mut stream, &message).await?;
+        let response = read_relay_message(&mut stream, reply_timeout).await?;
+        Ok((stream, response))
+    }
+
+    async fn authorize(&self, message: &mut RelayMessage) -> Result<()> {
+        match self {
+            Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
+            Self::Ticket(provider) => {
+                let ticket = tokio::time::timeout(Duration::from_secs(10), provider(message.op))
+                    .await
+                    .map_err(|_| DeskError::Network("获取账号中继票据超时".into()))??;
+                message.ticket = Some(ticket);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a request on the link's session when the node offers `mux1`, else on a connection of its own.
+    async fn open_on(
+        &self,
+        link: &RelayLink,
+        endpoint: &RelayEndpoint,
+        trust: &RelayTrust,
+        message: RelayMessage,
+        reply_timeout: Duration,
+    ) -> Result<(RelayStream, RelayMessage)> {
+        if let Some(mut stream) = link.stream(self, endpoint, trust).await {
+            let mut request = message.clone();
+            let exchange = async {
+                self.authorize(&mut request).await?;
+                write_relay_message(&mut stream, &request).await?;
+                read_relay_message(&mut stream, reply_timeout).await
+            };
+            match exchange.await {
+                Ok(response) => return Ok((RelayStream::Mux(stream), response)),
+                Err(DeskError::Network(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (stream, response) = self.open(endpoint, trust, message, reply_timeout).await?;
+        if response.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+            remember_mux_support(endpoint, trust);
+        }
+        Ok((RelayStream::Tls(stream), response))
+    }
+
+    fn require_capability(&self, reply: &RelayMessage) -> Result<()> {
+        if self.uses_ticket() && !reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "ticket")) {
+            return Err(DeskError::invalid("此中继节点不支持账号票据，请升级节点"));
+        }
+        Ok(())
+    }
+
+    fn rejection(&self, code: Option<&str>) -> DeskError {
+        let message = if self.uses_ticket() && code == Some("unauthorized") {
+            "中继节点不支持或未接受账号票据".to_string()
+        } else {
+            RelayMessage::error_description(code)
+        };
+        DeskError::Pairing(message)
+    }
+}
+
+/// A request's connection to the node: its own TLS connection or a stream of a shared session.
+enum RelayStream {
+    Tls(SslStream<TcpStream>),
+    Mux(DuplexStream),
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Nodes seen advertising `mux1`; a node that later refuses a session is forgotten.
+static MUX_SUPPORT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn mux_support_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> String {
+    let pin = match trust {
+        RelayTrust::System => String::new(),
+        RelayTrust::Fingerprint(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        RelayTrust::Certificate(certificate) => certificate.fingerprint_sha256(),
+    };
+    format!("{}:{}#{pin}", endpoint.host, endpoint.port)
+}
+
+fn known_mux_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<String> {
+    let key = mux_support_key(endpoint, trust);
+    MUX_SUPPORT.lock().unwrap().contains(&key).then_some(key)
+}
+
+fn remember_mux_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    let key = mux_support_key(endpoint, trust);
+    let mut known = MUX_SUPPORT.lock().unwrap();
+    if !known.contains(&key) {
+        if known.len() >= 32 {
+            known.remove(0);
+        }
+        known.push(key);
+    }
+}
+
+type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
+
+// One viewer owns one active datagram lease. Its 50 ms peer tick publishes
+// fresh proof and consumes requests without blocking the media event loop.
+#[derive(Default)]
+enum RecoveryState {
+    #[default]
+    Idle,
+    Direct {
+        at: Instant,
+        relay: bool,
+    },
+    Requested(Instant),
+    MissingRelayReply(Instant),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryAction {
+    Keep,
+    Release,
+    ReportMissingReply,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MediaRecovery(Arc<Mutex<RecoveryState>>);
+
+impl RecoveryState {
+    const FRESH: Duration = Duration::from_millis(150);
+
+    fn relay_ready(&self, now: Instant) -> bool {
+        matches!(*self, Self::Direct { at, relay: true } if now.saturating_duration_since(at) < Self::FRESH)
+    }
+}
+
+impl MediaRecovery {
+    // A known direct path can restart its own video even if we have no
+    // recent authenticated relay reply. Only request() may ask to leave it.
+    pub(crate) fn direct(&self, now: Instant) -> bool {
+        matches!(*self.0.lock().unwrap(), RecoveryState::Direct { at, .. } if now.saturating_duration_since(at) < RecoveryState::FRESH)
+    }
+
+    pub(crate) fn relay_ready(&self, now: Instant) -> bool {
+        self.0.lock().unwrap().relay_ready(now)
+    }
+
+    pub(crate) fn request(&self, now: Instant, final_attempt: bool) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.relay_ready(now) {
+            *state = RecoveryState::Requested(now);
+            return true;
+        }
+        // An expired lease snapshot is not evidence of a missing relay reply.
+        // Earlier keyframe retries can still receive a reply, so report only
+        // the decision which actually exhausts the direct path's retries.
+        if final_attempt && matches!(*state, RecoveryState::Direct { at, relay: false } if now.saturating_duration_since(at) < RecoveryState::FRESH) {
+            *state = RecoveryState::MissingRelayReply(now);
+        }
+        false
+    }
+
+    pub(crate) fn poll(&self, now: Instant, direct: bool, relay: bool) -> RecoveryAction {
+        let mut state = self.0.lock().unwrap();
+        let current = |at| direct && now.saturating_duration_since(at) < RecoveryState::FRESH;
+        let action = match *state {
+            RecoveryState::Requested(at) if current(at) && relay => RecoveryAction::Release,
+            RecoveryState::Requested(at) | RecoveryState::MissingRelayReply(at) if current(at) => RecoveryAction::ReportMissingReply,
+            _ => RecoveryAction::Keep,
+        };
+        *state = if direct && action != RecoveryAction::Release { RecoveryState::Direct { at: now, relay } } else { RecoveryState::Idle };
+        action
+    }
+}
+
+/// The sessions one viewer bridge or host registration shares among its requests. Bulk circuits get a
+/// session of their own so their loss recovery cannot stall signaling and control.
+#[derive(Clone, Default)]
+struct RelayLink {
+    peer_monitor: diagnostics::Monitor,
+    media_recovery: MediaRecovery,
+    session: RelaySession,
+    bulk: RelaySession,
+}
+
+impl RelayLink {
+    /// The same link with requests placed on its bulk session.
+    fn bulk(&self) -> Self {
+        Self { session: self.bulk.clone(), ..self.clone() }
+    }
+
+    async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {
+        let key = known_mux_key(endpoint, trust)?;
+        let mut session = self.session.lock().await;
+        if let Some(stream) = session.as_ref().and_then(mux::MuxClient::open) {
+            return Some(stream);
+        }
+        *session = None;
+        match mux::MuxClient::connect(endpoint, trust, credential).await {
+            Ok(client) => {
+                let stream = client.open();
+                *session = Some(client);
+                stream
+            }
+            Err(error) => {
+                if !matches!(error, DeskError::Network(_)) {
+                    MUX_SUPPORT.lock().unwrap().retain(|entry| *entry != key);
+                }
+                None
+            }
+        }
+    }
+
+    fn network_changed(&self) {
+        for session in [&self.session, &self.bulk] {
+            if let Ok(session) = session.try_lock()
+                && let Some(client) = session.as_ref()
+            {
+                client.network_changed();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum RelayTrust {
+    System,
+    Certificate(RelayNodeCertificate),
+    Fingerprint([u8; 32]),
+}
+
+impl RelayTrust {
+    /// The account server encodes a leaf SHA-256 digest as 64 hexadecimal digits.
+    pub fn from_fingerprint(value: Option<&str>) -> Result<Self> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else { return Ok(Self::System) };
+        let invalid = || DeskError::invalid("中继证书指纹必须是 64 位十六进制 SHA-256");
+        if value.len() != 64 {
+            return Err(invalid());
+        }
+        let mut digest = [0; 32];
+        for (byte, pair) in digest.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
+            let high = char::from(pair[0]).to_digit(16).ok_or_else(invalid)?;
+            let low = char::from(pair[1]).to_digit(16).ok_or_else(invalid)?;
+            *byte = (high * 16 + low) as u8;
+        }
+        Ok(Self::Fingerprint(digest))
+    }
+}
+
+impl From<Option<RelayNodeCertificate>> for RelayTrust {
+    fn from(certificate: Option<RelayNodeCertificate>) -> Self {
+        certificate.map_or(Self::System, Self::Certificate)
+    }
+}
+
+fn relay_tls_builder() -> Result<SslContextBuilder> {
+    let mut builder = SslContext::builder(SslMethod::tls_client()).map_err(|e| DeskError::platform(format!("Relay TLS: {e}")))?;
+    builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|e| DeskError::platform(format!("Relay TLS version: {e}")))?;
+    builder.set_verify(SslVerifyMode::PEER);
+    Ok(builder)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn system_relay_tls_context() -> Result<SslContext> {
+    let mut builder = relay_tls_builder()?;
+    builder.set_default_verify_paths().map_err(|_| DeskError::Pairing("无法加载系统根证书库".into()))?;
+    Ok(builder.build())
+}
+
+#[cfg(windows)]
+fn system_relay_tls_context() -> Result<SslContext> {
+    let mut builder = relay_tls_builder()?;
+    // CryptoAPI verifies the peer below while the stream is private.
+    builder.set_verify(SslVerifyMode::NONE);
+    Ok(builder.build())
+}
+
+#[cfg(target_os = "android")]
+use android_trust::context as system_relay_tls_context;
+
+fn relay_tls_context(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslContext> {
+    match trust {
+        RelayTrust::Certificate(pinned) => {
+            pinned.validate_for(endpoint)?;
+            let mut builder = relay_tls_builder()?;
+            let mut store = X509StoreBuilder::new().map_err(|e| DeskError::platform(format!("X509Store: {e}")))?;
+            store.add_cert(pinned.to_x509()?).map_err(|_| DeskError::Pairing("无法配置中继固定证书".into()))?;
+            builder.set_verify_cert_store(store.build()).map_err(|_| DeskError::Pairing("无法应用中继固定证书".into()))?;
+            Ok(builder.build())
+        }
+        RelayTrust::System => system_relay_tls_context(),
+        // The negotiated stream stays private until the presented leaf passes the pin and identity checks below.
+        RelayTrust::Fingerprint(_) => {
+            let mut builder = relay_tls_builder()?;
+            builder.set_verify(SslVerifyMode::NONE);
+            Ok(builder.build())
+        }
+    }
+}
+
+pub async fn connect_relay_tls(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Result<SslStream<TcpStream>> {
+    let context = relay_tls_context(endpoint, trust)?;
+    let tcp = outbound_proxy::connect(Scope::Relay, &endpoint.host, endpoint.port, Duration::from_secs(10)).await?;
+    tcp.set_nodelay(true)?;
+
+    let mut ssl = Ssl::new(&context).map_err(|e| DeskError::platform(format!("Ssl::new: {e}")))?;
+    if endpoint.host.parse::<IpAddr>().is_err() {
+        ssl.set_hostname(&endpoint.host).map_err(|_| DeskError::Pairing("中继 SNI 设置失败".into()))?;
+    }
+    match trust {
+        RelayTrust::Certificate(_) => set_relay_identity(ssl.param_mut(), endpoint)?,
+        RelayTrust::System if !cfg!(windows) => set_relay_identity(ssl.param_mut(), endpoint)?,
+        _ => {}
+    }
+
+    let mut stream = SslStream::new(ssl, tcp).map_err(|e| DeskError::platform(format!("SslStream: {e}")))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    match tokio::time::timeout_at(deadline, Pin::new(&mut stream).connect()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            return Err(DeskError::Pairing("中继服务证书校验或 TLS 握手失败；请核对节点地址、有效期及已固定的节点证书".into()));
+        }
+        Err(_) => return Err(DeskError::Network("中继 TLS 握手超时".into())),
+    }
+
+    let peer_leaf = || stream.ssl().peer_certificate().ok_or_else(|| DeskError::Pairing("中继节点未提供证书".into()));
+    let mismatch = || DeskError::Pairing("中继节点证书指纹与已固定证书不一致".into());
+    match trust {
+        RelayTrust::System => {
+            #[cfg(windows)]
+            windows_trust::verify(stream.ssl(), peer_leaf()?, endpoint, deadline).await?;
+        }
+        RelayTrust::Certificate(pinned) => {
+            let leaf_der = peer_leaf()?.to_der().map_err(|_| DeskError::Pairing("无法读取中继节点证书".into()))?;
+            if leaf_der.len() != pinned.der().len() || !memcmp::eq(&leaf_der, pinned.der()) {
+                return Err(mismatch());
+            }
+        }
+        RelayTrust::Fingerprint(expected) => {
+            let leaf = peer_leaf()?;
+            let digest = leaf.digest(MessageDigest::sha256()).map_err(|_| DeskError::Pairing("无法读取中继节点证书指纹".into()))?;
+            if !memcmp::eq(digest.as_ref(), expected) {
+                return Err(mismatch());
+            }
+            validate_node_certificate(&leaf, endpoint, true)?;
+        }
+    }
+
+    Ok(stream)
+}
+
+/// Probes a candidate relay node's leaf certificate without sending any credentials.
+pub async fn probe_relay_certificate(endpoint: &RelayEndpoint) -> Result<RelayNodeCertificate> {
+    let mut builder = SslContext::builder(SslMethod::tls_client()).map_err(|e| DeskError::platform(format!("Probe TLS: {e}")))?;
+    builder.set_min_proto_version(Some(SslVersion::TLS1_2)).map_err(|e| DeskError::platform(format!("Probe TLS version: {e}")))?;
+    builder.set_verify(SslVerifyMode::NONE);
+    let context = builder.build();
+
+    let tcp = outbound_proxy::connect(Scope::Relay, &endpoint.host, endpoint.port, Duration::from_secs(8)).await?;
+    tcp.set_nodelay(true)?;
+
+    let mut ssl = Ssl::new(&context).map_err(|e| DeskError::platform(format!("Ssl::new: {e}")))?;
+    if endpoint.host.parse::<IpAddr>().is_err() {
+        let _ = ssl.set_hostname(&endpoint.host);
+    }
+    let mut stream = SslStream::new(ssl, tcp).map_err(|e| DeskError::platform(format!("SslStream: {e}")))?;
+    tokio::time::timeout(Duration::from_secs(8), Pin::new(&mut stream).connect())
+        .await
+        .map_err(|_| DeskError::Network("中继证书探测超时".into()))?
+        .map_err(|_| DeskError::Network("中继 TLS 握手失败".into()))?;
+
+    let leaf = stream.ssl().peer_certificate().ok_or_else(|| DeskError::Pairing("中继节点未返回叶证书".into()))?;
+    let der = leaf.to_der().map_err(|_| DeskError::Pairing("中继叶证书编码无效".into()))?;
+    drop(stream);
+
+    let cert = RelayNodeCertificate::from_bytes(&der)?;
+    cert.validate_for(endpoint)?;
+    Ok(cert)
+}
+
+#[derive(Clone, Debug)]
+pub struct RelayNodeInspection {
+    pub latency_ms: f64,
+    pub server_version: Option<String>,
+    pub capabilities: Vec<String>,
+    pub device_online: Option<bool>,
+}
+
+pub async fn inspect_relay_node(
+    endpoint: &RelayEndpoint,
+    credential: &RelayCredential,
+    trust: &RelayTrust,
+    target_device_id: Option<Uuid>,
+) -> Result<RelayNodeInspection> {
+    let started = Instant::now();
+    let mut req = RelayMessage::new(RelayOp::Info);
+    req.device_id = if credential.uses_ticket() {
+        target_device_id.map(|id| id.hyphenated().to_string())
+    } else {
+        Some(target_device_id.unwrap_or_else(Uuid::nil).hyphenated().to_string())
+    };
+    let (_, resp) = credential.open(endpoint, trust, req, Duration::from_secs(5)).await?;
+    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    match resp.op {
+        RelayOp::NodeInfo => {
+            credential.require_capability(&resp)?;
+            if resp.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+                remember_mux_support(endpoint, trust);
+            }
+            Ok(RelayNodeInspection {
+                latency_ms,
+                server_version: resp.server_version,
+                capabilities: resp.capabilities.unwrap_or_default(),
+                device_online: if target_device_id.is_some() { resp.device_online } else { None },
+            })
+        }
+        RelayOp::Error if !credential.uses_ticket() && resp.error.as_deref() == Some("unsupported") => {
+            Ok(RelayNodeInspection { latency_ms, server_version: None, capabilities: Vec::new(), device_online: None })
+        }
+        RelayOp::Error => Err(credential.rejection(resp.error.as_deref())),
+        _ => Err(DeskError::invalid("中继节点返回了未知响应")),
+    }
+}
+
+// MARK: - Replay Window, HMAC-SHA256, HKDF-SHA256 & QDR1 Datagrams
+
+pub const REPLAY_WINDOW_SIZE: u64 = 2048;
+
+#[derive(Clone, Debug, Default)]
+pub struct RelayReplayWindow {
+    highest: u64,
+    words: [u64; REPLAY_WINDOW_SIZE as usize / 64],
+}
+
+impl RelayReplayWindow {
+    pub fn accept(&mut self, sequence: u64) -> bool {
+        if sequence == 0 {
+            return false;
+        }
+        if sequence > self.highest {
+            let distance = sequence - self.highest;
+            if distance >= REPLAY_WINDOW_SIZE {
+                self.words.fill(0);
+                self.words[0] = 1;
+            } else {
+                let word_shift = (distance / 64) as usize;
+                let bit_shift = (distance % 64) as u32;
+                for i in (0..self.words.len()).rev() {
+                    if i < word_shift {
+                        self.words[i] = 0;
+                        continue;
+                    }
+                    let mut val = self.words[i - word_shift] << bit_shift;
+                    if bit_shift > 0 && i > word_shift {
+                        val |= self.words[i - word_shift - 1] >> (64 - bit_shift);
+                    }
+                    self.words[i] = val;
+                }
+                self.words[0] |= 1;
+            }
+            self.highest = sequence;
+            return true;
+        }
+        let distance = self.highest - sequence;
+        if distance >= REPLAY_WINDOW_SIZE {
+            return false;
+        }
+        let word_idx = (distance / 64) as usize;
+        let mask = 1u64 << (distance % 64);
+        if (self.words[word_idx] & mask) != 0 {
+            return false;
+        }
+        self.words[word_idx] |= mask;
+        true
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let pkey = PKey::hmac(key).expect("HMAC key");
+    let mut signer = Signer::new(MessageDigest::sha256(), &pkey).expect("HMAC signer");
+    signer.update(data).expect("HMAC update");
+    let mut mac = [0u8; 32];
+    let len = signer.sign(&mut mac).expect("HMAC sign");
+    debug_assert_eq!(len, 32);
+    mac
+}
+
+/// RFC 5869 HKDF-SHA256 producing 32 bytes (`L = 32`).
+pub fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+    let effective_salt = if salt.is_empty() { &[0u8; 32][..] } else { salt };
+    let prk = hmac_sha256(effective_salt, ikm);
+    let mut expand_in = Vec::with_capacity(info.len() + 1);
+    expand_in.extend_from_slice(info);
+    expand_in.push(0x01);
+    hmac_sha256(&prk, &expand_in)
+}
+
+/// Matches `MediaSession.peerAssistSecret(datagramKey:sessionID:)` in Swift.
+pub fn peer_assist_secret(datagram_key: &[u8; 32], session_id: Uuid) -> [u8; 32] {
+    let mut upper_buf = [0u8; 36];
+    let salt_str = session_id.hyphenated().encode_upper(&mut upper_buf);
+    hkdf_sha256_32(datagram_key, salt_str.as_bytes(), b"QuietDesk relay peer path v1")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayDatagram {
+    pub side: u8,
+    pub downstream: bool,
+    pub sequence: u64,
+    pub id: [u8; 16],
+    pub payload: Vec<u8>,
+}
+
+/// A lease's datagram key and whether the node declared `udp2`, the short form this side then sends.
+#[derive(Clone, Copy)]
+pub struct LeaseKey {
+    pub key: [u8; 32],
+    pub short: bool,
+}
+
+impl std::ops::Deref for LeaseKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
+impl RelayDatagram {
+    pub fn is_short(data: &[u8]) -> bool {
+        data.len() >= SHORT_DATAGRAM_OVERHEAD && data[0] & 0xfc == 0xa0
+    }
+
+    /// Marker and flags, lease ID, 48-bit sequence, payload and a 16-byte tag.
+    pub fn encode_for(&self, key: &LeaseKey) -> Result<Vec<u8>> {
+        if !key.short || self.sequence >= 1 << 48 {
+            return self.encode(key);
+        }
+        if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报字段无效"));
+        }
+        let mut out = Vec::with_capacity(SHORT_DATAGRAM_OVERHEAD + self.payload.len());
+        out.push(0xa0 | self.side << 1 | u8::from(self.downstream));
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.sequence.to_be_bytes()[2..]);
+        out.extend_from_slice(&self.payload);
+        let tag = hmac_sha256(&key.key, &out);
+        out.extend_from_slice(&tag[..16]);
+        Ok(out)
+    }
+
+    fn decode_short(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if data.len() > SHORT_DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
+        }
+        let (body, tag) = data.split_at(data.len() - 16);
+        if !memcmp::eq(&hmac_sha256(key, body)[..16], tag) {
+            return Err(DeskError::Pairing("QDR1 数据报鉴权失败".into()));
+        }
+        let mut sequence = [0u8; 8];
+        sequence[2..].copy_from_slice(&body[17..23]);
+        let sequence = u64::from_be_bytes(sequence);
+        if sequence == 0 {
+            return Err(DeskError::invalid("QDR1 数据报序号无效"));
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&body[1..17]);
+        Ok(Self { side: body[0] >> 1 & 1, downstream: body[0] & 1 == 1, sequence, id, payload: body[23..].to_vec() })
+    }
+
+    pub fn encode(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
+        if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报字段无效"));
+        }
+        let mut out = Vec::with_capacity(DATAGRAM_OVERHEAD + self.payload.len());
+        out.extend_from_slice(b"QDR1");
+        out.push(self.side);
+        out.push(u8::from(self.downstream));
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&(self.payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        let tag = hmac_sha256(key, &out);
+        out.extend_from_slice(&tag);
+        Ok(out)
+    }
+
+    pub fn decode(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if Self::is_short(data) {
+            return Self::decode_short(data, key);
+        }
+        if data.len() < DATAGRAM_OVERHEAD || data.len() > DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD || &data[..4] != b"QDR1" || data[4] > 1 || data[5] > 1 {
+            return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
+        }
+        let payload_len = u16::from_be_bytes([data[30], data[31]]) as usize;
+        if payload_len != data.len() - DATAGRAM_OVERHEAD {
+            return Err(DeskError::invalid("QDR1 数据报载荷长度不匹配"));
+        }
+        let body = &data[..data.len() - 32];
+        let expected = hmac_sha256(key, body);
+        if !memcmp::eq(&expected, &data[data.len() - 32..]) {
+            return Err(DeskError::Pairing("QDR1 数据报鉴权失败".into()));
+        }
+        let sequence = u64::from_be_bytes(data[6..14].try_into().unwrap());
+        if sequence == 0 {
+            return Err(DeskError::invalid("QDR1 数据报序号无效"));
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&data[14..30]);
+        Ok(Self { side: data[4], downstream: data[5] == 1, sequence, id, payload: data[32..data.len() - 32].to_vec() })
+    }
+}
+
+fn bound_loopback_tcp() -> Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_messages_omit_absent_tickets_and_redact_credential_fields() {
+        let mut request = RelayMessage::new(RelayOp::Info);
+        request.access_key = Some(vec![11; 32]);
+        let legacy = serde_json::to_value(&request).unwrap();
+        assert!(legacy.get("accessKey").is_some());
+        assert!(legacy.get("ticket").is_none());
+        assert!(serde_json::from_value::<RelayMessage>(legacy).unwrap().ticket.is_none());
+
+        request.access_key = None;
+        request.ticket = Some("synthetic-credential".into());
+        let ticket = serde_json::to_value(&request).unwrap();
+        assert!(ticket.get("accessKey").is_none());
+        assert_eq!(ticket["ticket"], "synthetic-credential");
+        assert!(!format!("{request:?}").contains("synthetic-credential"));
+    }
+
+    #[test]
+    fn base64_and_endpoint_roundtrip() {
+        for len in [0usize, 1, 2, 3, 16, 31, 32, 65] {
+            let src: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let enc = base64_encode(&src);
+            assert_eq!(base64_decode(&enc).as_deref(), Some(src.as_slice()));
+        }
+        let ep = RelayEndpoint::parse("tls://127.0.0.1:9443").unwrap();
+        assert_eq!(ep.host, "127.0.0.1");
+        assert_eq!(ep.port, 9443);
+        assert!(ep.is_loopback());
+        let ep_v6 = RelayEndpoint::parse("[2001:db8::1]:8443").unwrap();
+        assert_eq!(ep_v6.address(), "tls://[2001:db8::1]:8443");
+        assert!(RelayEndpoint::parse("http://example.com:443").is_err());
+    }
+
+    #[test]
+    fn replay_window_matches_swift_and_go() {
+        #[derive(serde::Deserialize)]
+        struct Group {
+            accept: bool,
+            sequences: Vec<u64>,
+        }
+        let groups: Vec<Group> = serde_json::from_str(include_str!("../../../relay/testdata/replay.json")).unwrap();
+        let mut window = RelayReplayWindow::default();
+        for group in groups {
+            for sequence in group.sequences {
+                assert_eq!(window.accept(sequence), group.accept, "sequence {sequence}");
+            }
+        }
+    }
+
+    #[test]
+    fn qdr1_authentication() {
+        let key = [0x42u8; 32];
+        let id = [0x11u8; 16];
+        let pkt = RelayDatagram { side: 0, downstream: false, sequence: 7, id, payload: b"hello-dtls".to_vec() };
+        let mut wire = pkt.encode(&key).unwrap();
+        assert_eq!(RelayDatagram::decode(&wire, &key).unwrap(), pkt);
+        wire[33] ^= 0x01;
+        assert!(RelayDatagram::decode(&wire, &key).is_err());
+
+        // The node's `udp2` vector.
+        let mut id = [0u8; 16];
+        id[15] = 7;
+        let pkt = RelayDatagram { side: 1, downstream: true, sequence: 0x0102_0304_0506, id, payload: vec![0, 128, 255] };
+        let short = LeaseKey { key: [0; 32], short: true };
+        let wire = pkt.encode_for(&short).unwrap();
+        let hex: String = wire.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1");
+        assert_eq!(RelayDatagram::decode(&wire, &short).unwrap(), pkt);
+        for index in 0..wire.len() {
+            let mut changed = wire.clone();
+            changed[index] ^= 0x10;
+            assert!(RelayDatagram::decode(&changed, &short).is_err());
+        }
+        assert_eq!(pkt.encode_for(&LeaseKey { key: [0; 32], short: false }).unwrap().len(), DATAGRAM_OVERHEAD + 3);
+    }
+
+    #[test]
+    fn qdp1_viewer_and_host_punch_and_nominate_direct_path() {
+        let lease_id = [0x99u8; 16];
+        let datagram_key = [0x5Au8; 32];
+        let session_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let secret = peer_assist_secret(&datagram_key, session_id);
+
+        let mut viewer = RelayPeerAgent::new(0, lease_id, secret, RelayPeerAssistMode::Automatic, true).unwrap();
+        let mut host = RelayPeerAgent::new(1, lease_id, secret, RelayPeerAssistMode::Automatic, true).unwrap();
+
+        let viewer_addr: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let host_addr: SocketAddr = "127.0.0.1:52000".parse().unwrap();
+
+        let mut v_actions = viewer.update_candidates(&[RelayCandidate { kind: RelayCandidateKind::Srflx, address: "127.0.0.1".into(), port: 52000 }], 0.0);
+        let mut h_actions = host.update_candidates(&[RelayCandidate { kind: RelayCandidateKind::Srflx, address: "127.0.0.1".into(), port: 51000 }], 0.0);
+
+        let mut now = 0.0;
+        for _ in 0..30 {
+            let mut next_v = Vec::new();
+            let mut next_h = Vec::new();
+            for act in v_actions.drain(..) {
+                match act {
+                    PeerAction::SendDirect(pkt, _) => {
+                        let (_, ha) = host.receive(&pkt, Some(viewer_addr), now);
+                        next_h.extend(ha);
+                    }
+                    PeerAction::SendViaRelay(pkt) => {
+                        let (_, ha) = host.receive(&pkt, None, now);
+                        next_h.extend(ha);
+                    }
+                    PeerAction::StateChanged(_) => {}
+                }
+            }
+            for act in h_actions.drain(..) {
+                match act {
+                    PeerAction::SendDirect(pkt, _) => {
+                        let (_, va) = viewer.receive(&pkt, Some(host_addr), now);
+                        next_v.extend(va);
+                    }
+                    PeerAction::SendViaRelay(pkt) => {
+                        let (_, va) = viewer.receive(&pkt, None, now);
+                        next_v.extend(va);
+                    }
+                    PeerAction::StateChanged(_) => {}
+                }
+            }
+            now += 0.05;
+            next_v.extend(viewer.tick(now));
+            next_h.extend(host.tick(now));
+            v_actions = next_v;
+            h_actions = next_h;
+            if matches!(viewer.state(), RelayPeerPathState::Direct(_)) && matches!(host.state(), RelayPeerPathState::Direct(_)) {
+                break;
+            }
+        }
+
+        assert_eq!(viewer.state(), RelayPeerPathState::Direct(RelayCandidateKind::Srflx));
+        assert_eq!(host.state(), RelayPeerPathState::Direct(RelayCandidateKind::Srflx));
+
+        let (sealed, dst) = viewer.seal_data(b"inner-dtls-record").unwrap();
+        assert_eq!(dst, host_addr);
+        let (opened, _) = host.receive(&sealed, Some(viewer_addr), now);
+        assert_eq!(opened.as_deref(), Some(&b"inner-dtls-record"[..]));
+
+        // Only the viewer's outbound direction fails. The last video reaches
+        // the viewer just before the host times out its selected address.
+        let (frame, _) = host.seal_data(b"before").unwrap();
+        viewer.receive(&frame, Some(host_addr), now + 0.75);
+        host.tick(now + 0.85);
+        assert!(host.seal_data(b"no longer authorized").is_none());
+        assert_eq!(viewer.selected(), Some(host_addr));
+        for action in viewer.tick(now + 1.05) {
+            if let PeerAction::SendDirect(packet, target) = action {
+                assert_eq!(target, host_addr);
+                host.receive(&packet, Some(viewer_addr), now + 1.1);
+            }
+        }
+        let (frame, target) = host.seal_data(b"resumed").expect("host needs a fresh nomination after one-way loss");
+        assert_eq!(target, viewer_addr);
+        assert_eq!(viewer.receive(&frame, Some(host_addr), now + 1.15).0.as_deref(), Some(&b"resumed"[..]));
+    }
+}

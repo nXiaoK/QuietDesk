@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mapping_bad_ip">请填写回环或私有局域网 IP 地址。</string>
+    <string name="mapping_bad_target">请输入 1 到 65535 之间的端口。</string>
+    <string name="mapping_bad_local">端口为 0 到 65535，0 表示自动分配。</string>
+    <string name="mapping_invalid_records">无法读取已有映射，未更改已保存的规则。</string>
+    <string name="mapping_changed">所选设备已变化，请重新选择。</string>
+    <string name="mapping_description">将远端电脑的本地服务加密映射到这台设备的 127.0.0.1 端口。</string>
+    <string name="mapping_title">TCP 端口映射</string>
+    <string name="mapping_add">新建映射</string>
+    <string name="mapping_refresh">刷新</string>
+    <string name="mapping_close">关闭</string>
+    <string name="mapping_empty">暂无端口映射</string>
+    <string name="mapping_hint">先选择已保存或同账号设备，再填写远端目标和本机端口。</string>
+    <string name="mapping_unknown">未知设备</string>
+    <string name="mapping_listening">已就绪 · 127.0.0.1:%1$d（活动连接 %2$d）</string>
+    <string name="mapping_waiting">正在请求被控端授权…</string>
+    <string name="mapping_failed">失败 · %1$s</string>
+    <string name="mapping_off_auto">未启用（自动分配端口）</string>
+    <string name="mapping_off_set">未启用（预设 127.0.0.1:%1$d）</string>
+    <string name="mapping_start">启动</string>
+    <string name="mapping_stop">停止</string>
+    <string name="mapping_copy">复制地址</string>
+    <string name="mapping_copied">已复制 127.0.0.1:%1$d</string>
+    <string name="mapping_delete">删除</string>
+    <string name="mapping_no_devices">请先添加至少一台远端设备</string>
+    <string name="mapping_device">远端设备</string>
+    <string name="mapping_host">远端目标地址</string>
+    <string name="mapping_target_port">远端目标端口</string>
+    <string name="mapping_auto">0 自动分配</string>
+    <string name="mapping_local_port">本机回环端口（0 自动分配）</string>
+    <string name="mapping_new">新建 TCP 端口映射</string>
+    <string name="mapping_create">保存并启动</string>
+    <string name="mapping_missing_device">未找到关联的远端设备</string>
+    <string name="mapping_missing_key">缺少该设备的配对码</string>
+    <string name="mapping_missing_relay">来自账号的中继节点已不可用</string>
+    <string name="mapping_traffic_denied">无法确认流量授权</string>
+    <string name="mapping_start_error">启动映射失败</string>
+</resources>

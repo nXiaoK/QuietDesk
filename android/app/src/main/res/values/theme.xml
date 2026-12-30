@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="QuietDeskTheme" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:colorAccent">@color/app_accent</item>
+        <item name="android:windowBackground">@color/app_page</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="QuietDeskViewerTheme" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:colorAccent">#9BB8FF</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="QuietDeskLightAlert" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">#285DD6</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <style name="QuietDeskDarkAlert" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">#9BB8FF</item>
+        <item name="android:colorBackgroundFloating">#1C2639</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+    <color name="app_page">#F4F6FB</color>
+    <color name="app_accent">#285DD6</color>
+</resources>

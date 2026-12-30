@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_terminal_default">Terminal</string>
+    <string name="session_terminal_more">More</string>
+    <string name="session_terminal_user">Mac account short name</string>
+    <string name="session_terminal_create">New terminal</string>
+    <string name="session_terminal_invalid">Check the short name and desktop control permissions</string>
+    <string name="session_terminal_requirements">The Mac must have Remote Login and password authentication enabled. The user at the Mac must approve each new terminal.</string>
+    <string name="session_terminal_lifetime">You can return to the list without ending the terminal. Leaving the app, switching to view only or a floating window, revoking access or disconnecting ends the terminal.</string>
+    <string name="session_terminal_fingerprint">Verify the fingerprint with the host user over a trusted channel. End the connection if you cannot verify it.</string>
+    <string name="session_terminal_continue">Fingerprint matches. Continue</string>
+    <string name="session_terminal_password_hint">For this SSH sign-in only</string>
+    <string name="session_terminal_password_invalid">Password is empty or too long</string>
+    <string name="session_terminal_sign_in">Sign in</string>
+    <string name="session_terminal_stop">End</string>
+    <string name="session_terminal_input">Enter one line at a time</string>
+    <string name="session_terminal_input_failed">Could not send. Check the line length or try again later.</string>
+    <string name="session_terminal_actions">Session actions</string>
+    <string name="session_terminal_rename">Rename</string>
+    <string name="session_terminal_name">Name</string>
+    <string name="session_terminal_rename_title">Rename terminal</string>
+    <string name="session_terminal_stop_title">End this terminal session?</string>
+    <string name="session_terminal_stop_detail">The terminal will close. Reconnecting requires host approval. The remote desktop will stay connected.</string>
+    <string name="session_terminal_requested">Waiting for approval on the Mac</string>
+    <string name="session_terminal_connecting">Connecting to SSH on the Mac</string>
+    <string name="session_terminal_verify">Verify the SSH fingerprint with the host user</string>
+    <string name="session_terminal_password">Enter the remote account password</string>
+    <string name="session_terminal_authenticating">Verifying account</string>
+    <string name="session_terminal_denied">The host declined this request</string>
+    <string name="session_terminal_revoked">The host revoked access</string>
+    <string name="session_terminal_expired">Access expired. Request approval again.</string>
+    <string name="session_terminal_auth_failed">Authentication failed. Check the account and password sign-in settings.</string>
+    <string name="session_terminal_unavailable">Terminal is unavailable in this desktop session</string>
+    <string name="session_terminal_ended">Terminal session ended</string>
+    <string name="session_terminal_failed">Connection failed. Check Remote Login settings on the Mac.</string>
+    <string name="session_terminal_idle">No terminal sessions</string>
+    <string name="session_terminal_remaining">%1$s · %2$d:%3$02d left</string>
+</resources>

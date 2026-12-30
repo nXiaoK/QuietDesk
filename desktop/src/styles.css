@@ -1,0 +1,125 @@
+@import "tailwindcss" source("./");
+@import "tw-animate-css";
+
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --foreground: #202226;
+  --surface: #f6f7f9;
+  --secondary: #f1f2f4;
+  --muted-foreground: #626873;
+  --input: #dcdfe5;
+  --border: #e6e8ec;
+  --accent: #e9ebef;
+  --primary: #2064d9;
+  --primary-foreground: #fff;
+  --destructive: #bf393c;
+  --online: #11784d;
+  --selected: #e8effe;
+  --selection-ink: #164eb0;
+  --radius: .68rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #1c1d20;
+    --foreground: #f4f5f7;
+    --surface: #151619;
+    --secondary: #25272c;
+    --muted-foreground: #a6abb6;
+    --input: #494d55;
+    --border: #33363d;
+    --accent: #33383f;
+    --primary: #3375ea;
+    --destructive: #f77d7d;
+    --online: #63dba1;
+    --selected: #20375a;
+    --selection-ink: #a6cbff;
+  }
+}
+
+@theme inline {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--secondary);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--foreground);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-ring: var(--primary);
+  --color-online: var(--online);
+  --color-selected: var(--selected);
+  --color-selection-ink: var(--selection-ink);
+  --radius-md: calc(var(--radius) - 3px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 5px);
+}
+
+@layer base {
+  * { @apply border-border; }
+  body {
+    @apply bg-background text-foreground font-sans text-sm antialiased;
+    margin: 0; user-select: none; overflow: hidden;
+  }
+  button { cursor: default; }
+  button:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+  input { user-select: text; }
+  svg { stroke-width: 1.75; flex-shrink: 0; }
+  button, input { font: inherit; }
+}
+
+@layer components {
+  .panel { @apply rounded-xl border bg-background overflow-hidden; }
+  .item { @apply flex items-center gap-3 px-4 py-3.5 min-w-0; }
+  .hint { @apply text-[13px] text-muted-foreground leading-5; }
+  .symbol { @apply grid size-9 shrink-0 place-items-center rounded-lg bg-secondary text-foreground; }
+  .subhead { @apply mb-3 text-[14px] font-semibold; }
+  .page { @apply mx-auto max-w-[1100px] space-y-6 px-5 pt-5 pb-10 lg:px-8 lg:pt-7; }
+  .cover {
+    background-color: #0b0f20;
+    background-image: linear-gradient(90deg, #0a0d1b 0%, #0a0d1bf5 31%, #0a0d1b74 56%, transparent 75%), url("@art/DeskDeviceIllustration.jpg");
+    background-size: cover, auto 125%;
+    background-position: center, right 44%;
+    background-repeat: no-repeat;
+  }
+  .nav-button {
+    @apply flex min-h-9 w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-[current=page]:bg-selected aria-[current=page]:text-selection-ink;
+  }
+  .icon-button { @apply grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground; }
+}
+
+/* Keep both directory panes usable at the minimum desktop size. */
+.file-pane { container-type: inline-size; }
+.file-row { grid-template-columns: 22px minmax(0,1fr) 72px 56px 112px; gap: 4px; padding: 0 8px; }
+.file-small { display: none; }
+@container (max-width: 375px) {
+  .file-row { grid-template-columns: 18px minmax(0,1fr) 58px 42px 42px; gap: 3px; padding: 0 6px; }
+  .file-row [role=columnheader] button { gap: 1px; }
+  .file-small { display: inline; }
+  .file-wide, .file-tools button span { display: none; }
+  .file-tools { padding: 6px 4px; gap: 2px; }
+  .file-tools [data-slot=button] { width: 28px; height: 30px; padding: 0; }
+}
+@container (max-width: 293px) {
+  .file-row { grid-template-columns: 16px minmax(0,1fr) 54px 40px 37px; gap: 2px; padding: 0 4px; }
+  .file-row [role=columnheader] button { font-size: 11px; }
+  .file-row [role=columnheader] svg { width: 9px; }
+  .file-row [role=cell] button { gap: 3px; }
+  .file-tools h3 { font-size: 12px; padding: 0 1px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+
+@media (prefers-contrast: more) {
+  :root { --border: currentColor; --muted-foreground: var(--foreground); }
+}

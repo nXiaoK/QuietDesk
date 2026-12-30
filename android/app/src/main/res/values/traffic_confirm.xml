@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="traffic_confirm_transfer">会话文件传输</string>
+    <string name="traffic_confirm_port">端口映射</string>
+    <string name="traffic_confirm_files">文件中心</string>
+    <string name="traffic_confirm_unknown">总量未知，按实际流量结算</string>
+    <string name="traffic_confirm_browse">仅浏览目录，实际传输前单独确认</string>
+    <string name="traffic_confirm_message">%1$s\n互助余额 %2$s · 平台剩余 %3$s\n预估用量 %4$s</string>
+    <string name="traffic_confirm_large">确认大流量使用</string>
+    <string name="traffic_confirm_limit">用量可能超过 %1$s</string>
+    <string name="traffic_confirm_accept">确认使用</string>
+</resources>

@@ -1,0 +1,46 @@
+.build/
+dist/
+work/
+outputs/
+.DS_Store
+.swiftpm/
+__pycache__/
+*.pyc
+.env
+.env.*
+
+# Local signing material
+*.p12
+*.pfx
+*.p8
+*.key
+*.cer
+*.crt
+*.pem
+*.mobileprovision
+*.provisionprofile
+
+# Rust build output of the Windows client
+windows/target/
+
+# Android Gradle build cache
+android/.gradle/
+android/build/
+android/app/build/
+
+# Machine-local data
+.idea/
+.vscode/
+*.jks
+*.keystore
+*.der
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.keychain-db
+*.kdbx
+*.secrets
+node_modules/

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="updater_daily">Check daily while idle. No prompts or downloads during remote sessions.</string>
+    <string name="updater_help">Tap “Check now” to get the latest signed update manifest from GitHub Releases.</string>
+    <string name="updater_title">Check for software updates</string>
+    <string name="updater_check">Check now</string>
+    <string name="updater_verifying">Connecting to GitHub and verifying the Ed25519 signature…</string>
+    <string name="updater_unknown_error">Unknown error</string>
+    <string name="updater_manual">This update uses a newer manifest format. Download it manually from GitHub Releases.</string>
+    <string name="updater_install">Download, verify and install</string>
+    <string name="updater_release_page">View GitHub release</string>
+    <string name="updater_skip">Skip this version</string>
+    <string name="updater_verified_prompt">The Ed25519 signature is valid. Open the update panel to download and install the update?</string>
+    <string name="updater_skip_prompt">Skip version</string>
+    <string name="updater_later">Later</string>
+    <string name="updater_view">View update</string>
+    <string name="updater_busy">A remote session is active or just ended. Try updating again later.</string>
+    <string name="updater_permission">Allow QuietDesk to install apps from this source, then try updating again.</string>
+    <string name="updater_downloading">Downloading the APK over HTTPS…</string>
+    <string name="updater_hash_failed">The APK failed SHA-256 verification.</string>
+    <string name="updater_deferred">Installation paused because a remote session started.</string>
+    <string name="updater_verified">SHA-256 verified. Confirm the update in the system installer.</string>
+    <string name="updater_response_too_large">The response exceeds the size limit.</string>
+    <string name="updater_invalid_size">The expected APK size is outside the allowed range.</string>
+    <string name="updater_mismatched_size">The download exceeds the size listed in the signed manifest.</string>
+    <string name="updater_insecure_url">The update URL must use HTTPS and contain no credentials.</string>
+    <string name="updater_missing_location">The redirect is missing a Location header.</string>
+    <string name="updater_redirect_limit">The update URL redirected too many times.</string>
+    <string name="updater_installed">Installed version: %1$s (Build %2$s · ABI %3$s)</string>
+    <string name="updater_check_failed">Could not check for updates: %1$s</string>
+    <string name="updater_verify_failed">Update verification failed: %1$s</string>
+    <string name="updater_latest">Version %1$s is up to date.</string>
+    <string name="updater_requires_android">This update requires Android API level %1$d or later.</string>
+    <string name="updater_skipped">Skipped version %1$s</string>
+    <string name="updater_found">QuietDesk %1$s is available</string>
+    <string name="updater_progress">Downloading APK: %1$d%%</string>
+    <string name="updater_download_failed">Could not download or verify the update: %1$s</string>
+    <string name="updater_rejected_host">Blocked an update redirect outside GitHub: %1$s</string>
+    <string name="updater_http_error">Unexpected HTTP status: %1$d</string>
+    <string name="updater_summary">Version %1$s is available (Build %2$d · %3$.2f MiB)\nSHA-256: %4$s%5$s</string>
+    <string name="updater_install_complete">QuietDesk has been updated.</string>
+    <string name="updater_install_failed">Installation was canceled or could not be completed.</string>
+    <string name="updater_install_error">Installation was canceled or could not be completed: %1$s</string>
+</resources>

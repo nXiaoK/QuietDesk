@@ -1,0 +1,395 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000010000000000000001 /* QuietDeskCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000020000000000000001 /* QuietDeskCore */; };
+		B63000000000000000000001 /* QuietDeskBroadcast.appex in Embed App Extensions */ = {
+			isa = PBXBuildFile;
+			fileRef = B63000000000000000000002;
+			settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+		};
+		B63000000000000000000003 /* QuietDeskCore in Broadcast Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = B63000000000000000000004;
+		};
+/* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		B63000000000000000000005 /* Embed App Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (B63000000000000000000001, );
+			name = "Embed App Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		A10000030000000000000001 /* QuietDeskMobile */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = QuietDeskMobile;
+			sourceTree = "<group>";
+		};
+		B63000000000000000000006 /* QuietDeskBroadcast */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = QuietDeskBroadcast;
+			sourceTree = "<group>";
+		};
+		B63000000000000000000007 /* BroadcastShared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = BroadcastShared;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A10000040000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000010000000000000001 /* QuietDeskCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B63000000000000000000008 /* Broadcast Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (B63000000000000000000003, );
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A10000050000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A10000030000000000000001 /* QuietDeskMobile */,
+				B63000000000000000000006 /* QuietDeskBroadcast */,
+				B63000000000000000000007 /* BroadcastShared */,
+				A10000060000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000060000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000070000000000000001 /* QuietDeskMobile.app */,
+				B63000000000000000000002 /* QuietDeskBroadcast.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A10000080000000000000001 /* QuietDeskMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000090000000000000001 /* Build configuration list for PBXNativeTarget "QuietDeskMobile" */;
+			buildPhases = (
+				A100000A0000000000000001 /* Sources */,
+				A10000040000000000000001 /* Frameworks */,
+				A100000B0000000000000001 /* Resources */,
+				B63000000000000000000005 /* Embed App Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				B63000000000000000000009 /* QuietDeskBroadcast */,
+			);
+			fileSystemSynchronizedGroups = (
+				A10000030000000000000001 /* QuietDeskMobile */,
+				B63000000000000000000007 /* BroadcastShared */,
+			);
+			name = QuietDeskMobile;
+			packageProductDependencies = (
+				A10000020000000000000001 /* QuietDeskCore */,
+			);
+			productName = QuietDeskMobile;
+			productReference = A10000070000000000000001 /* QuietDeskMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+		B6300000000000000000000A /* QuietDeskBroadcast */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = B6300000000000000000000B;
+			buildPhases = (
+				B6300000000000000000000C /* Broadcast Sources */,
+				B63000000000000000000008 /* Broadcast Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (
+				B63000000000000000000006 /* QuietDeskBroadcast */,
+				B63000000000000000000007 /* BroadcastShared */,
+			);
+			name = QuietDeskBroadcast;
+			packageProductDependencies = (B63000000000000000000004, );
+			productName = QuietDeskBroadcast;
+			productReference = B63000000000000000000002;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXTargetDependency section */
+		B63000000000000000000009 /* QuietDeskBroadcast */ = {
+			isa = PBXTargetDependency;
+			target = B6300000000000000000000A;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin PBXProject section */
+		A100000C0000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = A100000D0000000000000001 /* Build configuration list for PBXProject "QuietDeskMobile" */;
+			developmentRegion = zh-Hans;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				en,
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = A10000050000000000000001;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A100000E0000000000000001 /* XCLocalSwiftPackageReference ".." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A10000060000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000080000000000000001 /* QuietDeskMobile */,
+				B6300000000000000000000A /* QuietDeskBroadcast */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A100000B0000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A100000A0000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B6300000000000000000000C /* Broadcast Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A10000100000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				QUIETDESK_MOBILE_BUNDLE_ID = local.quietdesk.mobile;
+				SDKROOT = iphoneos;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000110000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				QUIETDESK_MOBILE_BUNDLE_ID = local.quietdesk.mobile;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A10000120000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(QUIETDESK_BROADCAST_ENTITLEMENTS)";
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 25;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.7.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(QUIETDESK_MOBILE_BUNDLE_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/QuietDeskAccountHelper";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A10000130000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+			ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "$(QUIETDESK_BROADCAST_ENTITLEMENTS)";
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 25;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.7.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(QUIETDESK_MOBILE_BUNDLE_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/QuietDeskAccountHelper";
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		B6300000000000000000000D /* Debug Broadcast */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(QUIETDESK_BROADCAST_ENTITLEMENTS)";
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 25;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BroadcastExtension-Info.plist;
+				MARKETING_VERSION = 0.7.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(QUIETDESK_MOBILE_BUNDLE_ID).broadcast";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		B6300000000000000000000E /* Release Broadcast */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = "$(QUIETDESK_BROADCAST_ENTITLEMENTS)";
+				CODE_SIGNING_ALLOWED = NO;
+				CODE_SIGNING_REQUIRED = NO;
+				CODE_SIGN_IDENTITY = "";
+				CURRENT_PROJECT_VERSION = 25;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = BroadcastExtension-Info.plist;
+				MARKETING_VERSION = 0.7.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(QUIETDESK_MOBILE_BUNDLE_ID).broadcast";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A10000090000000000000001 /* Build configuration list for PBXNativeTarget "QuietDeskMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000120000000000000001 /* Debug */,
+				A10000130000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A100000D0000000000000001 /* Build configuration list for PBXProject "QuietDeskMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000100000000000000001 /* Debug */,
+				A10000110000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		B6300000000000000000000B /* Broadcast configurations */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (B6300000000000000000000D, B6300000000000000000000E, );
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A100000E0000000000000001 /* XCLocalSwiftPackageReference ".." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A10000020000000000000001 /* QuietDeskCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A100000E0000000000000001 /* XCLocalSwiftPackageReference ".." */;
+			productName = QuietDeskCore;
+		};
+		B63000000000000000000004 /* Broadcast QuietDeskCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A100000E0000000000000001;
+			productName = QuietDeskCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+
+/* Begin PBXFileReference section */
+		A10000070000000000000001 /* QuietDeskMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuietDeskMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B63000000000000000000002 /* QuietDeskBroadcast.appex */ = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.app-extension";
+			includeInIndex = 0;
+			path = QuietDeskBroadcast.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+/* End PBXFileReference section */
+
+	};
+	rootObject = A100000C0000000000000001 /* Project object */;
+}

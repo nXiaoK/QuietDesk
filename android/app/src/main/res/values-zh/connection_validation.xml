@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wol_mac_required">请填写网卡物理 MAC 地址</string>
+    <string name="wol_mac_length">MAC 地址应为 12 位十六进制字符（如 AA:BB:CC:DD:EE:FF）</string>
+    <string name="wol_mac_invalid">MAC 地址包含无效的十六进制字符</string>
+    <string name="wol_mac_unicast">MAC 地址需为有效的单播物理网卡地址</string>
+    <string name="wol_broadcast_failed">无法发送局域网唤醒广播包</string>
+    <string name="record_address_invalid">请填写有效的地址与端口（1–65535）</string>
+    <string name="record_relay_required">请选择或填写自建中继节点地址</string>
+    <string name="record_uuid_required">请填写目标设备在中继上的 36 位 UUID</string>
+    <string name="record_relay_device">中继设备 %1$s</string>
+    <string name="record_relay_only">仅中继 · %1$s</string>
+    <string name="record_relay_automatic">%1$s · 自动中继</string>
+    <string name="record_relay_forced">%1$s · 强制中继</string>
+    <string name="record_relay_account">%1$s · 来自账号</string>
+    <string name="credentials_pairing_length">配对码应为完整的 64 位十六进制字符</string>
+    <string name="credentials_iv_invalid">系统安全存储初始化向量长度异常</string>
+    <string name="credentials_lock_save">无法保存锁屏密码</string>
+    <string name="credentials_invalid">被控端返回的连接凭据无效</string>
+    <string name="credentials_approved_save">无法保存已获准设备的凭据</string>
+    <string name="credentials_relay_length">中继接入密钥必须为 64 位十六进制字符（256-bit）</string>
+    <string name="credentials_trusted_save">无法保存受信任设备的凭据</string>
+    <string name="credentials_account_save">无法保存账号存储密钥</string>
+</resources>

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dialogs_language_zh">简体中文</string>
+    <string name="dialogs_language_en">English</string>
+    <string name="dialogs_qr">二维码</string>
+    <string name="dialogs_pair_missing">未找到安全配对码，请编辑设备重新填入，或扫码导入</string>
+    <string name="dialogs_sign_in">请先登录 QuietDesk 账号</string>
+    <string name="dialogs_id_required">请通过设备 ID 连接入口输入验证码</string>
+    <string name="dialogs_peer_update">对端需升级，可改用配对码连接。</string>
+    <string name="dialogs_code_hint">验证码或固定密码</string>
+    <string name="dialogs_code">验证码</string>
+    <string name="dialogs_save_device">保存为设备记录</string>
+    <string name="dialogs_invalid_id">请输入 9 位设备 ID</string>
+    <string name="dialogs_missing_code">请输入对方提供的验证码</string>
+    <string name="dialogs_save_error">无法保存设备记录</string>
+    <string name="dialogs_wake_sent">已向 %1$s 发送唤醒魔术包</string>
+    <string name="dialogs_list_separator">、</string>
+    <string name="dialogs_wake_failed">唤醒发送失败：%1$s</string>
+    <string name="dialogs_imported">已填入%1$s中的连接信息</string>
+    <string name="dialogs_direct">仅直连</string>
+    <string name="dialogs_auto">自动（直连优先）</string>
+    <string name="dialogs_relay">仅中继</string>
+    <string name="dialogs_strategy">连接策略</string>
+    <string name="dialogs_endpoint">tls://IP 或域名:端口</string>
+    <string name="dialogs_address">自建中继地址</string>
+    <string name="dialogs_saved_relays">从已保存的节点选择</string>
+    <string name="dialogs_choose_relay">选择中继节点</string>
+    <string name="dialogs_uuid_hint">36 位设备 ID</string>
+    <string name="dialogs_uuid">远端设备 UUID</string>
+    <string name="dialogs_tcp">仅使用 TCP</string>
+    <string name="dialogs_wake_address">局域网唤醒地址（选填）</string>
+    <string name="dialogs_invalid_port">端口号格式无效</string>
+</resources>

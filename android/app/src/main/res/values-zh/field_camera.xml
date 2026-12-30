@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="field_camera_lost">相机访问已关闭或画面中断，共享已停止</string>
+    <string name="field_camera_intro">输入或扫描技术员提供的协助码，或生成新的邀请。</string>
+    <string name="field_camera_code">协助码</string>
+    <string name="field_camera_use">使用协助码</string>
+    <string name="field_camera_scan">扫描协助码</string>
+    <string name="field_camera_create">生成协助码</string>
+    <string name="field_camera_lens">后置镜头</string>
+    <string name="field_camera_lens_number">后置镜头 %1$d</string>
+    <string name="field_camera_missing">设备没有可用的后置摄像头。</string>
+    <string name="field_camera_approve">同意并开始共享后置摄像头</string>
+    <string name="field_camera_deny">拒绝邀请</string>
+    <string name="field_camera_preview">共享画面</string>
+    <string name="field_camera_freeze">冻结画面</string>
+    <string name="field_camera_talking">正在说话</string>
+    <string name="field_camera_focus">音频设备或焦点已变化，可重新开启语音。</string>
+    <string name="field_camera_voice_on">开启双向语音</string>
+    <string name="field_camera_audio_unavailable">音频暂不可用，可继续摄像协助。</string>
+    <string name="field_camera_stopped">摄像协助已停止</string>
+    <string name="field_camera_invalid">请输入有效的 16 位协助码。</string>
+    <string name="field_camera_login">请登录已启用临时协助的账号服务器。</string>
+    <string name="field_camera_contact">正在联系协助服务…</string>
+    <string name="field_camera_stop">停止</string>
+    <string name="field_camera_mic_granted">麦克风已授权，请重新按住说话。</string>
+    <string name="field_camera_mic_denied">麦克风未获准，可继续摄像协助。</string>
+    <string name="field_camera_denied">应用的相机权限未获准，共享未启动</string>
+    <string name="field_camera_changed">技术员已更换，请重新发起邀请</string>
+    <string name="field_camera_ended">摄像协助连接已结束</string>
+    <string name="field_camera_connecting">正在连接技术员…</string>
+    <string name="field_camera_declining">正在拒绝邀请…</string>
+    <string name="field_camera_retry_voice">语音暂不可用，请重新按住说话。</string>
+    <string name="field_camera_voice_off">关闭双向语音</string>
+    <string name="field_camera_waiting">等待技术员领取邀请</string>
+    <string name="field_camera_invitation">发给技术员的协助码\n%1$s</string>
+    <string name="field_camera_identity">请核对技术员身份\n%1$s</string>
+    <string name="field_camera_encrypting">正在建立加密连接…</string>
+    <string name="field_camera_starting">正在启动后置摄像头…</string>
+    <string name="field_camera_invalid_response">摄像协助响应无效</string>
+    <string name="field_camera_mic_revoked">麦克风权限已撤回，可继续摄像协助。</string>
+    <string name="field_camera_live">后置摄像头正在共享</string>
+    <string name="field_camera_next_frame">正在等待新的后置摄像头画面…</string>
+    <string name="field_camera_frozen">画面已冻结，技术员可以在画面上标记</string>
+    <string name="field_camera_resume">恢复实时画面</string>
+    <string name="field_camera_left">已离开现场摄像页面。重新共享须发起邀请并再次同意。</string>
+    <string name="field_camera_marks">冻结画面，%1$d 个标记</string>
+</resources>

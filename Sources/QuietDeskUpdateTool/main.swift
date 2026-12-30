@@ -792,7 +792,7 @@ private func checkKey(_ options: [String: String]) -> Int32 {
         struct Configuration: Decodable { let publicKeys: [UpdatePublicKey] }
         let url = URL(fileURLWithPath: try required("--config", in: options))
         let config = try JSONDecoder().decode(Configuration.self, from: Data(contentsOf: url))
-        guard !config.publicKeys.isEmpty else { print("缺失"); return 0 }
+        guard !config.publicKeys.isEmpty else { print("缺失"); return 1 }
         guard let value = ProcessInfo.processInfo.environment["QUIETDESK_UPDATE_SIGNING_KEY"], !value.isEmpty else { print("缺失"); return 1 }
         _ = try matchedKey(signingKey(), in: config.publicKeys)
         print("匹配")

@@ -196,7 +196,8 @@ def check(tool, work):
             raise AssertionError("Generated a private key inside the repository")
         config = fixture / "feed.json"
         config.write_text(json.dumps({"publicKeys": []}))
-        run("check-key", "--config", config)
+        run("check-key", "--config", config, succeeds=False)
+        run("check-key", "--config", config, secret=known_secrets[0], succeeds=False)
         config.write_text(json.dumps({"publicKeys": [public_keys[0]]}))
         run("check-key", "--config", config, succeeds=False)
         run("check-key", "--config", config, secret=known_secrets[1], succeeds=False)

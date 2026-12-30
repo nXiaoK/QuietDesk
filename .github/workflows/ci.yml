@@ -27,7 +27,8 @@ jobs:
     needs: select-macos
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-cross || 'macos-26' }}
-    timeout-minutes: 35
+    # Cold hosted builds compile both Windows architectures after Clippy and interop.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -192,7 +193,8 @@ jobs:
     needs: select-macos
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check || 'macos-26' }}
-    timeout-minutes: 35
+    # The full native suite runs before the iOS simulator and Universal builds.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

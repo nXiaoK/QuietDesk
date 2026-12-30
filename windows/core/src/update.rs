@@ -303,13 +303,9 @@ fn validate_archive(archive: &UpdateArchive, app_id: &str, allow_loopback: bool,
     Ok(())
 }
 
-pub fn verify_manifest(
-    data: &[u8],
-    public_keys: &[UpdatePublicKey],
-    expected_app_id: &str,
-    allow_loopback_for_testing: bool,
-    repository: &str,
-) -> Result<VerificationResult, UpdateError> {
+pub mod rollout;
+
+fn verified_payload(data: &[u8], public_keys: &[UpdatePublicKey], prefix: &[u8]) -> Result<Vec<u8>, UpdateError> {
     if data.len() > MAX_ENVELOPE_BYTES {
         return Err(UpdateError::EnvelopeTooLarge);
     }
@@ -338,15 +334,25 @@ pub fn verify_manifest(
         return Err(UpdateError::InvalidSignature);
     }
     let public_key = PKey::public_key_from_raw_bytes(&key_bytes, Id::ED25519).map_err(|_| UpdateError::InvalidSignature)?;
-    let mut signed_message = Vec::with_capacity(WINDOWS_SIGNING_PREFIX.len() + payload.len());
-    signed_message.extend_from_slice(WINDOWS_SIGNING_PREFIX);
+    let mut signed_message = Vec::with_capacity(prefix.len() + payload.len());
+    signed_message.extend_from_slice(prefix);
     signed_message.extend_from_slice(&payload);
     let mut verifier = Verifier::new_without_digest(&public_key).map_err(|_| UpdateError::InvalidSignature)?;
     let verified = verifier.verify_oneshot(&signature, &signed_message).map_err(|_| UpdateError::InvalidSignature)?;
     if !verified {
         return Err(UpdateError::InvalidSignature);
     }
+    Ok(payload)
+}
 
+pub fn verify_manifest(
+    data: &[u8],
+    public_keys: &[UpdatePublicKey],
+    expected_app_id: &str,
+    allow_loopback_for_testing: bool,
+    repository: &str,
+) -> Result<VerificationResult, UpdateError> {
+    let payload = verified_payload(data, public_keys, WINDOWS_SIGNING_PREFIX)?;
     #[derive(Deserialize)]
     struct Header {
         schema: i64,
@@ -451,43 +457,7 @@ pub fn verify_android_manifest(
     allow_loopback_for_testing: bool,
     repository: &str,
 ) -> Result<AndroidVerificationResult, UpdateError> {
-    if data.len() > MAX_ENVELOPE_BYTES {
-        return Err(UpdateError::EnvelopeTooLarge);
-    }
-    let mut seen_ids = HashSet::new();
-    for item in public_keys {
-        if item.id.is_empty()
-            || item.id.len() > 64
-            || !item.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-            || !seen_ids.insert(item.id.as_str())
-        {
-            return Err(UpdateError::UnknownKey);
-        }
-    }
-    let envelope: SignedUpdateEnvelope = serde_json::from_slice(data).map_err(|_| UpdateError::MalformedEnvelope)?;
-    if envelope.format != 1 {
-        return Err(UpdateError::UnsupportedFormat);
-    }
-    let matching: Vec<&UpdatePublicKey> = public_keys.iter().filter(|k| k.id == envelope.key_id).collect();
-    let Some(configured_key) = (matching.len() == 1).then(|| matching[0]) else {
-        return Err(UpdateError::UnknownKey);
-    };
-    let key_bytes = decode_base64_strict(&configured_key.key).ok_or(UpdateError::InvalidSignature)?;
-    let payload = decode_base64_strict(&envelope.payload).ok_or(UpdateError::InvalidSignature)?;
-    let signature = decode_base64_strict(&envelope.signature).ok_or(UpdateError::InvalidSignature)?;
-    if key_bytes.len() != 32 || signature.len() != 64 {
-        return Err(UpdateError::InvalidSignature);
-    }
-    let public_key = PKey::public_key_from_raw_bytes(&key_bytes, Id::ED25519).map_err(|_| UpdateError::InvalidSignature)?;
-    let mut signed_message = Vec::with_capacity(ANDROID_SIGNING_PREFIX.len() + payload.len());
-    signed_message.extend_from_slice(ANDROID_SIGNING_PREFIX);
-    signed_message.extend_from_slice(&payload);
-    let mut verifier = Verifier::new_without_digest(&public_key).map_err(|_| UpdateError::InvalidSignature)?;
-    let verified = verifier.verify_oneshot(&signature, &signed_message).map_err(|_| UpdateError::InvalidSignature)?;
-    if !verified {
-        return Err(UpdateError::InvalidSignature);
-    }
-
+    let payload = verified_payload(data, public_keys, ANDROID_SIGNING_PREFIX)?;
     #[derive(Deserialize)]
     struct Header {
         schema: i64,
@@ -1593,5 +1563,109 @@ mod tests {
         assert!(verify_apk_file(&tmp, apk_bytes.len() as u64, &apk_sha).is_ok());
         assert!(verify_apk_file(&tmp, (apk_bytes.len() + 1) as u64, &apk_sha).is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn rollout_exercises_stable_groups_pause_recovery_and_monotone_cache() {
+        use rollout::{Channel::Stable, Platform::Windows, Policy, bucket, resolve};
+        let (key, public) = generate_keypair("fixture");
+        let keys = &[public];
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut doc = serde_json::json!({
+            "schema":1,"platform":"windows","channel":"stable","sequence":1,"issuedAt":100,"expiresAt":200,
+            "paused":false,"blocked":[],"percent":5,
+            "candidate":{"version":"0.8.7","build":275,"manifestSHA256":"a".repeat(64)},
+            "fallback":{"version":"0.8.6","build":274,"manifestSHA256":"b".repeat(64)}
+        });
+        let sign = |data: &serde_json::Value| sign_bytes(&key, b"QuietDesk-rollout-policy-v1\n", &serde_json::to_vec(data).unwrap(), "fixture");
+        let read = |data: &[u8]| Policy::verify(data, keys, Windows, Stable);
+        let cache = |fresh: Option<&[u8]>, now| resolve(&dir, keys, Windows, Stable, now, fresh);
+        let base = sign(&doc);
+        assert!(cache(None, 101).is_err());
+        assert!(Policy::verify(&base, keys, Windows, rollout::Channel::Beta).is_err());
+        assert!(Policy::verify(&base, keys, rollout::Platform::Linux, Stable).is_err());
+        assert_eq!([bucket(&[6; 32]), bucket(&[31; 32]), bucket(&[0; 32])], [0, 5, 50]);
+        for (percent, builds) in [(5, [275, 274, 274]), (25, [275, 275, 274]), (100, [275, 275, 275])] {
+            doc["percent"] = percent.into();
+            doc["sequence"] = percent.into();
+            let policy = cache(Some(&sign(&doc)), 101).unwrap().0;
+            let chosen = [6, 31, 0].map(|b| policy.select(101, &[b; 32], "0.8.5", 273).unwrap().unwrap().build);
+            assert_eq!(chosen, builds);
+        }
+        let (_, seed) = cache(None, 101).unwrap();
+        doc["paused"] = true.into();
+        assert!(!cache(Some(&sign(&doc)), 101).unwrap().0.paused); // same sequence, conflicting payload
+        doc["sequence"] = 101.into();
+        assert!(cache(Some(&sign(&doc)), 101).unwrap().0.select(101, &seed, "0.8.5", 273).unwrap().is_none());
+        for data in [Some(base.as_slice()), Some(b"invalid".as_slice()), None] {
+            let (paused, original_seed) = cache(data, 199).unwrap();
+            assert!(paused.paused);
+            assert_eq!(original_seed, seed);
+        }
+        assert!(cache(Some(&base), 200).is_err());
+        assert!(cache(Some(&base), 99).is_err());
+        doc["paused"] = false.into();
+        doc["sequence"] = 102.into();
+        doc["expiresAt"] = 300.into();
+        doc["blocked"] = serde_json::json!(["0.8.7"]);
+        let recovered = cache(Some(&sign(&doc)), 201).unwrap().0;
+        assert_eq!(recovered.select(201, &seed, "0.8.5", 273).unwrap().unwrap().build, 274);
+        assert!(recovered.select(201, &seed, "0.8.6", 273).unwrap().is_none());
+        assert!(recovered.select(201, &seed, "0.8.5", 274).unwrap().is_none());
+        doc["blocked"] = serde_json::json!(["0.8.7", "0.8.6"]);
+        assert!(read(&sign(&doc)).unwrap().select(201, &seed, "0.8.5", 273).unwrap().is_none());
+        for (field, bad) in [
+            ("percent", 101.into()),
+            ("sequence", 0.into()),
+            ("sequence", 9_007_199_254_740_992_u64.into()),
+            ("expiresAt", 2_678_501.into()),
+            ("blocked", serde_json::json!(["2147483648.1.2"])),
+            ("fallback", doc["candidate"].clone()),
+        ] {
+            let mut bad_doc = doc.clone();
+            bad_doc[field] = bad;
+            assert!(read(&sign(&bad_doc)).is_err());
+        }
+        doc["channel"] = "beta".into();
+        doc["sequence"] = 1.into();
+        assert_eq!(resolve(&dir, keys, Windows, rollout::Channel::Beta, 201, Some(&sign(&doc))).unwrap().0.sequence, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rollout_binds_manifest_hash_signature_build_and_all_package_urls() {
+        let (key, public) = generate_keypair("fixture");
+        let keys = &[public];
+        let sign = |data: &serde_json::Value, prefix: &[u8]| sign_bytes(&key, prefix, &serde_json::to_vec(data).unwrap(), "fixture");
+        let mut windows = serde_json::to_value(sample_manifest()).unwrap();
+        let data = sign(&windows, WINDOWS_SIGNING_PREFIX);
+        let mut target = rollout::Target { version: "0.8.0".into(), build: windows["build"].as_u64().unwrap(), manifest_sha256: sha256_hex(&data) };
+        assert!(target.verify_windows(&data, keys).is_ok());
+        target.build += 1;
+        assert!(target.verify_windows(&data, keys).is_err());
+        target.build -= 1;
+        windows["packages"]["arm64"]["portable"]["url"] = "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.1/wrong.zip".into();
+        let changed = sign(&windows, WINDOWS_SIGNING_PREFIX);
+        assert!(target.verify_windows(&changed, keys).is_err());
+        target.manifest_sha256 = sha256_hex(&changed);
+        assert!(target.verify_windows(&changed, keys).is_err());
+
+        let package = |arch: &str| {
+            serde_json::json!({"size":123,"sha256":"a".repeat(64),
+            "url":format!("https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/quietdesk-client_0.8.0-{}_{arch}.deb",target.build)})
+        };
+        let mut linux = serde_json::json!({"schema":1,"version":"0.8.0","build":target.build,
+             "packages":{"amd64":package("amd64"),"arm64":package("arm64")}});
+        let signed = |data: &serde_json::Value| sign(data, b"QuietDesk-linux-update-v1\n");
+        let data = signed(&linux);
+        target.manifest_sha256 = sha256_hex(&data);
+        assert!(target.verify_linux(&data, keys, "arm64").unwrap().url.ends_with("_arm64.deb"));
+        let wrong = sign(&linux, WINDOWS_SIGNING_PREFIX);
+        target.manifest_sha256 = sha256_hex(&wrong);
+        assert!(target.verify_linux(&wrong, keys, "amd64").is_err());
+        linux["packages"]["arm64"]["url"] = "https://other.invalid/test.deb".into();
+        let bad = signed(&linux);
+        target.manifest_sha256 = sha256_hex(&bad);
+        assert!(target.verify_linux(&bad, keys, "amd64").is_err());
     }
 }

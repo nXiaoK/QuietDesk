@@ -235,7 +235,7 @@ impl Panels {
                 RelayStep::Save => self.relays.commit(main, current.enabled, false)?,
                 RelayStep::RenewId if !current.changed => self.relays.commit(main, current.enabled, true)?,
                 _ => {
-                    if modify(&mut self.relays.draft, &mut self.relays.editor, q.action, q.id.as_deref(), true)? {
+                    if modify(&mut self.relays.draft, &mut self.relays.editor, q.action, q.id.as_deref(), true, english())? {
                         self.relays.changed = true;
                         self.relays.samples.clear();
                     }

@@ -259,7 +259,8 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
             &mut config.editor,
             RelayStep::Add,
             None,
-            false
+            false,
+            true
         )
         .is_ok()
     );
@@ -293,7 +294,8 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
             &mut config.editor,
             RelayStep::Remove,
             Some(&page.nodes[1].id),
-            false
+            false,
+            true
         )
         .is_err()
     );
@@ -303,7 +305,8 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
             &mut config.editor,
             RelayStep::Toggle,
             Some(local),
-            false
+            false,
+            true
         )
         .is_ok()
     );
@@ -322,7 +325,8 @@ fn signed_in_local_edits_persist_without_modifying_account_routes() {
             &mut config.editor,
             RelayStep::Remove,
             Some(local),
-            false
+            false,
+            true
         )
         .is_ok()
     );

@@ -659,6 +659,7 @@ impl Desk {
                             q.action,
                             q.id.as_deref(),
                             false,
+                            en,
                         )? {
                             self.relays.changed = true;
                             self.relays.samples.clear();

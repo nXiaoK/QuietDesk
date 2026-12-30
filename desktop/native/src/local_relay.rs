@@ -353,9 +353,7 @@ pub fn edit(
             if let Some(saved) = draft.iter_mut().find(|n| n.id == node.id) {
                 *saved = node
             } else {
-                if draft.len() >= 8 {
-                    return Err("busy".into());
-                }
+                check_capacity(draft, en)?;
                 draft.push(node)
             }
             *open = None;
@@ -391,6 +389,17 @@ pub fn edit(
     Ok(false)
 }
 
+fn check_capacity(draft: &[Node], en: bool) -> Ui {
+    if draft.len() >= 8 {
+        return Err(Failure::reason(if en {
+            "You can save up to 8 local relays. Remove one before adding another."
+        } else {
+            "最多可保存 8 个本机中继，请先移除一个再添加。"
+        }));
+    }
+    Ok(())
+}
+
 /// A row key in the settings page is never an account node identifier.
 pub fn modify(
     draft: &mut Vec<Node>,
@@ -398,11 +407,13 @@ pub fn modify(
     action: RelayStep,
     id: Option<&str>,
     manual_pin: bool,
+    en: bool,
 ) -> Ui<bool> {
     if editor.is_some() {
         return Err("busy".into());
     }
-    if action == RelayStep::Add && id.is_none() && draft.len() < 8 {
+    if action == RelayStep::Add && id.is_none() {
+        check_capacity(draft, en)?;
         *editor = Some(Editor::new(None, manual_pin));
         return Ok(false);
     }
@@ -428,6 +439,45 @@ pub fn modify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_list_explains_the_limit_and_still_allows_edits() {
+        let mut draft: Vec<Node> = (0..8)
+            .map(|index| {
+                Node::parse(
+                    index.to_string(),
+                    "Relay".into(),
+                    &format!("relay{index}.invalid"),
+                    &"ab".repeat(32),
+                    None,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut open = None;
+        for en in [false, true] {
+            let error = modify(&mut draft, &mut open, RelayStep::Add, None, true, en).unwrap_err();
+            assert_eq!(error.code, "failed");
+            assert!(error.message.unwrap().contains(if en {
+                "8 local relays"
+            } else {
+                "8 个本机中继"
+            }));
+            assert!(open.is_none());
+        }
+        assert!(
+            modify(
+                &mut draft,
+                &mut open,
+                RelayStep::Edit,
+                Some("local:0"),
+                true,
+                false
+            )
+            .is_ok()
+        );
+        assert!(open.is_some());
+    }
+
     #[test]
     fn restored_endpoint_cannot_bypass_duplicate_check() {
         let access = "11".repeat(32);
@@ -461,7 +511,7 @@ mod tests {
         let mut open = None;
         let modify =
             |draft: &mut Vec<Node>, open: &mut Option<Editor>, action, id: Option<&str>| {
-                super::modify(draft, open, action, id, true)
+                super::modify(draft, open, action, id, true, true)
             };
         let edit = |open: &mut Option<Editor>, draft: &mut Vec<Node>, op| {
             super::edit(open, draft, op, true, |_, _, _| unreachable!())

@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       increment:
-        description: Version increment (auto uses the initial version, then increments patch)
+        description: Increment above the published and reserved version floor
         type: choice
         options: [auto, patch, minor, major]
         default: auto
       targets:
-        description: Platforms to build (all = full release, auto = detect changes since last release tag)
+        description: Select a platform or auto to compare each target with its own latest stable package
         type: choice
         options: [all, auto, macos, windows, ios, android, linux, relay]
         default: all
@@ -432,6 +432,7 @@ jobs:
           QUIETDESK_ANDROID_KEY_ALIAS: ${{ vars.QUIETDESK_ANDROID_KEY_ALIAS || 'quietdesk' }}
           QUIETDESK_ANDROID_SIGNING_CERT_SHA256: ${{ vars.QUIETDESK_ANDROID_SIGNING_CERT_SHA256 }}
         run: |
+          test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"
           if [[ -z "$QUIETDESK_ANDROID_KEYSTORE_BASE64" || -z "$QUIETDESK_ANDROID_KEYSTORE_PASS" ]]; then
             echo '::error::Set the QuietDesk Android release keystore and password in Actions Secrets.'
             exit 1
@@ -510,10 +511,14 @@ jobs:
         run: ./scripts/import-ci-cert.sh
       - name: Build Universal application
         env:
+          QUIETDESK_REQUIRE_CERT: '1'
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 }}
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
           QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
         run: |
+          test -n "$QUIETDESK_SIGNING_LEAF_SHA1"
           ./build-app.sh
+          codesign --verify --deep --strict --all-architectures dist/QuietDesk.app
           xcrun vtool -show-build dist/QuietDesk.app/Contents/MacOS/QuietDesk
       - name: Package DMG, ZIP and source
         run: python3 scripts/package-app.py
@@ -974,9 +979,12 @@ jobs:
               gh release download "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$feed" --dir dist --clobber
             fi
           fi
-          if [[ -f "dist/$feed" ]]; then
-            go -C relay run ../scripts/relay-release/main.go verify "$GITHUB_WORKSPACE/dist/$feed" > dist/QuietDesk-relay-version.txt
+          go -C relay run ../scripts/relay-release/main.go verify "$GITHUB_WORKSPACE/dist/$feed" > dist/QuietDesk-relay-version.txt
+          expected="v$RELAY_VERSION"
+          if [[ "$BUILD_RELAY" != true ]]; then
+            expected="$(python3 scripts/release-changes.py stable-package --releases-json "$RUNNER_TEMP/quietdesk-releases.json" --platform relay)"
           fi
+          test "v$(cat dist/QuietDesk-relay-version.txt)" = "$expected"
       - name: Verify and seal the candidate draft
         if: steps.draft.outputs.skip != 'true'
         env:

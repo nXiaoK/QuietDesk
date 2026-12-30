@@ -50,7 +50,9 @@ class CandidateTests(unittest.TestCase):
         release = (workflows / "release.yml").read_text()
         for item in ("workflow_dispatch:", "fetch-depth: 0", "--draft --prerelease", "--stable-tag",
                      "scripts/check-public-archive.py", "scripts/candidate.py seal", "validate-carried-manifest",
-                     "prepare-macos-delta.py", "verify-windows", "verify-ios", "verify-android", "check-key"):
+                     "prepare-macos-delta.py", "verify-windows", "verify-ios", "verify-android", "check-key",
+                     "QUIETDESK_REQUIRE_CERT: '1'", 'test -n "$QUIETDESK_SIGNING_LEAF_SHA1"',
+                     'test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"', "--platform relay"):
             self.assertIn(item, release)
         for forbidden in ("\n  push:", "--latest", "--draft=false", "--cleanup-tag",
                           "packages: write", "NOTARY_KEY", "DEVELOPER_ID", "release delete"):

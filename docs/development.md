@@ -158,3 +158,5 @@ python3 scripts/check-update-tool.py \
 仅在 main 显式启动 [Build verified public candidate](../.github/workflows/release.yml)。首次选 all，以后 auto 按各端上次稳定附件对应提交选端。版本基值保留 0.8.0 和 25，分配下限为 0.8.4 和 272。包含草稿和预发布的全部三段数字标签占号。失败后仅原运行可重用其尚未公开的标签，保留标签供追溯。正式构建沿用已有签名，macOS 保持 Universal，自签名身份与更新验签公钥独立。
 
 候选仅生成预发布草稿。核对运行摘要中的 QuietDesk-candidate.json 摘要、源码、安装包、更新清单和中继离线镜像。沿用清单指向原稳定附件，不复制旧包。完整历史和手工归档的公开边界检查需要非浅克隆的干净检出。中继构建只使用 relay 目录，离线镜像逐架构加载并核对二进制版本。评审前不得把草稿直接转为 latest。
+
+候选构建需提供既有 macOS 签名身份及匹配的 QUIETDESK_SIGNING_LEAF_SHA1、Android 签名密钥及 QUIETDESK_ANDROID_SIGNING_CERT_SHA256 和更新私钥。缺失时停止候选构建。日常 CI 仅使用临时身份。通过受保护的 public-release 环境人工确认版本标签和构建摘要后，[手动预发布](../.github/workflows/promote.yml) 会重新核对原始附件、标签提交和稳定基线。镜像仅以验签清单引用的双架构离线附件交付，不在此流程写入容器仓库。

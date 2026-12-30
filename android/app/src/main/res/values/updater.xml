@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="updater_daily">空闲时每日自动检查新版（远控进行中绝不弹窗或下载）</string>
-    <string name="updater_help">点击「立即检查」获取 GitHub Releases 最新签名更新清单。</string>
+    <string name="updater_help">默认使用稳定版。加入测试后可提前收到预发布版本，退出后不会自动降级。</string>
     <string name="updater_title">检查软件更新</string>
     <string name="updater_check">立即检查</string>
-    <string name="updater_verifying">正在连接 GitHub 并校验 Ed25519 签名清单…</string>
+    <string name="updater_verifying">正在验证签名策略和更新清单…</string>
     <string name="updater_unknown_error">未知错误</string>
     <string name="updater_manual">发现新版格式清单，请前往 GitHub 发布页手动下载升级</string>
     <string name="updater_install">下载校验并安装更新</string>
@@ -41,4 +41,9 @@
     <string name="updater_install_complete">QuietDesk 更新安装完成</string>
     <string name="updater_install_failed">取消或无法完成更新安装</string>
     <string name="updater_install_error">取消或无法完成更新安装：%1$s</string>
+    <string name="updater_beta">加入测试版渠道</string>
+    <string name="updater_no_offer">当前渠道暂未向此设备提供新版本。</string>
+    <string name="updater_paused">此渠道已暂停更新，请稍后再试。</string>
+    <string name="updater_policy_unavailable">没有有效的签名更新策略。请稍后重试。</string>
+    <string name="updater_policy_changed">更新资格或安装包已变化。请重新检查。</string>
 </resources>

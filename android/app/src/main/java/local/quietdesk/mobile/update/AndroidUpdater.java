@@ -52,8 +52,6 @@ public final class AndroidUpdater {
     private static final String KEY_LAST_FAIL_MS = "last_fail_epoch_ms";
     private static final String KEY_SKIPPED_VERSION = "skipped_version";
 
-    private static final String FEED_URL =
-            "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-android-update.json";
     private static final int MAX_ENVELOPE_BYTES = 64 * 1024;
     private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
     private static final long DAILY_MS = 24L * 60L * 60L * 1000L;
@@ -108,6 +106,11 @@ public final class AndroidUpdater {
         autoCheck.setOnCheckedChangeListener((b, on) -> prefs.edit().putBoolean(KEY_AUTO_CHECK, on).apply());
         root.addView(autoCheck);
 
+        CheckBox beta = new CheckBox(activity);
+        beta.setText(activity.getString(R.string.updater_beta));
+        beta.setChecked(prefs.getBoolean(AndroidRollout.BETA, false));
+        root.addView(beta);
+
         TextView statusView = new TextView(activity);
         statusView.setText(activity.getString(R.string.updater_help));
         statusView.setTextColor(Color.parseColor("#5B6B82"));
@@ -117,6 +120,18 @@ public final class AndroidUpdater {
         LinearLayout actionBox = new LinearLayout(activity);
         actionBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(actionBox);
+
+        int[] generation = {0};
+        beta.setOnCheckedChangeListener((b, on) -> {
+            synchronized (AndroidRollout.class) {
+                prefs.edit().putBoolean(AndroidRollout.BETA, on)
+                        .remove(KEY_LAST_CHECK_MS).remove(KEY_LAST_FAIL_MS).apply();
+            }
+            generation[0]++;
+            actionBox.removeAllViews();
+            statusView.setTextColor(Color.parseColor("#5B6B82"));
+            statusView.setText(activity.getString(R.string.updater_help));
+        });
 
         scroll.addView(root);
         AlertDialog dialog = MobileUi.alert(activity)
@@ -130,20 +145,26 @@ public final class AndroidUpdater {
             Button checkBtn = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
             if (checkBtn != null) {
                 checkBtn.setOnClickListener(v -> {
+                    int check = ++generation[0];
                     statusView.setText(activity.getString(R.string.updater_verifying));
                     actionBox.removeAllViews();
                     new Thread(() -> checkInternal(activity, true, new UiSink() {
                         @Override
                         public void onStatus(String message, int color) {
                             activity.runOnUiThread(() -> {
+                                if (generation[0] != check) return;
                                 statusView.setText(message);
                                 statusView.setTextColor(color);
                             });
                         }
 
                         @Override
-                        public void onAvailable(JSONObject info) {
-                            activity.runOnUiThread(() -> renderAvailableActions(activity, prefs, statusView, actionBox, info));
+                        public void onAvailable(JSONObject info, AndroidRollout.Selection selection) {
+                            activity.runOnUiThread(() -> {
+                                if (generation[0] == check) {
+                                    renderAvailableActions(activity, prefs, statusView, actionBox, info, selection);
+                                }
+                            });
                         }
                     })).start();
                 });
@@ -155,14 +176,32 @@ public final class AndroidUpdater {
     private interface UiSink {
         void onStatus(String message, int color);
 
-        void onAvailable(JSONObject verifiedInfo);
+        void onAvailable(JSONObject verifiedInfo, AndroidRollout.Selection selection);
     }
 
     private static void checkInternal(Activity activity, boolean manual, UiSink sink) {
         SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String[] verAndBuild = readInstalledVersion(activity);
         try {
-            byte[] rawEnvelope = httpsDownloadBounded(FEED_URL, MAX_ENVELOPE_BYTES, null);
+            AndroidRollout.Selection selection = AndroidRollout.refresh(prefs, verAndBuild);
+            UpdateTarget target = selection.target();
+            if (target == null) {
+                prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).putLong(KEY_LAST_FAIL_MS, 0L).apply();
+                if (sink != null) {
+                    sink.onStatus(activity.getString(selection.paused() ? R.string.updater_paused
+                            : R.string.updater_no_offer), Color.parseColor("#5B6B82"));
+                }
+                return;
+            }
+
+            HttpURLConnection conn = openSafeHttpsWithRedirects(target.manifestURL());
+            byte[] rawEnvelope;
+            try {
+                rawEnvelope = readEnvelope(conn);
+            } finally {
+                conn.disconnect();
+            }
+            if (!target.matchesEnvelope(rawEnvelope)) throw AndroidRollout.changed();
             JSONObject verifyReq = new JSONObject();
             verifyReq.put("envelopeJson", new String(rawEnvelope, StandardCharsets.UTF_8));
             verifyReq.put("currentVersion", verAndBuild[0]);
@@ -180,12 +219,18 @@ public final class AndroidUpdater {
                 }
                 return;
             }
+            selection.requireCurrent(prefs);
+            String availability = res.getString("availability");
+            if ("available".equals(availability) && !target.matchesPackage(
+                    res.getString("version"), res.getLong("build"), res.getString("matchedAbi"),
+                    res.getString("url"), res.getString("releaseNotesURL"))) {
+                throw AndroidRollout.changed();
+            }
             prefs.edit()
                     .putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis())
                     .putLong(KEY_LAST_FAIL_MS, 0L)
                     .apply();
 
-            String availability = res.optString("availability", "upToDate");
             if ("upToDate".equals(availability)) {
                 if (sink != null) {
                     sink.onStatus(activity.getString(R.string.updater_latest, verAndBuild[0]), Color.parseColor("#1B873F"));
@@ -201,24 +246,26 @@ public final class AndroidUpdater {
                 return;
             }
             if ("manualRequired".equals(availability)) {
-                String notesUrl = res.optString("releaseNotesURL", "");
                 if (sink != null) {
                     sink.onStatus(activity.getString(R.string.updater_manual), Color.parseColor("#C26B00"));
-                } else if (manual && !notesUrl.isEmpty()) {
-                    activity.runOnUiThread(() -> activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(notesUrl))));
                 }
                 return;
             }
 
-            String newVer = res.optString("version", "");
+            if (!"available".equals(availability)) throw AndroidRollout.changed();
+            String newVer = res.getString("version");
             String skipped = prefs.getString(KEY_SKIPPED_VERSION, "");
             if (!manual && newVer.equals(skipped)) {
                 return;
             }
             if (sink != null) {
-                sink.onAvailable(res);
+                sink.onAvailable(res, selection);
             } else if (isIdleForUpdate()) {
-                activity.runOnUiThread(() -> promptIdleUpdateFound(activity, prefs, res));
+                activity.runOnUiThread(() -> {
+                    if (selection.channel().equals(AndroidRollout.channel(prefs))) {
+                        promptIdleUpdateFound(activity, prefs, res);
+                    }
+                });
             }
         } catch (Exception e) {
             prefs.edit().putLong(KEY_LAST_FAIL_MS, System.currentTimeMillis()).apply();
@@ -233,7 +280,8 @@ public final class AndroidUpdater {
             SharedPreferences prefs,
             TextView statusView,
             LinearLayout actionBox,
-            JSONObject info) {
+            JSONObject info,
+            AndroidRollout.Selection selection) {
         String ver = info.optString("version");
         long build = info.optLong("build");
         long size = info.optLong("size");
@@ -254,7 +302,8 @@ public final class AndroidUpdater {
         actionBox.removeAllViews();
         Button installBtn = new Button(activity);
         installBtn.setText(activity.getString(R.string.updater_install));
-        installBtn.setOnClickListener(v -> downloadAndInstallApk(activity, url, size, sha256, statusView, installBtn));
+        installBtn.setOnClickListener(v -> downloadAndInstallApk(
+                activity, url, size, sha256, statusView, installBtn, prefs, selection));
         actionBox.addView(installBtn);
 
         if (!notesUrl.isEmpty()) {
@@ -294,7 +343,9 @@ public final class AndroidUpdater {
             long expectedSize,
             String expectedSha256,
             TextView statusView,
-            Button triggerBtn) {
+            Button triggerBtn,
+            SharedPreferences prefs,
+            AndroidRollout.Selection selection) {
         if (!isIdleForUpdate()) {
             Toast.makeText(activity, activity.getString(R.string.updater_busy), Toast.LENGTH_LONG).show();
             return;
@@ -314,11 +365,17 @@ public final class AndroidUpdater {
             File dir = new File(activity.getCacheDir(), "updates");
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
-            File stagedApk = new File(dir, "QuietDesk-verified.apk");
+            File stagedApk = null;
             try {
+                AndroidRollout.recheck(prefs, readInstalledVersion(activity), selection);
+                stagedApk = File.createTempFile("QuietDesk-", ".apk", dir);
                 httpsDownloadToFile(apkUrl, stagedApk, expectedSize, downloaded -> {
                     int pct = expectedSize > 0 ? (int) ((downloaded * 100L) / expectedSize) : 0;
-                    activity.runOnUiThread(() -> statusView.setText(activity.getString(R.string.updater_progress, pct)));
+                    activity.runOnUiThread(() -> {
+                        if (triggerBtn.getParent() != null) {
+                            statusView.setText(activity.getString(R.string.updater_progress, pct));
+                        }
+                    });
                 });
 
                 JSONObject verifyFileReq = new JSONObject();
@@ -327,32 +384,38 @@ public final class AndroidUpdater {
                 verifyFileReq.put("expectedSha256", expectedSha256);
                 JSONObject verifyRes = new JSONObject(NativeBridge.verifyApkFile(verifyFileReq.toString()));
                 if (!verifyRes.optBoolean("ok", false)) {
-                    //noinspection ResultOfMethodCallIgnored
-                    stagedApk.delete();
                     throw new IllegalStateException(verifyRes.optString("error", activity.getString(R.string.updater_hash_failed)));
                 }
 
                 if (!isIdleForUpdate()) {
                     throw new IllegalStateException(activity.getString(R.string.updater_deferred));
                 }
-                commitPackageInstallerSession(activity, stagedApk, expectedSize);
+                PackageInfo apk = activity.getPackageManager().getPackageArchiveInfo(stagedApk.getAbsolutePath(), 0);
+                if (apk == null || !activity.getPackageName().equals(apk.packageName)
+                        || !selection.target().version().equals(apk.versionName)
+                        || selection.target().build() != apk.getLongVersionCode()) throw AndroidRollout.changed();
+                AndroidRollout.Selection approved = AndroidRollout.recheck(prefs, readInstalledVersion(activity), selection);
+                commitPackageInstallerSession(activity, stagedApk, expectedSize, prefs, approved);
                 activity.runOnUiThread(() -> {
+                    if (triggerBtn.getParent() == null) return;
                     statusView.setText(activity.getString(R.string.updater_verified));
                     triggerBtn.setEnabled(true);
                 });
             } catch (Exception e) {
-                //noinspection ResultOfMethodCallIgnored
-                stagedApk.delete();
                 activity.runOnUiThread(() -> {
+                    if (triggerBtn.getParent() == null) return;
                     statusView.setText(activity.getString(R.string.updater_download_failed, e.getMessage()));
                     statusView.setTextColor(Color.parseColor("#C92A2A"));
                     triggerBtn.setEnabled(true);
                 });
+            } finally {
+                if (stagedApk != null) stagedApk.delete();
             }
         }).start();
     }
 
-    private static void commitPackageInstallerSession(Context context, File verifiedApk, long exactBytes) throws Exception {
+    private static void commitPackageInstallerSession(Context context, File verifiedApk, long exactBytes,
+            SharedPreferences prefs, AndroidRollout.Selection approved) throws Exception {
         PackageInstaller installer = context.getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -377,7 +440,11 @@ public final class AndroidUpdater {
                 flags |= PendingIntent.FLAG_MUTABLE;
             }
             PendingIntent pi = PendingIntent.getBroadcast(context, sessionId, callbackIntent, flags);
-            session.commit(pi.getIntentSender());
+            synchronized (AndroidRollout.class) {
+                approved.requireCurrent(prefs);
+                if (!isIdleForUpdate()) throw new IllegalStateException(context.getString(R.string.updater_deferred));
+                session.commit(pi.getIntentSender());
+            }
         } catch (Exception e) {
             try {
                 installer.abandonSession(sessionId);
@@ -391,8 +458,7 @@ public final class AndroidUpdater {
         void onProgress(long bytesRead);
     }
 
-    private static byte[] httpsDownloadBounded(String rawUrl, int maxBytes, ProgressListener listener) throws Exception {
-        HttpURLConnection conn = openSafeHttpsWithRedirects(rawUrl);
+    static byte[] readEnvelope(HttpURLConnection conn) throws Exception {
         try (InputStream in = conn.getInputStream();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[8192];
@@ -400,15 +466,12 @@ public final class AndroidUpdater {
             int n;
             while ((n = in.read(buf)) != -1) {
                 total += n;
-                if (total > maxBytes) {
+                if (total > MAX_ENVELOPE_BYTES) {
                     throw new IllegalStateException(MobileStrings.get(R.string.updater_response_too_large));
                 }
                 out.write(buf, 0, n);
-                if (listener != null) listener.onProgress(total);
             }
             return out.toByteArray();
-        } finally {
-            conn.disconnect();
         }
     }
 
@@ -487,13 +550,13 @@ public final class AndroidUpdater {
     private static String[] readInstalledVersion(Context context) {
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
-            String ver = info.versionName != null ? info.versionName : "0.7.3";
+            String ver = info.versionName != null ? info.versionName : "";
             long build = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                     ? info.getLongVersionCode()
                     : info.versionCode;
-            return new String[]{ver, String.valueOf(Math.max(1L, build))};
+            return new String[]{ver, String.valueOf(build)};
         } catch (PackageManager.NameNotFoundException e) {
-            return new String[]{"0.7.3", "25"};
+            return new String[]{"", "0"};
         }
     }
 

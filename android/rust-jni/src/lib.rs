@@ -18,6 +18,7 @@ mod mobile_bridge;
 mod relay_menu;
 #[cfg(any(target_os = "android", test))]
 mod relay_trust;
+mod rollout;
 mod screenshot;
 
 use jni_ffi::{
@@ -3420,6 +3421,16 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_port
             &mobile_bridge::execute_port_mapping_command(&RUNTIME, &raw),
         )
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_selectAndroidUpdate(
+    env: *mut JNIEnv,
+    _class: jclass,
+    req_json: jstring,
+) -> jstring {
+    let raw = unsafe { read_jstring(env, req_json) }.unwrap_or_default();
+    unsafe { make_jstring(env, &rollout::select(&raw)) }
 }
 
 #[unsafe(no_mangle)]

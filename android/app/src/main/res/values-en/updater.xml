@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="updater_daily">Check daily while idle. No prompts or downloads during remote sessions.</string>
-    <string name="updater_help">Tap “Check now” to get the latest signed update manifest from GitHub Releases.</string>
+    <string name="updater_help">Stable is the default. Join the beta to receive prereleases. Leaving the beta will not downgrade the app.</string>
     <string name="updater_title">Check for software updates</string>
     <string name="updater_check">Check now</string>
-    <string name="updater_verifying">Connecting to GitHub and verifying the Ed25519 signature…</string>
+    <string name="updater_verifying">Verifying the signed policy and update manifest…</string>
     <string name="updater_unknown_error">Unknown error</string>
     <string name="updater_manual">This update uses a newer manifest format. Download it manually from GitHub Releases.</string>
     <string name="updater_install">Download, verify and install</string>
@@ -41,4 +41,9 @@
     <string name="updater_install_complete">QuietDesk has been updated.</string>
     <string name="updater_install_failed">Installation was canceled or could not be completed.</string>
     <string name="updater_install_error">Installation was canceled or could not be completed: %1$s</string>
+    <string name="updater_beta">Join the beta channel</string>
+    <string name="updater_no_offer">No update is available for this device on this channel yet.</string>
+    <string name="updater_paused">Updates are paused for this channel. Try again later.</string>
+    <string name="updater_policy_unavailable">No valid signed update policy is available. Try again later.</string>
+    <string name="updater_policy_changed">Update eligibility or package details changed. Check again.</string>
 </resources>

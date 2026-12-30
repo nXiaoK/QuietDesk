@@ -6245,19 +6245,19 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if relayRouting {
             if !viewer.usesRelayControl, viewer.directProxy == nil, viewer.relayTargetVerified, !OutboundProxyRouting.required(.relay),
-               let relay = target.relay, relay.strategy == .automatic, let access = target.relayAccessKey {
+               let relay = target.relay, relay.strategy == .automatic, target.relayAccessKey != nil {
                 media.prepareAlternateDatagramPath = { [weak self, weak viewer, weak media] completion in
                     DispatchQueue.main.async {
                         guard let self, let viewer, self.viewerSession === viewer, self.active else { completion(nil); return }
                         do {
                             viewer.mediaRelayBridge?.stop()
-                            let scoped = try target.accountRelayID.map { id in
-                                try self.relayCredentials(for: relay.endpoint, requiring: id)
-                            } ?? nil
+                            viewer.mediaRelayBridge = nil
+                            guard let current = self.currentAlternateRelayCredentials(for: target) else {
+                                completion(nil); return
+                            }
                             let bridge = try RelayViewerBridge(endpoint: relay.endpoint,
-                                credential: .accessKey(scoped?.accessKey ?? access), deviceID: relay.deviceID,
-                                trustedCertificate: scoped == nil ? target.relayCertificate : scoped?.certificate,
-                                leafPin: scoped == nil ? target.relayLeafPin : scoped?.leafPin,
+                                credential: .accessKey(current.accessKey), deviceID: relay.deviceID,
+                                trustedCertificate: current.certificate, leafPin: current.leafPin,
                                 peerAssist: self.effectiveRelayPeerAssist)
                             viewer.mediaRelayBridge = bridge
                             self.observePeerPath(bridge, viewer: viewer)
@@ -6265,7 +6265,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                 DispatchQueue.main.async {
                                     guard let self, let viewer, let bridge, self.viewerSession === viewer,
                                           viewer.mediaRelayBridge === bridge, self.active else { completion(nil); return }
-                                    guard bridge.datagramsAvailable else {
+                                    guard bridge.datagramsAvailable, self.currentAlternateRelayCredentials(for: target) != nil else {
                                         viewer.mediaRelayBridge = nil; bridge.stop(); completion(nil); return
                                     }
                                     completion(MediaSession.DatagramEndpoint(host: "127.0.0.1", port: port,
@@ -6884,6 +6884,17 @@ final class DeskModel: ObservableObject, Identifiable {
             } catch { peer.close(error.localizedDescription) }
         }
         sampler.start()
+    }
+
+    // The media engine can ask for a fallback long after direct connection.
+    // Recheck the original source both before dialing and after asynchronous setup.
+    func currentAlternateRelayCredentials(for target: Target) -> RelayConfiguredCredentials? {
+        guard let relay = target.relay, relay.strategy == .automatic,
+              target.relayRouteRevision == routeRevision(target.relayRoutes),
+              let current = try? relayCredentials(for: relay.endpoint, requiring: target.accountRelayID),
+              current.accessKey == target.relayAccessKey, current.certificate == target.relayCertificate,
+              current.leafPin == target.relayLeafPin else { return nil }
+        return current
     }
 
     private func routeRevision(_ routes: [RelayRoute]) -> UUID {

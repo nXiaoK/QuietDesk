@@ -117,6 +117,15 @@ struct WorkspaceDomainChecks {
         viewer.applyAccountRelayConfiguration(snapshot)
         print("PASS signed-in local and synced same-address credentials, pins, row IDs and viewer-only use")
         print("PASS saved routes do not inherit another source from the launcher or mix automatic retries")
+        let routes = try viewer.relayRoutes(deviceID: UUID(), strategy: .automatic, preferred: endpoint)
+        var pending = DeskModel.Target(address: "127.0.0.1", port: 5908, key: local,
+            trafficEndpoint: try TrafficEndpoint(address: "127.0.0.1", port: 5908),
+            relay: routes[0].info, relayAccessKey: local.data, relayRoutes: routes,
+            relayRouteRevision: services.manualRelayRouteRevision)
+        precondition(viewer.currentAlternateRelayCredentials(for: pending)?.accessKey == local.data)
+        pending.relayAccessKey = cloud.data
+        precondition(viewer.currentAlternateRelayCredentials(for: pending) == nil)
+        pending.relayAccessKey = local.data
 
         try step(.measure)
         for _ in 0..<800 where viewer.relayProbing { try await Task.sleep(for: .milliseconds(10)) }
@@ -128,6 +137,10 @@ struct WorkspaceDomainChecks {
         try panel.editRelay(.relayRegistration(.init(enabled: true)), viewer)
         try step(.save)
         precondition(host.registrationNodes == [address] && host.relayNodeDisplayName(address) == "Renamed")
+        await Task.yield()
+        precondition(viewer.currentAlternateRelayCredentials(for: pending) == nil)
+        pending.relayRouteRevision = services.manualRelayRouteRevision
+        precondition(viewer.currentAlternateRelayCredentials(for: pending)?.accessKey == local.data)
         try step(.toggle, id)
         try step(.save)
         let restarted = DeskModel(mode: .viewer, services: services, screenWallViewer: true)
@@ -148,6 +161,9 @@ struct WorkspaceDomainChecks {
         try step(.remove, id)
         try step(.save)
         precondition(viewer.manualRelayNodes.isEmpty && viewer.accountRelayNodes == [node])
+        pending.relayRouteRevision = services.manualRelayRouteRevision
+        precondition(viewer.currentAlternateRelayCredentials(for: pending) == nil)
+        print("PASS pending UDP fallback rejects stale revisions, changed credentials and same-address source replacement")
         precondition((try? viewer.relayCredentials(for: endpoint, requiring: nil)) == nil)
         precondition((try? viewer.relayCredentials(for: endpoint))?.accountRelayID == scope)
         precondition((try? viewer.relayRoutes(deviceID: UUID(), strategy: .relay, preferred: endpoint)) == nil)

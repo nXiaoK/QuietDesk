@@ -51,7 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > "$RUNNER_TEMP/quietdesk-releases.json"
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -es 'if length > 0 and all(.[]; type == "array") then add else error("missing release pages") end' > "$RUNNER_TEMP/quietdesk-releases.json"
           python3 scripts/candidate.py baseline "$RUNNER_TEMP/quietdesk-releases.json" >> "$GITHUB_OUTPUT"
       - name: Allocate version
         id: version
@@ -723,7 +724,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add // []' > "$RUNNER_TEMP/quietdesk-releases.json"
+          set -o pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -es 'if length > 0 and all(.[]; type == "array") then add else error("missing release pages") end' > "$RUNNER_TEMP/quietdesk-releases.json"
           test "$(python3 scripts/candidate.py baseline "$RUNNER_TEMP/quietdesk-releases.json")" = "stable=$PREVIOUS_TAG"
       - name: Carry forward unchanged update manifests
         if: >-

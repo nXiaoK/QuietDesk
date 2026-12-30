@@ -54,6 +54,8 @@ class CandidateTests(unittest.TestCase):
                      "QUIETDESK_REQUIRE_CERT: '1'", 'test -n "$QUIETDESK_SIGNING_LEAF_SHA1"',
                      'test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"', "--platform relay"):
             self.assertIn(item, release)
+        self.assertEqual(release.count("set -o pipefail\n          gh api --paginate"), 2)
+        self.assertEqual(release.count("missing release pages"), 2)
         for forbidden in ("\n  push:", "--latest", "--draft=false", "--cleanup-tag",
                           "packages: write", "NOTARY_KEY", "DEVELOPER_ID", "release delete"):
             self.assertNotIn(forbidden, release)

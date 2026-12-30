@@ -96,7 +96,14 @@ struct MobileRootView: View {
         .onAppear {
             account.setForeground(scenePhase != .background)
             account.resumeIfConfigured()
-            viewModel.updater.maybePerformAutomaticCheck(isSessionActive: viewModel.activeSession != nil)
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            // The first appearance occurs during the startup grace period.
+            while !Task.isCancelled {
+                viewModel.updater.maybePerformAutomaticCheck(isSessionActive: viewModel.activeSession != nil)
+                do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .inactive { account.setForeground(phase == .active) }

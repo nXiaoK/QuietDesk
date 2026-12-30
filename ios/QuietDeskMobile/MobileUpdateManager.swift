@@ -56,9 +56,12 @@ public final class MobileUpdateManager: ObservableObject {
         var lastCheckAt: Date?
         var lastFailedAt: Date?
         var skippedVersion: String?
+        var betaSkippedVersion: String?
+        var channel: String?
     }
 
     @Published public private(set) var status: Status = .idle
+    @Published public private(set) var channel: UpdateChannel
     @Published public var autoCheckEnabled: Bool {
         didSet {
             persisted.autoCheckEnabled = autoCheckEnabled
@@ -77,6 +80,11 @@ public final class MobileUpdateManager: ObservableObject {
     private let stateFileURL: URL
     private let launchedAt = Date()
     private var persisted: PersistedState
+    private let resolveTarget: @Sendable (UpdateChannel) async throws -> RolloutTarget?
+    private let loadFeed: (@Sendable (URL) async throws -> Data)?
+    private var offeredTarget: RolloutTarget?
+    private var checkTask: Task<Void, Never>?
+    private var generation = UUID()
 
     public init(
         directory: URL? = nil,
@@ -87,7 +95,9 @@ public final class MobileUpdateManager: ObservableObject {
         feedURL: URL? = nil,
         publicKeys: [UpdatePublicKey]? = nil,
         repository: String = "nXiaoK/QuietDesk",
-        allowLoopbackForTesting: Bool = false
+        allowLoopbackForTesting: Bool = false,
+        resolveTarget: (@Sendable (UpdateChannel) async throws -> RolloutTarget?)? = nil,
+        loadFeed: (@Sendable (URL) async throws -> Data)? = nil
     ) {
         let baseDir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("QuietDeskMobile", isDirectory: true)
@@ -100,6 +110,7 @@ public final class MobileUpdateManager: ObservableObject {
             self.persisted = PersistedState()
         }
         self.autoCheckEnabled = self.persisted.autoCheckEnabled
+        channel = persisted.channel.flatMap(UpdateChannel.init(rawValue:)) ?? .stable
 
         let info = Bundle.main.infoDictionary ?? [:]
         self.bundleIdentifier = bundleIdentifier
@@ -118,7 +129,7 @@ public final class MobileUpdateManager: ObservableObject {
         self.systemVersion = systemVersion ?? "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
         #endif
 
-        let defaultFeed = URL(string: "https://github.com/\(repository)/releases/latest/download/QuietDesk-ios-update.json")!
+        let defaultFeed = URL(string: "https://github.com/nXiaoK/QuietDesk/releases/latest/download/QuietDesk-ios-update.json")!
         if let feedURL {
             self.feedURL = feedURL
         } else if let str = info["QuietDeskUpdateFeedURL"] as? String, let parsed = URL(string: str) {
@@ -139,6 +150,26 @@ public final class MobileUpdateManager: ObservableObject {
 
         self.repository = repository
         self.allowLoopbackForTesting = allowLoopbackForTesting
+        self.loadFeed = loadFeed
+        let policyDirectory = baseDir.appendingPathComponent("update-rollout", isDirectory: true)
+        self.resolveTarget = resolveTarget ?? { [keys = self.publicKeys, version = self.currentVersion, build = self.currentBuild] value in
+            try await UpdateRollout.check(platform: "ios", channel: value, directory: policyDirectory, keys: keys,
+                                          currentVersion: version, currentBuild: build)
+        }
+    }
+
+    public func setChannel(_ value: UpdateChannel) {
+        guard channel != value else { return }
+        checkTask?.cancel()
+        checkTask = nil
+        generation = UUID()
+        offeredTarget = nil
+        status = .idle
+        channel = value
+        persisted.channel = value.rawValue
+        persisted.lastCheckAt = nil
+        persisted.lastFailedAt = nil
+        saveState()
     }
 
     public func maybePerformAutomaticCheck(isSessionActive: Bool) {
@@ -160,7 +191,8 @@ public final class MobileUpdateManager: ObservableObject {
     }
 
     public func skipVersion(_ version: String) {
-        persisted.skippedVersion = version
+        if channel == .beta { persisted.betaSkippedVersion = version }
+        else { persisted.skippedVersion = version }
         saveState()
         if case .available(let m) = status, m.version == version {
             status = .idle
@@ -168,9 +200,50 @@ public final class MobileUpdateManager: ObservableObject {
     }
 
     public func checkForUpdates(manual: Bool, isSessionActive: Bool = false) async {
-        if !manual && isSessionActive {
-            return
+        guard !Task.isCancelled, manual || !isSessionActive, checkTask == nil else { return }
+        let id = UUID()
+        generation = id
+        offeredTarget = nil
+        status = .checking
+        let task = Task { await self.performCheck(manual: manual) }
+        checkTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
+        if generation == id {
+            checkTask = nil
+            if status == .checking { status = .idle }
+        }
+    }
+
+    // Safari remains responsible for the download. Recheck the selected
+    // policy, signature and exact link immediately before handing it off.
+    func confirmLink(_ url: URL) async -> Bool {
+        let previous = status
+        let previousChannel = channel
+        let target = offeredTarget
+        switch previous {
+        case .available(let manifest):
+            guard url == manifest.ipa.url || url == manifest.releaseNotesURL else { return false }
+        case .requiresManualUpdate(let release), .requiresNewerIOS(_, let release):
+            guard url == release else { return false }
+        default: return false
+        }
+        guard checkTask == nil, !Task.isCancelled else { return false }
+        await checkForUpdates(manual: true)
+        return !Task.isCancelled && previousChannel == channel && status == previous && offeredTarget == target
+    }
+
+    private func recordSuccess() {
+        persisted.lastCheckAt = Date()
+        persisted.lastFailedAt = nil
+        saveState()
+    }
+
+    private func performCheck(manual: Bool) async {
+        guard !Task.isCancelled else { return }
         guard !publicKeys.isEmpty else {
             status = .failed("未配置更新签名公钥")
             return
@@ -186,9 +259,30 @@ public final class MobileUpdateManager: ObservableObject {
             return
         }
 
-        status = .checking
         do {
-            let data = try await fetchFeedBytes()
+            let target: RolloutTarget?
+            let url: URL
+            if allowLoopbackForTesting && feedURL.scheme?.lowercased() == "http" {
+                target = nil
+                url = feedURL
+            } else {
+                guard repository == "nXiaoK/QuietDesk" else { throw UpdateManifestError.unsafeURL }
+                target = try await resolveTarget(channel)
+                try Task.checkCancellation()
+                guard let target else {
+                    status = .upToDate(checkedVersion: currentVersion)
+                    recordSuccess()
+                    return
+                }
+                url = target.manifestURL
+                guard url.absoluteString == "https://github.com/\(repository)/releases/download/v\(target.version)/QuietDesk-ios-update.json"
+                else { throw UpdateManifestError.unsafeURL }
+            }
+            let data: Data
+            if let loadFeed { data = try await loadFeed(url) }
+            else { data = try await fetchFeedBytes(url) }
+            try Task.checkCancellation()
+            try target?.validate(data)
             let verified = try IOSUpdateManifestVerifier.verify(
                 data,
                 publicKeys: publicKeys,
@@ -196,10 +290,21 @@ public final class MobileUpdateManager: ObservableObject {
                 allowLoopbackForTesting: allowLoopbackForTesting,
                 repository: repository
             )
-            persisted.lastCheckAt = Date()
-            persisted.lastFailedAt = nil
-            saveState()
-
+            if let target {
+                let root = "https://github.com/\(repository)/releases"
+                let notes = "\(root)/tag/v\(target.version)"
+                switch verified {
+                case .requiresManualUpdate(_, let releaseURL):
+                    guard releaseURL.absoluteString == notes else { throw UpdateManifestError.unsafeURL }
+                case .supported(let manifest):
+                    let ipa = "\(root)/download/v\(target.version)/QuietDesk-\(target.version)-iOS-unsigned.ipa"
+                    guard manifest.version == target.version, manifest.build == target.build,
+                          manifest.releaseNotesURL.absoluteString == notes, manifest.ipa.url.absoluteString == ipa
+                    else { throw UpdateManifestError.unsafeURL }
+                }
+            }
+            offeredTarget = target
+            recordSuccess()
             switch verified {
             case .requiresManualUpdate(_, let notesURL):
                 status = .requiresManualUpdate(releaseNotesURL: notesURL)
@@ -219,7 +324,7 @@ public final class MobileUpdateManager: ObservableObject {
                 case .available:
                     if UpdateCheckPolicy.shouldOffer(
                         version: manifest.version,
-                        skippedVersion: persisted.skippedVersion,
+                        skippedVersion: channel == .beta ? persisted.betaSkippedVersion : persisted.skippedVersion,
                         manual: manual
                     ) {
                         status = .available(manifest)
@@ -229,31 +334,39 @@ public final class MobileUpdateManager: ObservableObject {
                 }
             }
         } catch {
+            guard !Task.isCancelled else { return }
             persisted.lastFailedAt = Date()
             saveState()
             status = .failed(error.localizedDescription)
         }
     }
 
-    private func fetchFeedBytes() async throws -> Data {
+    private func fetchFeedBytes(_ url: URL) async throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 12
         config.timeoutIntervalForResource = 20
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
         let delegate = SafeUpdateRedirectDelegate(
             bundleIdentifier: bundleIdentifier,
             allowLoopback: allowLoopbackForTesting
         )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        defer { session.invalidateAndCancel() }
 
-        let (data, response) = try await session.data(from: feedURL)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        let (stream, response) = try await session.bytes(from: url)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw DeskError.invalid("获取更新清单失败（HTTP 状态异常）")
         }
-        guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes else {
-            throw UpdateManifestError.envelopeTooLarge
+        let limit = UpdateManifestVerifier.maximumEnvelopeBytes
+        guard http.expectedContentLength <= limit else { throw UpdateManifestError.envelopeTooLarge }
+        var data = Data()
+        for try await byte in stream {
+            guard data.count < limit else { throw UpdateManifestError.envelopeTooLarge }
+            data.append(byte)
         }
         return data
     }

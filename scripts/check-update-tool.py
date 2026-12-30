@@ -126,11 +126,37 @@ def check_rollout(run, fixture, config, secret):
         forged["payload"] = base64.b64encode(b"{}").decode()
         signed.write_text(json.dumps(forged))
         run(*verify, succeeds=False)
-    for change in [dict(platform="ios"), dict(channel="preview"), dict(percent=101), dict(sequence=0),
+    # The input may have whitespace, but the final signed envelope must fit the client limit.
+    raw.write_text(json.dumps(policy).ljust(55_000))
+    run(*args, secret=secret)
+    if signed.stat().st_size > 65_536 or json.loads(run(*verify)) != policy:
+        raise AssertionError("Incorrect policy envelope size or content")
+    original = signed.read_bytes()
+    signed.write_bytes(original.ljust(65_537))
+    run(*verify, succeeds=False)
+    signed.write_bytes(original)
+    for change in [dict(unrecognized="x" * 50_000), dict(platform="ios"), dict(channel="preview"), dict(percent=101), dict(sequence=0),
                    dict(expiresAt=now), dict(candidate=dict(candidate, manifestSHA256="0"*64)),
                    dict(fallback=candidate), dict(blocked=["0.8.6-test"])]:
         raw.write_text(json.dumps({**policy, **change}))
         run(*args, secret=secret, succeeds=False)
+
+
+def check_manifest_target(run, fixture, config, secret, platform, manifest, succeeds=True):
+    content = manifest.read_bytes()
+    target = dict(version="0.8.0", build=31, manifestSHA256=hashlib.sha256(content).hexdigest())
+    now = int(time.time())
+    raw = fixture / "policy"
+    signed = fixture / "approved.json"
+    policy = dict(schema=1, channel="stable", platform=platform, sequence=1, issuedAt=now-1,
+                  expiresAt=now+300, paused=False, percent=25, blocked=[], candidate=target)
+    args = ["sign-policy", "--config", config, "--policy", raw, "--out", signed]
+    raw.write_text(json.dumps(policy))
+    run(*args, "--candidate-manifest", manifest, secret=secret, succeeds=succeeds)
+    if succeeds:
+        verified = run("verify-policy", "--config", config, "--policy", signed)
+        if json.loads(verified) != policy:
+            raise AssertionError("Wrong signed policy")
 
 
 def check(tool, work):
@@ -192,6 +218,14 @@ def check(tool, work):
             "--notes-file", notes, "--out", manifest, secret=known_secrets[0])
         verify_arguments = ("verify", "--app", app, "--archive", archive, "--manifest", manifest)
         run(*verify_arguments)
+        # This is a validly signed preview bundle. It must never authorize a production update.
+        check_manifest_target(run, fixture, config, known_secrets[0], "macos", manifest, succeeds=False)
+        plist.write_bytes(plistlib.dumps(dict(metadata, CFBundleIdentifier="local.quietdesk.app")))
+        production = fixture / "production.json"
+        run("sign", "--app", app, "--archive", archive, "--tag", "v0.8.0", "--repository", "nXiaoK/QuietDesk",
+            "--out", production, secret=known_secrets[0])
+        check_manifest_target(run, fixture, config, known_secrets[0], "macos", production)
+        plist.write_bytes(plistlib.dumps(metadata))
         original = manifest.read_bytes()
         envelope = json.loads(original)
         payload = json.loads(base64.b64decode(envelope["payload"]))
@@ -258,6 +292,7 @@ def check(tool, work):
             "--manifest", win_manifest,
         )
         run(*win_verify)
+        check_manifest_target(run, fixture, config, known_secrets[0], "windows", win_manifest)
         # Missing installer when --require-installers defaults to true must fail.
         run(
             "sign-windows",
@@ -301,6 +336,7 @@ def check(tool, work):
             "--manifest", ios_manifest,
         )
         run(*ios_verify)
+        check_manifest_target(run, fixture, config, known_secrets[0], "ios", ios_manifest)
 
         and_arm64 = fixture / "QuietDesk-0.8.0-Android-arm64-v8a.apk"
         and_uni = fixture / "QuietDesk-0.8.0-Android-universal.apk"
@@ -332,6 +368,7 @@ def check(tool, work):
             "--manifest", and_manifest,
         )
         run(*and_verify)
+        check_manifest_target(run, fixture, config, known_secrets[0], "android", and_manifest)
         # Cross-OS domain separation: iOS manifest must fail verify-android and vice versa.
         run(
             "verify-android",

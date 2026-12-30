@@ -640,6 +640,8 @@ private func writeSigned<T: Encodable>(_ object: T, prefix: Data, keys: [UpdateP
     let signature = try key.signature(for: prefix + payload)
     let bytes = try encoder.encode(SignedUpdateEnvelope(keyID: trusted.id, payload: payload.base64EncodedString(),
                                                          signature: signature.base64EncodedString()))
+    // Check the final Base64 envelope, not just the unsigned JSON.
+    guard bytes.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
     guard try SignedUpdateEnvelope.authenticate(bytes, publicKeys: keys, prefix: prefix) == payload else {
         throw ToolError.invalid("签名复验失败")
     }
@@ -678,12 +680,93 @@ private func linuxManifest(_ options: [String: String], sign: Bool) throws {
     }
 }
 
+// Reject unknown fields or a malformed optional patch that a tolerant client
+// decoder would otherwise silently drop. Compare JSON values, not key order.
+private func decodeExact<T: Codable>(_ type: T.Type, from data: Data) throws -> T {
+    let value = try JSONDecoder().decode(type, from: data)
+    guard let original = try JSONSerialization.jsonObject(with: data) as? NSDictionary,
+          let decoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? NSDictionary,
+          original == decoded else { throw UpdateManifestError.invalidPayload }
+    return value
+}
+
+private func verifyTarget(_ target: RolloutPolicy.Release, platform: String, data: Data, keys: [UpdatePublicKey]) throws {
+    guard data.count <= UpdateManifestVerifier.maximumEnvelopeBytes,
+          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == target.manifestSHA256 else {
+        throw ToolError.invalid("策略与签名清单不一致")
+    }
+    func verified<T: Codable>(_ type: T.Type, prefix: Data) throws -> T {
+        let body = try SignedUpdateEnvelope.authenticate(data, publicKeys: keys, prefix: prefix)
+        return try decodeExact(type, from: body)
+    }
+    let origin = "https://github.com/nXiaoK/QuietDesk/releases"
+    let directory = "\(origin)/download/v\(target.version)/"
+    func identity(_ version: String, _ build: Int, _ notes: URL) throws {
+        guard version == target.version, build == target.build,
+              notes.absoluteString == "\(origin)/tag/v\(version)" else { throw UpdateManifestError.invalidPayload }
+    }
+    func check(_ archive: UpdateArchive, _ suffix: String) throws {
+        guard archive.url.absoluteString == "\(directory)QuietDesk-\(target.version)-\(suffix)" else {
+            throw UpdateManifestError.unsafeURL
+        }
+    }
+
+    switch platform {
+    case "macos":
+        let m = try verified(UpdateManifest.self, prefix: UpdateManifestVerifier.signingPrefix)
+        try m.validate(bundleIdentifier: UpdateURLPolicy.productionBundleIdentifier)
+        try identity(m.version, m.build, m.releaseNotesURL)
+        try check(m.archive, "macOS-universal.zip")
+        if let d = m.delta {
+            try d.validate(targetVersion: m.version, targetBuild: m.build, fullArchiveSize: m.archive.size,
+                           bundleIdentifier: UpdateURLPolicy.productionBundleIdentifier)
+            guard d.fromVersion.split(separator: ".").allSatisfy({ Int32($0) != nil }) else {
+                throw UpdateManifestError.invalidField("delta.fromVersion")
+            }
+            try check(d.archive, "macOS-universal-from-\(d.fromVersion)-\(d.fromBuild).qdelta")
+        }
+    case "windows":
+        let m = try verified(WindowsUpdateManifest.self, prefix: WindowsUpdateManifestVerifier.signingPrefix)
+        try m.validate()
+        try identity(m.version, m.build, m.releaseNotesURL)
+        guard Set(m.packages.keys) == ["x64", "arm64"] else { throw UpdateManifestError.invalidField("packages") }
+        for (arch, package) in m.packages {
+            try check(package.portable, "Windows-\(arch).zip")
+            if let setup = package.installer { try check(setup, "Windows-\(arch)-Setup.exe") }
+        }
+    case "ios":
+        let m = try verified(IOSUpdateManifest.self, prefix: IOSUpdateManifestVerifier.signingPrefix)
+        try m.validate()
+        try identity(m.version, m.build, m.releaseNotesURL)
+        try check(m.ipa, "iOS-unsigned.ipa")
+    case "android":
+        let m = try verified(AndroidUpdateManifest.self, prefix: AndroidUpdateManifestVerifier.signingPrefix)
+        try m.validate()
+        try identity(m.version, m.build, m.releaseNotesURL)
+        guard Set(m.packages.keys) == ["arm64-v8a", "universal"] else { throw UpdateManifestError.invalidField("packages") }
+        for (abi, package) in m.packages { try check(package, "Android-\(abi).apk") }
+    case "linux":
+        let m = try verified(LinuxManifest.self, prefix: LinuxManifest.prefix)
+        guard m.schema == 1, m.version == target.version, m.build == target.build,
+              Set(m.packages.keys) == ["amd64", "arm64"] else { throw UpdateManifestError.invalidPayload }
+        for (arch, package) in m.packages {
+            guard package.url.absoluteString == "\(directory)quietdesk-client_\(m.version)-\(m.build)_\(arch).deb",
+                  (1...512 * 1_024 * 1_024).contains(package.size),
+                  package.sha256.range(of: #"^[0-9a-f]{64}\z"#, options: .regularExpression) != nil else {
+                throw UpdateManifestError.invalidField("packages")
+            }
+        }
+    default:
+        throw UpdateManifestError.invalidField("platform")
+    }
+}
+
 private func rollout(_ options: [String: String], sign: Bool) throws {
     let keys = try feedKeys(options)
     let bytes = try Data(contentsOf: URL(fileURLWithPath: required("--policy", in: options)))
     guard bytes.count <= UpdateManifestVerifier.maximumEnvelopeBytes else { throw UpdateManifestError.envelopeTooLarge }
     let raw = sign ? bytes : try SignedUpdateEnvelope.authenticate(bytes, publicKeys: keys, prefix: RolloutPolicy.signingPrefix)
-    let policy = try JSONDecoder().decode(RolloutPolicy.self, from: raw)
+    let policy = try decodeExact(RolloutPolicy.self, from: raw)
     try policy.validate()
     try policy.requireActive(at: Int64(Date().timeIntervalSince1970))
     if !sign {
@@ -691,24 +774,9 @@ private func rollout(_ options: [String: String], sign: Bool) throws {
         return
     }
     // Never authorize an unverified or cross-platform manifest, even for the fallback.
-    let prefix: Data
-    switch policy.platform {
-    case "macos": prefix = UpdateManifestVerifier.signingPrefix
-    case "windows": prefix = WindowsUpdateManifestVerifier.signingPrefix
-    case "ios": prefix = IOSUpdateManifestVerifier.signingPrefix
-    case "android": prefix = AndroidUpdateManifestVerifier.signingPrefix
-    case "linux": prefix = LinuxManifest.prefix
-    default: throw UpdateManifestError.invalidField("platform")
-    }
-    struct Identity: Decodable { let schema: Int, version: String, build: Int }
     func match(_ target: RolloutPolicy.Release, option: String) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: required(option, in: options)))
-        let body = try SignedUpdateEnvelope.authenticate(data, publicKeys: keys, prefix: prefix)
-        let id = try JSONDecoder().decode(Identity.self, from: body)
-        guard id.schema == 1, id.version == target.version, id.build == target.build,
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == target.manifestSHA256 else {
-            throw ToolError.invalid("策略与签名清单不一致")
-        }
+        try verifyTarget(target, platform: policy.platform, data: data, keys: keys)
     }
     try match(policy.candidate, option: "--candidate-manifest")
     if let fallback = policy.fallback {

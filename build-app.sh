@@ -45,6 +45,8 @@ done
 (
   cd windows
   export MACOSX_DEPLOYMENT_TARGET=14.0
+  # rust-objcopy loads libLLVM from the active toolchain when stripping release binaries.
+  export DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
   # Keep Rust source locations useful without embedding the build account.
   export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build/quietdesk --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
   export TAURI_CONFIG="{\"version\":\"$APP_VERSION\"}"

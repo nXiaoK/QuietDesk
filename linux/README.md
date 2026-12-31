@@ -116,3 +116,10 @@ cargo test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --feat
 ```
 
 Run the [workspace checks](../scripts/run-linux-workspace-checks.sh) in a disposable environment. A virtual X display cannot verify a physical GPU, a Wayland compositor's consent dialog, real input devices or a distribution's login manager.
+
+The [isolated microphone check](../scripts/tests/linux-session-microphone.py) needs an unprivileged account in a disposable container with only loopback networking, no sound devices, PipeWire tools and WirePlumber. Build the test binary with the command below and pass the resulting test executable to the fixture. This mode uses a private graph, a synthetic signal, two TLS peers and an external recorder. It checks consent, rejection, mute, resume and removal without opening a desktop session.
+
+```sh
+cargo test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop --bin quietdesk --no-run
+dbus-run-session -- python3 scripts/tests/linux-session-microphone.py --transport "$TEST_BINARY"
+```

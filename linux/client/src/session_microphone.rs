@@ -25,6 +25,7 @@ const MUTE: u8 = 5;
 const UNMUTE: u8 = 6;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub enum Status {
     #[default]
     Unavailable,
@@ -332,3 +333,6 @@ impl Drop for Microphone {
         self.device.take();
     }
 }
+
+#[cfg(test)]
+mod checks;

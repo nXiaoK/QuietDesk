@@ -1,4 +1,4 @@
-"""Ubuntu 24.04 X11 fixture. Run with an unprivileged synthetic graphical login."""
+"""Isolated Linux PipeWire checks. The UI mode also needs a graphical login."""
 
 import array
 import hashlib
@@ -15,17 +15,22 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 
-import gi
-
-gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi, GLib
-
-BINARY = sys.argv[1]
-assert os.getuid() != 0 and os.environ["DISPLAY"].startswith(":")
+transport = sys.argv[1:2] == ["--transport"]
+if not __debug__ or len(sys.argv) != (3 if transport else 2):
+    sys.exit("Run with Python assertions enabled and pass [--transport] BINARY")
+BINARY = sys.argv[2 if transport else 1]
+assert os.getuid() != 0
 assert {name for _, name in socket.if_nameindex()} == {"lo"}
 assert not Path("/dev/snd").exists()
 assert os.environ.get("DBUS_SESSION_BUS_ADDRESS")
-Atspi.init()
+transient_errors = (sp.CalledProcessError, IndexError)
+if not transport:
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi, GLib
+    assert os.environ["DISPLAY"].startswith(":")
+    transient_errors += (GLib.Error,)
+    Atspi.init()
 
 
 def eventually(check, description):
@@ -34,7 +39,7 @@ def eventually(check, description):
         try:
             if value := check():
                 return value
-        except (sp.CalledProcessError, GLib.Error, IndexError):
+        except transient_errors:
             pass
         time.sleep(0.04)
     raise AssertionError(f"Timed out waiting for {description}")
@@ -110,7 +115,10 @@ with fixture_directory() as root, ExitStack() as cleanup:
     pipewire = root / "pipewire"
     pipewire.mkdir()
     for name in ("pipewire.conf", "client.conf", "client-rt.conf"):
-        shutil.copyfile(Path("/usr/share/pipewire") / name, pipewire / name)
+        source = Path("/usr/share/pipewire") / name
+        if name == "client-rt.conf" and not source.exists():
+            continue
+        shutil.copyfile(source, pipewire / name)
     for name in ("sender", "receiver"):
         (root / name).mkdir(mode=0o700)
 
@@ -134,6 +142,10 @@ with fixture_directory() as root, ExitStack() as cleanup:
     sender, _, _ = graph("sender")
     receiver, receiver_daemon, receiver_manager = graph("receiver")
     flags = ["--rate", "48000", "--channels", "1", "--format", "s16"]
+    # Recent pw-cat opens stdin through libsndfile unless raw PCM is explicit.
+    # Older PipeWire versions select raw I/O for "-" and lack the option.
+    if "--raw" in sp.check_output(["pw-cat", "--help"], text=True, stderr=sp.STDOUT):
+        flags.append("--raw")
     period = array.array("h", (int(16000 * math.sin(2 * math.pi * 1000 * i / 48000)) for i in range(48)))
     tone = root / "fixture.raw"
     tone.write_bytes(period.tobytes() * 120_000)
@@ -181,10 +193,10 @@ with fixture_directory() as root, ExitStack() as cleanup:
     def key(window, number):
         xdotool("windowfocus", window, "key", f"ctrl+alt+shift+{number}")
 
-    def record(device):
+    def record(device, graph_env=receiver):
         output = root / f"recording-{device['object.serial']}.raw"
         consumer = launch(["pw-record", "--target", str(device["object.serial"]), *flags, "-"],
-                          f"capture-{device['object.serial']}", env=receiver,
+                          f"capture-{device['object.serial']}", env=graph_env,
                           stdout=cleanup.enter_context(output.open("wb")))
         return consumer, output
 
@@ -204,6 +216,38 @@ with fixture_directory() as root, ExitStack() as cleanup:
 
         data, rms, spectral = eventually(measure, "new app-recorded 1 kHz samples")
         print(f"Consumer 1 kHz component {spectral:.1f}, RMS {rms:.1f}, sha256 {hashlib.sha256(data).hexdigest()}")
+
+    if transport:
+        # Exercise the real microphone endpoints over TLS independently of
+        # the desktop/login service, in the fixture's single synthetic graph.
+        directory = Path(sender["PIPEWIRE_RUNTIME_DIR"])
+        (directory / "synthetic-only").touch()
+        worker = launch([BINARY, "--ignored", "--exact", "session_microphone::checks::isolated_pipewire",
+                         "--nocapture"], "isolated-pipewire",
+                        env=dict(sender, QUIETDESK_ISOLATED_PIPEWIRE_CHECK="1"))
+        device = eventually(lambda: virtual_source(sender, worker), "approved microphone")
+        assert device["node.description"] == "QuietDesk Session Microphone"
+        consumer, output = record(device, sender)
+        verify_tone(output)
+        (directory / "mute").touch()
+        before = output.stat().st_size
+        eventually(lambda: output.stat().st_size >= before + 96000, "muted recording")
+        assert not any(output.read_bytes()[-19200:])
+        (directory / "resume").touch()
+        time.sleep(0.6)
+        verify_tone(output)
+        (directory / "revoke").touch()
+        eventually(lambda: not virtual_source(sender, worker), "removal after host revoke")
+        assert worker.poll() is None
+        end(consumer)
+        (directory / "removed").touch()
+        replacement = eventually(lambda: virtual_source(sender, worker), "fresh consent")
+        assert replacement["object.serial"] != device["object.serial"]
+        (directory / "disconnect").touch()
+        assert worker.wait(timeout=10) == 0
+        eventually(lambda: not virtual_source(sender), "removal after disconnect")
+        print("PASS private PipeWire graph, TLS, stale consent, mute, resume, revoke and disconnect")
+        sys.exit(0)
 
     host, viewer, window = pair(serial)
     key(window, 7)

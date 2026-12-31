@@ -56,13 +56,22 @@ impl Stream {
         // D3D11 CopyResource requires both textures to be on the same device.
         let direct_gpu_input = matches!(&self.encoder, Encoder::Hardware(driver) if screen.gpu_device() == Some(&driver.device));
         let pq = self.main10_pq();
-        if subscription.as_ref().is_some_and(|sub| Arc::strong_count(&sub.surface) > 1) {
+        let multiple = assist.is_none() && subscription.as_ref().is_some_and(|sub| Arc::strong_count(&sub.surface) > 1);
+        let shared_gpu = multiple
+            && subscription.as_ref().is_some_and(|sub| {
+                sub.accepts_device(
+                    independent
+                        && direct_gpu_input
+                        && !self.picture.gpu_unavailable
+                        && !crate::win::unattended::active()
+                        && std::env::var_os("QUIETDESK_DISABLE_GPU_SHARING").is_none(),
+                )
+            });
+        if multiple && !shared_gpu {
             if self.picture.gpu_picture {
-                self.picture.has_picture = false;
-                self.picture.gpu_picture = false;
                 self.refinement.reset();
             }
-            self.picture.gpu = None;
+            self.picture.clear_device();
             screen.disable_gpu_capture()?;
         } else {
             self.picture.prepare(screen, pq, direct_gpu_input)?;
@@ -79,14 +88,21 @@ impl Stream {
             (Some(scope), _) => {
                 scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?.map(|changed| (None, changed))
             }
-            (None, Some(sub)) if Arc::strong_count(&sub.surface) > 1 => {
+            (None, Some(sub)) if multiple => {
                 // Never wait for a desktop update under the shared capture lock.
                 wait_ms = 0;
-                sub.sample_shared(screen, &mut waited, Duration::from_secs_f64(1.0 / self.settings.frames_per_second as f64))
+                sub.sample_shared(
+                    screen,
+                    &mut waited,
+                    Duration::from_secs_f64(1.0 / self.settings.frames_per_second as f64),
+                    shared_gpu,
+                    self.fresh || !self.picture.has_picture,
+                )
             }
             (None, sub) => {
                 let refresh = sub.is_some_and(|sub| {
                     *sub.surface.latest.lock().unwrap() = CaptureLatest::default();
+                    sub.imports.clear();
                     sub.seen.take().is_some()
                 });
                 if refresh {
@@ -117,7 +133,7 @@ impl Stream {
         }
         let start = Instant::now();
         let size = (screen.width(), screen.height());
-        if let Some(picture) = shared {
+        if let Some(CapturedPixels::Cpu { bgra, scrgb }) = shared.as_deref() {
             let sub = subscription.as_mut().ok_or_else(stopped)?;
             let pointer = if independent {
                 None
@@ -130,18 +146,18 @@ impl Stream {
                 return Ok(self.refine());
             }
             if pointer.is_some() {
-                sub.pixels.clone_from(&picture.bgra);
+                sub.pixels.clone_from(bgra);
             }
             if pq {
-                if picture.scrgb.is_empty() {
+                if scrgb.is_empty() {
                     return Ok(Sample::LostHdr);
                 }
-                self.picture.convert_main10(&mut sub.pixels, &picture.scrgb, size, pointer);
+                self.picture.convert_main10(&mut sub.pixels, scrgb, size, pointer);
             } else if pointer.is_some() {
                 self.picture.convert_pixels(&mut sub.pixels, size, pointer);
             } else {
                 self.picture.gpu_picture = false;
-                self.picture.cpu.convert(&picture.bgra, size.0 * 4, &mut self.picture.nv12);
+                self.picture.cpu.convert(bgra, size.0 * 4, &mut self.picture.nv12);
                 self.picture.has_picture = true;
             }
         } else {

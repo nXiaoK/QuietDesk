@@ -541,6 +541,7 @@ impl Worker {
                 seen: None,
                 cursor: EmbeddedPointer::default(),
                 pixels: Vec::new(),
+                imports: Default::default(),
             });
         }
         let stream = self.stream.as_mut().ok_or_else(stopped)?;

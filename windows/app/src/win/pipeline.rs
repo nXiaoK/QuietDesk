@@ -505,6 +505,8 @@ struct CaptureSurface {
 struct CaptureLatest {
     picture: Option<Arc<CapturedPixels>>,
     producer: Option<(std::thread::ThreadId, Instant, Duration)>,
+    exports: super::shared_capture::TextureExchange,
+    try_device_after: Option<Instant>,
 }
 
 impl SharedCaptures {
@@ -522,9 +524,24 @@ impl SharedCaptures {
     }
 }
 
-struct CapturedPixels {
-    bgra: Vec<u8>,
-    scrgb: Vec<[f32; 3]>,
+enum CapturedPixels {
+    Cpu { bgra: Vec<u8>, scrgb: Vec<[f32; 3]> },
+    Device(Arc<super::shared_capture::Snapshot>),
+}
+
+impl CaptureLatest {
+    fn block_device(&mut self, now: Instant) {
+        self.try_device_after = Some(now + Duration::from_secs(5));
+        if matches!(self.picture.as_deref(), Some(CapturedPixels::Device(_))) {
+            self.picture = None;
+            self.producer = None;
+        }
+        self.exports.clear();
+    }
+
+    fn device_ready(&self, now: Instant) -> bool {
+        self.try_device_after.is_none_or(|at| now >= at)
+    }
 }
 
 struct CaptureSubscription {
@@ -532,34 +549,93 @@ struct CaptureSubscription {
     seen: Option<Weak<CapturedPixels>>,
     cursor: EmbeddedPointer,
     pixels: Vec<u8>,
+    imports: super::shared_capture::TextureExchange,
 }
 
 impl CaptureSubscription {
-    fn sample_shared(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<CapturedPixels>>, bool)> {
-        screen.disable_gpu_capture()?;
+    fn accepts_device(&self, eligible: bool) -> bool {
         let mut latest = self.surface.latest.lock().unwrap();
         let now = Instant::now();
-        let producer = std::thread::current().id();
-        if latest.producer.is_none_or(|(owner, expiry, previous_interval)| owner == producer || now >= expiry || interval < previous_interval) {
-            let handover = latest.producer.is_none_or(|(owner, _, _)| owner != producer);
-            let sampled = screen.grab_shared_picture(handover, waited);
-            let changed = match sampled {
-                Ok(changed) => changed,
-                Err(error) => {
-                    *latest = CaptureLatest::default();
-                    return Err(error);
-                }
-            };
-            latest.producer = Some((producer, Instant::now() + (interval * 2).min(Duration::from_millis(100)), interval));
-            if screen.has_frame() && (changed || handover || latest.picture.is_none()) {
-                latest.picture = Some(Arc::new(CapturedPixels { bgra: screen.frame.clone(), scrgb: screen.scrgb.clone() }));
-            }
+        if !eligible {
+            latest.block_device(now);
         }
-        let picture = latest.picture.clone();
-        let identity = picture.as_ref().map(Arc::downgrade);
-        let changed = identity.as_ref().is_some_and(|next| self.seen.as_ref().is_none_or(|seen| !Weak::ptr_eq(seen, next)));
-        self.seen = identity;
-        Ok((picture, changed))
+        eligible && latest.device_ready(now)
+    }
+
+    fn sample_shared(
+        &mut self,
+        screen: &mut ScreenCapture,
+        waited: &mut Duration,
+        interval: Duration,
+        use_device: bool,
+        fresh: bool,
+    ) -> Result<(Option<Arc<CapturedPixels>>, bool)> {
+        // Resource negotiation is local. A new viewer may force the next
+        // sample back onto the common CPU path between prepare and acquire.
+        for attempt in 0..2 {
+            let now = Instant::now();
+            let mut latest = self.surface.latest.lock().unwrap();
+            let gpu = attempt == 0 && use_device && screen.gpu_frame().is_some() && latest.device_ready(now);
+            if !gpu {
+                if attempt != 0 || use_device && screen.gpu_frame().is_none() {
+                    latest.block_device(now);
+                }
+                self.imports.clear();
+                screen.disable_gpu_capture()?;
+            }
+            let producer = std::thread::current().id();
+            if latest.producer.is_none_or(|(owner, expiry, previous_interval)| owner == producer || now >= expiry || interval < previous_interval) {
+                let handover = latest.producer.is_none_or(|(owner, _, _)| owner != producer);
+                let changed = match screen.grab_shared_picture(handover, waited) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        *latest = CaptureLatest::default();
+                        return Err(error);
+                    }
+                };
+                latest.producer = Some((producer, Instant::now() + (interval * 2).min(Duration::from_millis(100)), interval));
+                if screen.has_frame() && (changed || handover || latest.picture.is_none()) {
+                    let export = if gpu && let Some(texture) = screen.gpu_frame() {
+                        match latest.exports.publish(texture) {
+                            Ok(snapshot) => Some(CapturedPixels::Device(snapshot)),
+                            Err(error) => {
+                                log::info!("GPU publication unavailable; retrying shared CPU capture: {error}");
+                                latest.block_device(now);
+                                screen.disable_gpu_capture()?;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    latest.picture = Some(Arc::new(export.unwrap_or_else(|| CapturedPixels::Cpu { bgra: screen.frame.clone(), scrgb: screen.scrgb.clone() })));
+                }
+            }
+            let picture = latest.picture.clone();
+            let produced_here = latest.producer.is_some_and(|(owner, _, _)| owner == producer);
+            drop(latest);
+
+            let identity = picture.as_ref().map(Arc::downgrade);
+            let changed = identity.as_ref().is_some_and(|next| self.seen.as_ref().is_none_or(|seen| !Weak::ptr_eq(seen, next)));
+            if let Some(CapturedPixels::Device(snapshot)) = picture.as_deref() {
+                // Pin the published slot until the copy is complete. The
+                // keyed wait and the encoder never hold the admission lock.
+                if !produced_here && (changed || fresh) {
+                    let transfer = screen.gpu_frame().ok_or_else(stopped).and_then(|local| self.imports.receive(snapshot, local));
+                    if let Err(error) = transfer {
+                        log::info!("GPU import unavailable; reacquiring shared CPU frame: {error}");
+                        self.surface.latest.lock().unwrap().block_device(Instant::now());
+                        continue;
+                    }
+                }
+                self.seen = identity;
+                // All subsequent work uses this subscriber's private texture.
+                return Ok((None, changed));
+            }
+            self.seen = identity;
+            return Ok((picture, changed));
+        }
+        Err(DeskError::platform("无法取得匹配当前桌面的共享画面"))
     }
 }
 
@@ -1272,6 +1348,24 @@ impl HostPlatform for WindowsHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_viewers_keep_their_cpu_snapshot_and_retry_only_after_last_incompatibility() {
+        let mut latest = CaptureLatest::default();
+        let start = Instant::now();
+        let cpu = Arc::new(CapturedPixels::Cpu { bgra: vec![0, 0, 0, 255], scrgb: Vec::new() });
+        latest.picture = Some(cpu.clone());
+        assert!(latest.device_ready(start));
+        latest.block_device(start);
+        assert!(!latest.device_ready(start + Duration::from_secs(4)));
+        latest.block_device(start + Duration::from_secs(3));
+        assert!(!latest.device_ready(start + Duration::from_secs(6)));
+        assert!(latest.device_ready(start + Duration::from_secs(8)));
+        assert!(Arc::ptr_eq(&cpu, latest.picture.as_ref().unwrap()));
+        let replacement = CaptureLatest::default();
+        assert!(replacement.picture.is_none());
+        assert!(replacement.device_ready(start));
+    }
 
     #[tokio::test]
     async fn slow_display_enumeration_yields_the_network_thread_and_preserves_worker_errors() {

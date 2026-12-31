@@ -37,6 +37,7 @@ pub mod local_mute;
 mod local_privacy;
 mod local_relays;
 mod localization;
+mod shared_capture;
 mod tool_route;
 mod video_stats;
 mod viewer_cursor;

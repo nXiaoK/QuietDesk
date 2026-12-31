@@ -50,7 +50,10 @@ impl Preview {
         // A shared subscriber may not be the producer. Do not fall back to its
         // stale private picture if a producer superseded the selected frame.
         let image = if let Some(seen) = shared.and_then(|s| s.seen.as_ref()) {
-            Weak::upgrade(seen).and_then(|p| Image::fit(&p.bgra, width, height))
+            Weak::upgrade(seen).and_then(|p| match p.as_ref() {
+                super::CapturedPixels::Cpu { bgra, .. } => Image::fit(bgra, width, height),
+                super::CapturedPixels::Device(_) => screen.board_pixels().and_then(|pixels| Image::fit(pixels, width, height)),
+            })
         } else {
             screen.board_pixels().and_then(|pixels| Image::fit(pixels, width, height))
         };

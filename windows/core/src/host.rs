@@ -724,7 +724,9 @@ struct HostSession<'a, P: HostPlatform> {
     input_only: bool,
     trackpad_gestures: bool,
     input_action: Option<PendingInputAction>,
-    queued_input: VecDeque<(RemoteInput, bool)>,
+    queued_input: VecDeque<(crate::reliable_input::WireInput, bool)>,
+    reliable_inputs: Option<crate::reliable_input::Receiver>,
+    stream_inputs: bool,
     input_block_notices: InputBlockNotices,
     keyboard_needs_click: bool,
     hevc_offered: bool,
@@ -914,6 +916,8 @@ async fn run_session<P: HostPlatform>(
         trackpad_gestures,
         input_action: None,
         queued_input: VecDeque::new(),
+        reliable_inputs: None,
+        stream_inputs: false,
         input_block_notices: InputBlockNotices::default(),
         keyboard_needs_click: false,
         hevc_offered: false,
@@ -1520,6 +1524,22 @@ impl<P: HostPlatform> HostSession<'_, P> {
             {
                 self.receive_input_message(Message::new(MessageKind::Input, data.split_off(1)), true)?;
             }
+            PathEvent::Record(crate::reliable_input::INPUT, data)
+                if self.datagrams.authenticated() && self.media.interactive_datagrams() && self.reliable_inputs.is_some() =>
+            {
+                // An opening key frame may be visible to the viewer before its
+                // commit reaches us. Let it retry instead of acknowledging early.
+                if let Ok(batch) = crate::reliable_input::parse(&data[1..])
+                    && batch.iter().all(|input| self.matches_input_stream(input, true))
+                {
+                    for input in batch {
+                        self.receive_reliable_input(input)?;
+                    }
+                    if let Some(receiver) = &self.reliable_inputs {
+                        self.datagrams.send_payload(crate::reliable_input::ACK, &receiver.acknowledgement());
+                    }
+                }
+            }
             PathEvent::Record(11, mut data) if self.media.fast_recovery_negotiated() => {
                 let message = Message::new(MessageKind::MediaControl, data.split_off(1));
                 if let Ok(control) = MediaControl::read(&message)
@@ -1596,6 +1616,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 control.datagram_interactive = None;
                 control.media_probe_v1 = None;
             }
+            if !udp {
+                self.reliable_inputs = None;
+                self.stream_inputs = false;
+            }
+            control.reliable_input_v1 = self.reliable_inputs.as_ref().map(|_| true);
+            control.stream_input_v1 = self.stream_inputs.then_some(true);
             control.datagram_audio = (udp && self.supports_audio && self.media.datagram_audio).then_some(true);
             if udp && let Some(features) = self.fragment_features {
                 features.advertise(&mut control);
@@ -1869,10 +1895,19 @@ impl<P: HostPlatform> HostSession<'_, P> {
         if control.operation == MediaOperation::Request {
             self.datagrams.peer_control.accept_request(&control, self.peer_assist_observer.is_some() && self.datagrams.enabled());
             self.fragment_features.get_or_insert_with(|| FragmentFeatures::from_peer(&control));
-            if self.assist.is_none() && self.platform.uses_stream_canvas() {
-                // Legacy input datagrams carry no media epoch. Keep input ordered with the
-                // viewer's commit on the control stream while allowing datagram video.
-                control.datagram_interactive = None;
+            if self.media.session_id().is_none() && self.assist.is_none() {
+                let scoped = self.platform.uses_stream_canvas();
+                let reliable = self.datagrams.enabled()
+                    && control.datagram_interactive == Some(true)
+                    && control.reliable_input_v1 == Some(true)
+                    && (!scoped || control.stream_input_v1 == Some(true));
+                self.reliable_inputs = reliable.then(crate::reliable_input::Receiver::default);
+                self.stream_inputs = scoped && reliable;
+                if scoped && !self.stream_inputs {
+                    // Legacy motion and button events must stay ordered with the
+                    // viewer's canvas commit on the reliable connection.
+                    control.datagram_interactive = None;
+                }
             }
         }
         let fast_opening = self.media.fast_opening().filter(|header| {
@@ -2196,6 +2231,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.release_contacts();
         self.input_action = None;
         self.queued_input.clear();
+        if let Some(receiver) = &mut self.reliable_inputs {
+            receiver.discard_waiting();
+        }
         let mut released = self.translator.release_all();
         if self.trackpad_gestures {
             // The platform may still own contacts if a preceding final frame failed.
@@ -2250,24 +2288,65 @@ impl<P: HostPlatform> HostSession<'_, P> {
         tools.commit(&ticket, required, || gamepads.receive(frame.update, self.peer)).unwrap_or(Ok(()))
     }
 
+    fn matches_input_stream(&self, input: &crate::reliable_input::WireInput, datagram: bool) -> bool {
+        if input.application_epoch.is_some() {
+            return false;
+        }
+        match input.input_stream_v1 {
+            Some(stream) => {
+                self.stream_inputs && self.media.committed_canvas() == Some(stream) && self.state.is_some_and(|state| state.canvas_binding == Some(stream))
+            }
+            None => !datagram || !self.stream_inputs,
+        }
+    }
+
+    fn receive_reliable_input(&mut self, input: crate::reliable_input::WireInput) -> Result<()> {
+        let Some(receiver) = &mut self.reliable_inputs else { return Ok(()) };
+        let ready = receiver.accept(input);
+        if !self.options.allow_control || self.pause_blocks_input() || self.state.is_none() || self.canvas_transition {
+            if let Some(receiver) = &mut self.reliable_inputs {
+                receiver.discard_waiting();
+            }
+            return Ok(());
+        }
+        for event in ready {
+            // The stream may have changed while waiting for a missing key.
+            // Consume stale fallback copies without injecting on the new screen.
+            if !self.matches_input_stream(&event, false) {
+                self.release_input();
+                continue;
+            }
+            self.apply_received_input(event, false)?;
+        }
+        Ok(())
+    }
+
     fn receive_input_message(&mut self, message: Message, from_datagram: bool) -> Result<()> {
-        let mut input: RemoteInput = message.read_json()?;
+        let input: crate::reliable_input::WireInput = message.read_json()?;
         input.validate()?;
-        if from_datagram && !input.is_sequenced_motion() {
+        if from_datagram && !input.input.is_sequenced_motion() {
             return Err(DeskError::invalid("交互数据报只能携带有序移动或拖动"));
         }
-        if !self.options.allow_control
+        if input.reliable_sequence.is_some() {
+            return self.receive_reliable_input(input);
+        }
+        self.apply_received_input(input, from_datagram)
+    }
+
+    fn apply_received_input(&mut self, mut input: crate::reliable_input::WireInput, from_datagram: bool) -> Result<()> {
+        if !self.matches_input_stream(&input, from_datagram)
+            || !self.options.allow_control
             || self.pause_blocks_input()
             || self.state.is_none()
             || self.canvas_transition
-            || (input.relative_mouse == Some(true) && !self.relative_mouse)
-            || (input.kind.is_gesture() && !self.trackpad_gestures)
+            || (input.input.relative_mouse == Some(true) && !self.relative_mouse)
+            || (input.input.kind.is_gesture() && !self.trackpad_gestures)
             || !self.check_canvas()
         {
             return Ok(());
         }
         if !self.input_actions {
-            input.independent_caps_lock = None;
+            input.input.independent_caps_lock = None;
         }
         if self.input_action.is_none() {
             self.perform_input(&input, from_datagram);
@@ -2284,8 +2363,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         Ok(())
     }
 
-    fn perform_input(&mut self, input: &RemoteInput, from_datagram: bool) {
-        if from_datagram && !self.translator.permits_datagram_drag(input) {
+    fn perform_input(&mut self, event: &crate::reliable_input::WireInput, from_datagram: bool) {
+        let input = &event.input;
+        if !self.matches_input_stream(event, from_datagram) || (from_datagram && !self.translator.permits_datagram_drag(input)) {
             return;
         }
         let action = input.kind.action();
@@ -3330,6 +3410,8 @@ mod tests {
             viewer.send(&request.message().unwrap()).unwrap();
             let offer = MediaControl::read(&receive_kind(&mut from_host, MessageKind::MediaControl).await).unwrap();
             assert_eq!(offer.datagram_interactive, Some(true));
+            assert_eq!(offer.reliable_input_v1, Some(true));
+            assert_eq!(offer.stream_input_v1, None);
             assert_eq!(offer.peer_assist_v1, Some(true));
             assert!(bound.try_recv().is_err(), "the offer alone authorized peer assistance");
             let mut path = DatagramPath::new(Some(address));
@@ -3421,6 +3503,55 @@ mod tests {
                 assert_eq!(sink.outstanding(), 0, "cumulative control-channel receipt did not retire the decoded frames");
                 previous = Some(header);
             }
+            commands.send(HostCommand::End).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn reliable_input_recovers_gaps_deduplicates_tls_and_retires_keys_on_revocation() {
+        use crate::reliable_input::{ACK, INPUT};
+        fn event(sequence: u64, kind: InputKind) -> Message {
+            let input = crate::reliable_input::WireInput {
+                input: RemoteInput::new(kind),
+                reliable_sequence: Some(sequence),
+                input_stream_v1: None,
+                application_epoch: None,
+            };
+            Message::json(MessageKind::Input, &input).unwrap()
+        }
+        async fn send(path: &mut DatagramPath, message: &Message, through: u64) {
+            let mut bytes = (message.payload.len() as u16).to_be_bytes().to_vec();
+            bytes.extend_from_slice(&message.payload);
+            assert!(path.send_payload(INPUT, &bytes));
+            let PathEvent::Record(ACK, data) = path.next().await else { panic!("missing cumulative ack") };
+            assert_eq!(&data[1..], &through.to_be_bytes());
+        }
+        datagram_session(true, async |session| {
+            let DatagramSession { viewer, mut from_host, mut path, mut operations, commands, .. } = session;
+            let down = event(1, InputKind::KeyDown);
+            let up = event(2, InputKind::KeyUp);
+            send(&mut path, &up, 0).await;
+            assert!(operations.try_recv().is_err());
+            send(&mut path, &down, 2).await;
+            viewer.send(&down).unwrap();
+            viewer.send(&up).unwrap();
+            assert!(matches!(operations.recv().await.unwrap().as_slice(), [InjectOp::CapsLock(false), InjectOp::Key { down: true, .. }]));
+            assert!(matches!(operations.recv().await.unwrap().as_slice(), [InjectOp::Key { down: false, .. }]));
+            send(&mut path, &event(4, InputKind::KeyDown), 2).await;
+            commands.send(HostCommand::AllowControl(false)).unwrap();
+            assert!(!receive_kind(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
+            send(&mut path, &event(5, InputKind::KeyDown), 5).await;
+            commands.send(HostCommand::AllowControl(true)).unwrap();
+            assert!(receive_kind(&mut from_host, MessageKind::ControlStatus).await.read_json::<ControlStatus>().unwrap().can_control);
+            for seq in 3..=5 {
+                send(&mut path, &event(seq, InputKind::KeyDown), 5).await;
+            }
+            assert!(operations.try_recv().is_err());
+            send(&mut path, &event(6, InputKind::KeyDown), 6).await;
+            assert!(matches!(operations.recv().await.unwrap().as_slice(), [InjectOp::CapsLock(false), InjectOp::Key { down: true, .. }]));
+            viewer.send(&Message::empty(MessageKind::ReleaseInput)).unwrap();
+            assert!(matches!(operations.recv().await.unwrap().as_slice(), [InjectOp::Key { down: false, .. }]));
             commands.send(HostCommand::End).unwrap();
         })
         .await;

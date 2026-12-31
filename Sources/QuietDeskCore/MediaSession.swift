@@ -213,6 +213,8 @@ public final class MediaSession: @unchecked Sendable {
     private var recentNackEvents: [(at: TimeInterval, count: Int)] = []
     private let interactiveDatagramLock = NSLock()
     private var interactiveDatagramAvailable = false
+    private var streamInputNegotiated = false
+    private var inputBinding: CursorStreamBinding? // Guarded by interactiveDatagramLock.
     private static let repairedFragmentKind: UInt8 = 5
     private static let cursorPositionDatagramKind: UInt8 = 6
     private static let interactiveInputDatagramKind: UInt8 = 7
@@ -412,7 +414,7 @@ public final class MediaSession: @unchecked Sendable {
                                               fastRecovery: true,
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
-                                              reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true,
+                                              reliableInputV1: true, streamInputV1: true, timedFragmentsV1: true, interleavedFECV1: true,
                                               referenceRefreshV1: self.acceptsReferenceRefresh ? true : nil,
                                               relayMediaV1: self.onRelayMediaLink != nil && self.udpEnabled ? true : nil,
                                               mediaProbeV1: self.initialDatagramRelayed && self.udpEnabled ? true : nil))
@@ -504,9 +506,11 @@ public final class MediaSession: @unchecked Sendable {
     public func sendInteractiveInput(_ input: RemoteInput) -> Bool {
         guard side == .viewer,
               input.kind == .move || input.kind == .drag,
-              input.pointerSequence != nil,
-              interactiveDatagramLock.withLock({ interactiveDatagramAvailable }),
-              let encoded = try? JSONEncoder().encode(input),
+              input.pointerSequence != nil else { return false }
+        let (available, binding) = interactiveDatagramLock.withLock { (interactiveDatagramAvailable, inputBinding) }
+        var input = input
+        input.inputStreamV1 = binding
+        guard available, let encoded = try? JSONEncoder().encode(input),
               encoded.count + 1 <= MediaFragment.maximumDatagramBytes + 1 else {
             return false
         }
@@ -520,6 +524,7 @@ public final class MediaSession: @unchecked Sendable {
                 _ = self.sendDatagram(packet, using: peer)
                 return
             }
+            self.perform(self.reliableInputSender.handOff())
             self.control.send(Message(.input, encoded))
         }
         return true
@@ -528,14 +533,19 @@ public final class MediaSession: @unchecked Sendable {
     /// Viewer: takes a key, click, scroll or gesture once reliableInputV1 is negotiated. False leaves it to the caller.
     @discardableResult
     public func sendReliableInput(_ input: RemoteInput) -> Bool {
-        guard side == .viewer, input.kind != .switchInputSource,
-              interactiveDatagramLock.withLock({ reliableInputEnabled }) else { return false }
-        queue.async { [weak self] in
+        guard side == .viewer, ![.move, .drag, .switchInputSource].contains(input.kind) else { return false }
+        let (enabled, binding) = interactiveDatagramLock.withLock { (reliableInputEnabled, inputBinding) }
+        guard enabled else { return false }
+        var input = input
+        input.inputStreamV1 = binding
+        queue.async { [weak self, input] in
             guard let self, !self.stopped else { return }
             let now = SessionClock.now
             let recentLoss = self.sampleLostFragments > 0 || (self.lossWindow.fraction(at: now) ?? 0) > 0
+            let available = self.reliableInputDatagramsAvailable &&
+                (!self.streamInputNegotiated || input.inputStreamV1?.stream == self.active?.stream)
             guard let outputs = try? self.reliableInputSender.send(input, now: now,
-                                                                   datagramsAvailable: self.reliableInputDatagramsAvailable,
+                                                                   datagramsAvailable: available,
                                                                    recentLoss: recentLoss) else { return }
             self.perform(outputs)
         }
@@ -551,6 +561,14 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
+    /// Only a matching control connection can order a text request after this viewer's inputs.
+    @discardableResult
+    public func sendAfterReliableInput(_ message: Message, to peer: Peer) -> Bool {
+        guard side == .viewer, control === peer else { return false }
+        sendAfterReliableInput(message)
+        return true
+    }
+
     private var reliableInputDatagramsAvailable: Bool {
         reliableInputNegotiated && interactiveDatagramLock.withLock { interactiveDatagramAvailable }
     }
@@ -559,10 +577,16 @@ public final class MediaSession: @unchecked Sendable {
         for output in outputs {
             switch output {
             case .datagram(let body):
-                guard let peer = udpPeer else { continue }
                 var packet = Data(capacity: 1 + body.count)
                 packet.append(Self.reliableInputDatagramKind); packet.append(body)
-                _ = sendDatagram(packet, using: peer)
+                if !sendDatagram(packet) {
+                    // The bounded DTLS queue refused admission. Do not wait
+                    // another RTT with a key or mouse button held remotely.
+                    for case .control(let input) in reliableInputSender.handOff() {
+                        control.send(Message(.input, input))
+                    }
+                    return
+                }
             case .control(let input): control.send(Message(.input, input))
             }
         }
@@ -597,7 +621,11 @@ public final class MediaSession: @unchecked Sendable {
         let ready = !stopped && negotiated && datagramInteractiveNegotiated
             && !paused && !configurationSuspended && udpVerified && udpPeer != nil
             && (transaction == nil ? active?.path == .udp : transaction?.path == .udp)
-        interactiveDatagramLock.withLock { interactiveDatagramAvailable = ready }
+        let binding = streamInputNegotiated && transaction == nil ? active.map { CursorStreamBinding($0.stream) } : nil
+        interactiveDatagramLock.withLock {
+            interactiveDatagramAvailable = ready && (!streamInputNegotiated || binding != nil)
+            inputBinding = binding
+        }
     }
 
     public func matchesHostBinding(_ id: UUID) -> Bool {
@@ -976,6 +1004,7 @@ public final class MediaSession: @unchecked Sendable {
             peerAssistV1Negotiated = relayRoutingNegotiated && udpEnabled && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
             reliableInputNegotiated = datagramInteractiveNegotiated && value.reliableInputV1 == true
+            streamInputNegotiated = reliableInputNegotiated && value.streamInputV1 == true
             interactiveDatagramLock.withLock { reliableInputEnabled = reliableInputNegotiated }
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             parityFECNegotiated = value.parityFEC == true
@@ -1141,6 +1170,7 @@ public final class MediaSession: @unchecked Sendable {
         _ = policy.mediaBecameUsable(epoch: policy.epoch, path: path == .udp ? .udp : .tcp, now: mediaTime)
         sendTransaction(.committed, pending)
         transaction = nil
+        refreshInteractiveDatagramAvailability()
         if path == .udp { udpRecoveryStartedAt = nil }
         interruptedRecovery = nil
         reliableFailures.reset()
@@ -1733,6 +1763,7 @@ public final class MediaSession: @unchecked Sendable {
         if path == .udp, cause != .retry { initialPrepareRefusals = 0 }
         if path == .udp, udpRecoveryStartedAt == nil { udpRecoveryStartedAt = mediaTime }
         retryAt = 0; retryPath = nil
+        perform(reliableInputSender.handOff())
         transportEpoch += 1; codecEpoch += 1
         var pending = Transaction(id: UUID(), stream: MediaStreamID(sessionID: sessionID,
             transportEpoch: transportEpoch, codecEpoch: codecEpoch), path: path, started: deliveryTime(for: path))

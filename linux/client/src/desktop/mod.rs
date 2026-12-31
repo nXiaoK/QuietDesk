@@ -304,7 +304,19 @@ async fn session(
             } else {
                 Control::Direct
             };
-            let attempt = attempt.with_report(report.select(control));
+            let mut attempt = attempt.with_report(report.select(control));
+            // Only the authenticated direct desktop peer owns this UDP port.
+            // A TCP proxy, remote application, assistance scope or bridge cannot
+            // be used to infer the address of the remote media endpoint.
+            if control == Control::Direct
+                && matches!(intent, Intent::Desktop)
+                && !quietdesk_core::outbound_proxy::required(
+                    quietdesk_core::outbound_proxy::Scope::Direct,
+                )
+                && let Ok(endpoint) = connection.stream.get_ref().peer_addr()
+            {
+                attempt = attempt.with_datagrams(endpoint);
+            }
             generation += 1;
             let target = target.clone();
             let picker = target.picker(&attempt);

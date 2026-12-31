@@ -19,6 +19,32 @@ their own record kinds and length ceiling. Keep those record kinds distinct
 from this framed message namespace. Approval, relay signaling and account
 requests also have separate framing.
 
+### Interactive media input
+
+The optional media request and offer flags `datagramInteractive` and
+`reliableInputV1` enable acknowledged clicks, wheel, gestures and keyboard
+events. They use the verified DTLS media association of this attempt. Kind
+12 contains a bounded sequence of two-byte big-endian lengths followed by
+ordinary input JSON objects. Each object carries a positive UInt64
+`reliableSequence`. Kind 13 is the contiguous UInt64 acknowledgement in
+network order. Acknowledgement indicates that the receiver has retired
+these events. It grants no permission and does not confirm OS injection.
+The initial sequence is one. Negotiation failure keeps existing TLS input.
+
+Both paths share the same receive window and preserve the original sequence
+and application epoch on fallback. A release, input-source switch or text
+request flushes outstanding events onto the ordered control connection.
+Motion and drag use kind 7 and a separate `pointerSequence`. They never enter
+the acknowledged queue. Revalidate permission and canvas when draining a gap.
+
+A host requiring stream-scoped input advertises `streamInputV1` only after the
+viewer requests all three flags. Every input datagram then carries
+`inputStreamV1` with `sessionID`, `transportEpoch` and `codecEpoch`. The host
+checks the committed stream and current capture binding. Uncommitted packets
+cannot advance acknowledgements. Preserve this binding when handing a packet
+to TLS. Unextended viewers use ordered TLS for such hosts. Temporary assistance
+keeps its existing permission-scoped input path.
+
 ### Capability negotiation version 1
 
 The host includes optional Boolean `capabilityNegotiationV1: true` in its

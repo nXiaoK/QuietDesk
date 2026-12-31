@@ -312,7 +312,15 @@ impl From<DeskError> for ViewerEnd {
     }
 }
 
+/// (sent, received) application datagram bytes. This observer excludes
+/// path probes and is independent of billing or control-channel traffic.
+pub type DatagramMeter = Arc<dyn Fn(usize, usize) + Send + Sync>;
+
 pub trait ViewerPlatform {
+    fn datagram_meter(&self) -> Option<DatagramMeter> {
+        None
+    }
+
     /// Opt in only for a live session with a metrics surface.
     fn collects_link_metrics(&self) -> bool {
         false
@@ -514,6 +522,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     paused: bool,
     input_reply_deadline: Option<Instant>,
     queued_input: VecDeque<(RemoteInput, bool, Option<Uuid>)>,
+    reliable_inputs: crate::reliable_input::Sender,
     input_echo_sequence: u32,
     pointer_sequence: u64,
     waiting_for_input_echo: bool,
@@ -550,6 +559,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
 ) -> ViewerEnd {
     let Attempt { report, quality, video_scenario, confirm_quality, mut commands, progress, auxiliary, datagram } = attempt;
     let display_window = platform.display_window();
+    let mut datagrams = DatagramPath::new(datagram);
+    if datagram.is_some() {
+        datagrams.meter = platform.datagram_meter();
+    }
     let mut session = ViewerSession {
         link: platform.collects_link_metrics().then(|| link::Meter::new(Instant::now())),
         report,
@@ -617,6 +630,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         paused: false,
         input_reply_deadline: None,
         queued_input: VecDeque::new(),
+        reliable_inputs: crate::reliable_input::Sender::default(),
         input_echo_sequence: 0,
         pointer_sequence: 0,
         waiting_for_input_echo: false,
@@ -624,7 +638,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         clipboard: None,
         audio: ViewerAudio::default(),
         auxiliary: Auxiliary::viewer(auxiliary),
-        datagrams: DatagramPath::new(datagram),
+        datagrams,
         udp_receiver: None,
         host_ended: false,
         progress: &progress,
@@ -646,6 +660,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let application_by = session.application.deadline;
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
+        let reliable_by = session.reliable_inputs.deadline(session.datagrams.rtt());
         let effects_by = session.pending_effects.and_then(|(_, until)| until);
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
         let desktop_by = session.pending_desktop_actions.front().map(|(_, deadline)| *deadline);
@@ -781,6 +796,11 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 Ok(())
             }
             _ = tokio::time::sleep_until(input_by.unwrap_or(hello_by)), if input_by.is_some() => session.input_timeout(),
+            _ = tokio::time::sleep_until(reliable_by.unwrap_or(hello_by)), if reliable_by.is_some() => {
+                let available = session.interactive_ready();
+                let outputs = session.reliable_inputs.retry(Instant::now(), session.datagrams.rtt(), available);
+                session.send_reliable_outputs(outputs)
+            }
         };
         if let Err(error) = outcome {
             let mut end = ViewerEnd::from(error);
@@ -1941,6 +1961,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 self.pending_type_text = Some((req.id, Instant::now() + TOOL_REPLY_TIMEOUT));
+                self.flush_reliable_inputs()?;
                 self.peer.send(&Message::json(MessageKind::TypeTextRequest, &req)?)
             }
             ViewerCommand::CancelTypeText => {
@@ -2186,7 +2207,36 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn interactive_ready(&self) -> bool {
+        self.datagrams.verified() && self.datagrams.authenticated() && self.media.as_ref().is_some_and(ViewerMedia::interactive_datagrams)
+    }
+
+    fn flush_reliable_inputs(&mut self) -> Result<()> {
+        for output in self.reliable_inputs.handoff() {
+            if let crate::reliable_input::Output::Control(bytes) = output {
+                self.peer.send(&Message::new(MessageKind::Input, bytes))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_reliable_outputs(&mut self, outputs: Vec<crate::reliable_input::Output>) -> Result<()> {
+        use crate::reliable_input::{INPUT, Output};
+        for output in outputs {
+            match output {
+                Output::Control(bytes) => self.peer.send(&Message::new(MessageKind::Input, bytes))?,
+                Output::Datagram(bytes) => {
+                    if !self.datagrams.send_payload(INPUT, &bytes) {
+                        return self.flush_reliable_inputs();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn cancel_input_replies(&mut self, release: bool) -> Result<()> {
+        self.flush_reliable_inputs()?;
         let awaiting = self.input_reply_deadline.take().is_some();
         self.queued_input.clear();
         if release || awaiting {
@@ -2253,27 +2303,33 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.pointer_sequence = sequence;
             }
         }
-        let message = if let Some(epoch) = epoch {
-            #[derive(serde::Serialize)]
-            struct ScopedInput<'a> {
-                #[serde(flatten)]
-                input: &'a RemoteInput,
-                #[serde(rename = "applicationEpoch")]
-                epoch: Uuid,
-            }
-            Message::json(MessageKind::Input, &ScopedInput { input: &input, epoch })?
-        } else {
-            Message::json(MessageKind::Input, &input)?
+        // Only the session owns stream identity and sequence numbers. In
+        // particular, never reuse metadata carried by a previous UI session.
+        let ready = !flush && self.interactive_ready();
+        let reliable = !flush
+            && !matches!(input.kind, crate::messages::InputKind::SwitchInputSource | crate::messages::InputKind::Move | crate::messages::InputKind::Drag)
+            && self.media.as_ref().is_some_and(ViewerMedia::reliable_inputs);
+        let motion = input.is_sequenced_motion();
+        let event = crate::reliable_input::WireInput {
+            input,
+            reliable_sequence: if reliable { Some(self.reliable_inputs.sequence()?) } else { None },
+            input_stream_v1: if ready && (reliable || motion) { self.media.as_ref().and_then(ViewerMedia::input_binding) } else { None },
+            application_epoch: epoch,
         };
-        if !flush
-            && input.is_sequenced_motion()
+        let message = Message::json(MessageKind::Input, &event)?;
+        if reliable {
+            let outputs = self.reliable_inputs.send(message.payload, ready, Instant::now())?;
+            return self.send_reliable_outputs(outputs);
+        }
+        if ready
+            && motion
             && message.payload.len() < crate::datagram_transport::MAX_DATAGRAM
-            && self.media.as_ref().is_some_and(ViewerMedia::interactive_datagrams)
             && (self.datagrams.send_payload(7, &message.payload) || self.datagrams.authenticated())
         {
             // A saturated live motion lane drops samples; the next boundary is flushed on the control connection.
             return Ok(());
         }
+        self.flush_reliable_inputs()?;
         self.peer.send(&message)
     }
 

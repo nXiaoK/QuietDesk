@@ -57,6 +57,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.update_media(|media| media.set_udp_verified(true, Instant::now()))
             }
             PathEvent::Lost => self.lose_datagrams(self.datagrams.last_loss()),
+            PathEvent::Record(crate::reliable_input::ACK, data)
+                if self.datagrams.authenticated() && self.media.as_ref().is_some_and(ViewerMedia::reliable_inputs) =>
+            {
+                let outputs = self.reliable_inputs.acknowledge(&data[1..], Instant::now())?;
+                self.send_reliable_outputs(outputs)
+            }
             PathEvent::Record(6, mut data)
                 if self.hello.as_ref().is_some_and(|hello| hello.independent_cursor_v1 == Some(true))
                     && self.media.as_ref().is_some_and(ViewerMedia::interactive_datagrams)
@@ -86,6 +92,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn lose_datagrams(&mut self, cause: u8) -> Result<()> {
+        self.flush_reliable_inputs()?;
         if cause == crate::media::cause::INVALID_RECORD {
             self.datagrams.invalid_record();
         }
@@ -163,7 +170,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         let mut after_commit = Vec::new();
         for event in events {
             match event {
-                ViewerMediaEvent::Send(message) => self.peer.send(&message)?,
+                ViewerMediaEvent::Send(message) => {
+                    if message.kind == MessageKind::MediaControl {
+                        self.flush_reliable_inputs()?;
+                    }
+                    self.peer.send(&message)?;
+                }
                 ViewerMediaEvent::DatagramPrepare(record) => {
                     self.datagrams.send(record);
                 }

@@ -349,6 +349,11 @@ async fn session(
         None => Source::X11(Screen::open()?),
     };
     let mut size = monitor_source.size()?;
+    let datagram = if transport == Control::Direct {
+        stream.get_ref().local_addr().ok()
+    } else {
+        None
+    };
     let (peer, incoming) = peer::spawn(stream, peer::PeerConfig::default());
     let retiring_peer = peer.clone();
     let (commands, command_queue) = mpsc::unbounded_channel();
@@ -451,6 +456,7 @@ async fn session(
     };
     let connections = HostConnections {
         report: report.select(transport),
+        datagram,
         ..Default::default()
     };
     let reason = tokio::select! {

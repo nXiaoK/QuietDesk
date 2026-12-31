@@ -156,6 +156,7 @@ extension MobileViewerSession {
                 }
             }
             self.mediaSession = media
+            self.textTransmission.mediaSession = media
             self.clipboardCoordinator?.bindMediaSession(media)
             media.start()
         } else {

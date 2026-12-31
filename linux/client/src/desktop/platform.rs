@@ -222,6 +222,15 @@ impl Platform {
 }
 
 impl ViewerPlatform for Platform {
+    fn datagram_meter(&self) -> Option<quietdesk_core::viewer::DatagramMeter> {
+        self.view
+            .lock()
+            .unwrap()
+            .meter
+            .as_ref()
+            .map(super::metrics::Meter::datagram_meter)
+    }
+
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         use quietdesk_core::capabilities::SessionCapability::*;
         if self.microphone.is_some() {

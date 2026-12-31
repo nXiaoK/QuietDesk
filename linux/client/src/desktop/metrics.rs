@@ -190,6 +190,14 @@ impl Meter {
             },
         )
     }
+    pub fn datagram_meter(&self) -> quietdesk_core::viewer::DatagramMeter {
+        let bytes = self.bytes.clone();
+        Arc::new(move |sent, received| {
+            bytes.sent.fetch_add(sent as u64, Ordering::Relaxed);
+            bytes.received.fetch_add(received as u64, Ordering::Relaxed);
+        })
+    }
+
     pub fn frame(&mut self) {
         self.current.frames += 1;
         self.record(false);
@@ -256,6 +264,19 @@ mod tests {
         let total = meter.finish().unwrap().total();
         assert_eq!((total.sent, total.received, total.frames), (7, 5, 1));
         assert!(total.rtt().is_none());
+    }
+    #[test]
+    fn direct_media_is_counted_once_and_never_leaks_into_the_next_attempt() {
+        let (_, mut meter) = Meter::attach((), PathKind::Direct);
+        meter.connected = true;
+        let observe = meter.datagram_meter();
+        observe(0, 1101);
+        observe(45, 0);
+        let total = meter.finish().unwrap().total();
+        assert_eq!((total.sent, total.received), (45, 1101));
+        let (_, next) = Meter::attach((), PathKind::Direct);
+        observe(10, 20);
+        assert_eq!(next.bytes.received.load(Ordering::Relaxed), 0);
     }
     #[test]
     fn merging_old_buckets_keeps_totals_and_weighted_latency() {

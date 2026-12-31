@@ -19,6 +19,7 @@ final class MobileTextTransmission {
     private var pending: Pending?
     private var deadline: Task<Void, Never>?
     private weak var peer: Peer?
+    weak var mediaSession: MediaSession?
     private let report: (String) -> Void
     private let tapKey: (UInt16) -> Void
 
@@ -99,7 +100,7 @@ final class MobileTextTransmission {
         let id = request.id
         self.peer = peer
         pending = Pending(id: id, expectedCount: count, secure: secure)
-        peer.send(message)
+        if mediaSession?.sendAfterReliableInput(message, to: peer) != true { peer.send(message) }
         deadline = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(max(10, Double(count) * 0.05 + 8))) } catch { return }
             guard let self, self.pending?.id == id else { return }
@@ -128,7 +129,8 @@ final class MobileTextTransmission {
     func cancel(reason: String = "键入已中断，未自动重发，请检查远端输入框") {
         queue.removeAll()
         guard let pending else { return }
-        if let message = try? Wire.json(.typeTextRequest, TypeTextRequest.cancel(id: pending.id)) { peer?.send(message) }
+        if let peer, let message = try? Wire.json(.typeTextRequest, TypeTextRequest.cancel(id: pending.id)),
+           mediaSession?.sendAfterReliableInput(message, to: peer) != true { peer.send(message) }
         clearPending()
         report(reason)
     }

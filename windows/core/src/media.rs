@@ -376,6 +376,10 @@ pub struct MediaControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datagram_interactive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reliable_input_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_input_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_frame_window: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_window_v1: Option<bool>,
@@ -467,6 +471,8 @@ impl MediaControl {
             interleaved_fec_v1: None,
             relay_routing: None,
             datagram_interactive: None,
+            reliable_input_v1: None,
+            stream_input_v1: None,
             dynamic_frame_window: None,
             decode_window_v1: None,
             parity_fec: None,
@@ -529,6 +535,8 @@ impl MediaControl {
         let flags = [
             self.relay_routing,
             self.datagram_interactive,
+            self.reliable_input_v1,
+            self.stream_input_v1,
             self.dynamic_frame_window,
             self.parity_fec,
             self.block_fec,
@@ -544,6 +552,7 @@ impl MediaControl {
             && self.path.as_deref().is_none_or(|path| matches!(path, "udp" | "tcp" | "shared"))
             && (self.media_failure.is_none() || matches!(operation, Abort | Recover))
             && (negotiating || flags.iter().all(Option::is_none))
+            && (self.stream_input_v1 != Some(true) || (self.datagram_interactive == Some(true) && self.reliable_input_v1 == Some(true)))
             && (operation == PeerCandidates || (self.peer_datagram_id.is_none() && self.peer_candidates.is_none()))
             && self.receive_frame_window.is_none_or(|window| operation == Request && window > 0)
             && (self.decode_window_v1.is_none() || operation == Request && self.dynamic_frame_window == Some(true))
@@ -1178,6 +1187,8 @@ pub struct ViewerMedia {
     relay_probe: bool,
     udp_trials: UdpTrials,
     datagram_interactive: bool,
+    reliable_inputs: bool,
+    stream_inputs: bool,
     session: Option<Uuid>,
     epochs: (u32, u32),
     transaction: Option<ViewerTransaction>,
@@ -1322,10 +1333,21 @@ impl ViewerMedia {
     pub(crate) fn request_interactive(&mut self, request: &mut MediaControl) {
         self.datagram_interactive = true;
         request.datagram_interactive = Some(true);
+        request.reliable_input_v1 = Some(true);
+        request.stream_input_v1 = Some(true);
+    }
+
+    pub(crate) fn reliable_inputs(&self) -> bool {
+        self.reliable_inputs
+    }
+
+    pub(crate) fn input_binding(&self) -> Option<MediaStreamId> {
+        self.active().filter(|_| self.stream_inputs)
     }
 
     pub(crate) fn interactive_datagrams(&self) -> bool {
         self.datagram_interactive
+            && (!self.stream_inputs || (self.transaction.is_none() && self.active.is_some()))
             && self.udp_verified
             && !self.paused
             && self.frame_path() == MediaPath::Udp
@@ -1509,6 +1531,8 @@ impl ViewerMedia {
                 self.fragments = FragmentFeatures::from_peer(control);
                 self.fast_recovery &= control.fast_recovery == Some(true);
                 self.datagram_interactive &= control.datagram_interactive == Some(true);
+                self.reliable_inputs = self.datagram_interactive && control.reliable_input_v1 == Some(true);
+                self.stream_inputs = self.reliable_inputs && control.stream_input_v1 == Some(true);
                 self.dynamic_window &= control.dynamic_frame_window == Some(true);
                 self.datagram_audio &= control.datagram_audio == Some(true);
                 self.udp_available &= control.path.as_deref() != Some("tcp");

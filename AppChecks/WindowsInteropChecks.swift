@@ -1259,6 +1259,8 @@ private final class MacHost: @unchecked Sendable {
         var identities: [DeviceIdentity] = []
         var posted: [PostedEvent] = []
         var datagramInputs: [RemoteInput] = []
+        var reliableInputs: [RemoteInput] = []
+        var fallbackInputs = 0
         var inputs: [RemoteInput] = []
         var pointer = CGPoint(x: -1, y: -1)
         var released = 0
@@ -1267,6 +1269,7 @@ private final class MacHost: @unchecked Sendable {
     let port: UInt16
     private let advertiseMedia: Bool
     private let advertiseCapabilities: Bool
+    private let reliableInput: Bool
     private let fec: CheckFEC?
     private let mediaPort: MediaFixturePort?
     private let legacyMedia: Bool
@@ -1295,8 +1298,9 @@ private final class MacHost: @unchecked Sendable {
          initialCursorNegotiation: Bool = true, externalPackets: [VideoPacket] = [], inputActions: Bool = true, relativeMouse: Bool = true, trackpadGestures: Bool = true,
          deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
          on port: NWEndpoint.Port = .any, clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, fec: CheckFEC? = nil, legacyMedia: Bool = false,
-         datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil, advertiseCapabilities: Bool = false) throws {
+         datagramReadiness: (@Sendable (NWListener, Bool) -> Void)? = nil, advertiseCapabilities: Bool = false, reliableInput: Bool = false) throws {
         self.advertiseCapabilities = advertiseCapabilities
+        self.reliableInput = reliableInput
         self.legacyMedia = legacyMedia
         self.fec = fec
         self.advertiseAudio = advertiseAudio
@@ -1403,6 +1407,9 @@ private final class MacHost: @unchecked Sendable {
                 }
                 media.onReceiveFrameWindow = { [state = self.state] limit in state.update { $0.receiverLimit = limit } }
                 media.onInteractiveInput = { [state = self.state] input in state.update { $0.datagramInputs.append(input) } }
+                if self.reliableInput {
+                    media.onReliableInput = { [state = self.state] input in state.update { $0.reliableInputs.append(input) } }
+                }
                 media.onProduceRecoveryFrame = { [weak self] in self?.produceFrame(recovery: true) }
                 media.onResumeFrames = { [state = self.state] in state.update { $0.prepared = false } }
                 media.onAcknowledged = { [state = self.state] sequence in state.update { _ = $0.waiting.remove(sequence) } }
@@ -1658,6 +1665,11 @@ private final class MacHost: @unchecked Sendable {
             state.get().media?.setPaused(request.paused)
         case .input:
             let input = try Wire.readJSON(RemoteInput.self, message.payload)
+            if reliableInput, input.reliableSequence != nil, let media = state.get().media {
+                state.update { $0.fallbackInputs += 1 }
+                media.reliableInputReceiver.accept(input) { media.onReliableInput?($0) }
+                return
+            }
             state.update { $0.inputs.append(input) }
             if let feedback = try await injector.receive(input) {
                 peer.send(try Wire.json(.inputStatus, feedback))
@@ -2788,6 +2800,43 @@ private struct WindowsInteropChecks {
             }
         }
 
+        run("Reliable input Mac to Windows binds motion, clicks and keys to the committed screen and hands off during an outage") {
+            var route: InteropMediaRoute?
+            defer { route?.stop() }
+            try withWindowsHost(["--synthetic-stream-canvas"], udp: true, routeAuxiliary: { port in
+                let proxy = try InteropMediaRoute(target: port, forwardUDP: true)
+                route = proxy
+                return proxy.port
+            }) { probe, viewer in
+                try until("UDP screen committed") { viewer.state.get().commitPaths.last == "udp" }
+                guard let media = viewer.state.get().media else { throw Failure("No media") }
+                var move = RemoteInput(kind: .move)
+                move.pointerSequence = 1; move.x = 0.25; move.y = 0.75
+                try require(media.sendInteractiveInput(move), "No stream-bound motion")
+                _ = try probe.next("inject") { $0["operations"] as? [String] == ["Move { x: 0.25, y: 0.75 }"] }
+                for (kind, seq) in [(RemoteInput.Kind.down, 2), (.up, 3)] {
+                    var click = RemoteInput(kind: kind)
+                    click.pointerSequence = UInt64(seq); click.x = 0.25; click.y = 0.75
+                    try require(media.sendReliableInput(click), "No negotiated click path")
+                }
+                for down in [true, false] {
+                    _ = try probe.next("inject") { ($0["operations"] as? [String])?.last == "Button { button: Left, down: \(down) }" }
+                }
+                route?.forwardUDP(false)
+                for kind in [RemoteInput.Kind.keyDown, .keyUp] {
+                    var key = RemoteInput(kind: kind)
+                    key.keyCode = 0
+                    try require(media.sendReliableInput(key), "No fallback")
+                }
+                media.sendAfterReliableInput(Message(.releaseInput))
+                for down in [true, false] {
+                    _ = try probe.next("inject") { ($0["operations"] as? [String])?.last?.contains("down: \(down)") == true }
+                }
+                let ops = probe.all("inject").flatMap { $0["operations"] as? [String] ?? [] }
+                try require(ops.filter { $0.contains("down:") }.count == 4, "Duplicate or missing edges on fallback")
+            }
+        }
+
         run("Windows sends cursor and Opus datagrams and accepts a sequenced pointer before returning to reliable control") {
             var route: InteropMediaRoute?
             defer { route?.stop() }
@@ -3457,11 +3506,11 @@ private struct WindowsInteropChecks {
 
         func withMacHost(advertiseMedia: Bool = true, udp: Bool = false, route: ((UInt16) throws -> UInt16)? = nil, fec: CheckFEC? = nil, legacyMedia: Bool = false, cursorImage: CursorImage? = nil, initialCursorNegotiation: Bool = true, twoDisplays: Bool = false, inputActions: Bool = true, relativeMouse: Bool = true,
                          trackpadGestures: Bool = true, deviceID: UUID? = UUID(), identityExchange: Bool? = true, prepareHello: @escaping (Message) throws -> Message = { $0 },
-                         viewerKey: PairingKey? = nil, quality: String = "1920,60,20", clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true,
+                         viewerKey: PairingKey? = nil, quality: String = "1920,60,20", clipboard: InteropClipboard? = nil, advertiseAudio: Bool = true, reliableInput: Bool = false,
                          _ extra: [String] = [], _ body: (MacHost, Probe) throws -> Void) throws {
             let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: advertiseMedia, cursorImage: cursorImage, initialCursorNegotiation: initialCursorNegotiation,
                                    externalPackets: twoDisplays ? externalPackets : [], inputActions: inputActions, relativeMouse: relativeMouse, trackpadGestures: trackpadGestures,
-                                   deviceID: deviceID, identityExchange: identityExchange, prepareHello: prepareHello, clipboard: clipboard, advertiseAudio: advertiseAudio, fec: fec, legacyMedia: legacyMedia)
+                                   deviceID: deviceID, identityExchange: identityExchange, prepareHello: prepareHello, clipboard: clipboard, advertiseAudio: advertiseAudio, fec: fec, legacyMedia: legacyMedia, reliableInput: reliableInput)
             defer { host.stop() }
             let port = try route?(host.port) ?? host.port
             let probe = try Probe(probePath, ["viewer", "--code", (viewerKey ?? key).code, "--port", "\(port)", "--quality", quality] + (udp ? [] : ["--no-udp"]) + extra)
@@ -3741,6 +3790,29 @@ private struct WindowsInteropChecks {
                 let before = probe.all("frame").count
                 try until("video continues after muting") { probe.all("frame").count > before + 6 }
                 try require(probe.all("audioSamples").count == samples.count, "Windows played late audio after muting")
+            }
+        }
+
+        run("Reliable input Windows to Mac survives loss and release without duplicate keys or reordered scrolling") {
+            var route: InteropMediaRoute?
+            defer { route?.stop() }
+            try withMacHost(udp: true, route: { port in
+                let proxy = try InteropMediaRoute(target: port, forwardUDP: true)
+                route = proxy
+                return proxy.port
+            }, reliableInput: true) { host, probe in
+                try until("Mac UDP screen committed") { host.state.get().commits.last?.path == "udp" }
+                try probe.send(["command": "key", "scanCode": 0x1e, "down": true])
+                try probe.send(["command": "wheel", "vertical": 1, "horizontal": 0, "x": 0.25, "y": 0.25])
+                try until("keys and scroll delivered on DTLS") { host.state.get().reliableInputs.count >= 2 }
+                try require(host.state.get().fallbackInputs == 0, "Clean DTLS bypassed")
+                route?.forwardUDP(false)
+                try probe.send(["command": "key", "scanCode": 0x1e, "down": false])
+                try probe.send(["command": "release"])
+                try until("release reached TLS") { host.state.get().released > 0 }
+                let state = host.state.get()
+                try require(state.fallbackInputs > 0 && state.reliableInputs.map(\.kind) == [.keyDown, .scroll, .keyUp]
+                    && state.reliableInputs.compactMap(\.reliableSequence) == [1, 2, 3], "Reliable input crossed release")
             }
         }
 

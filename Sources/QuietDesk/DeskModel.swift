@@ -1825,7 +1825,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.peer?.send(message) { success in
                         DiagnosticLog.shared.count(success ? .scrollSent : .scrollSuppressed)
                     }
-                } else if input.kind == .switchInputSource, let media = self.viewerSession.media {
+                } else if let media = self.viewerSession.media {
                     media.sendAfterReliableInput(message)
                 } else { self.peer?.send(message) }
             } catch {
@@ -3914,8 +3914,10 @@ final class DeskModel: ObservableObject, Identifiable {
         let dialBackLinks = services.reverseDirectHost
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
         let immediateInputs = HostImmediateInputQueue()
-        let reliableInputs = ReliableInputReceiver()
         let activeInputGate = HostInputGate()
+        let reliableInputs = ReliableInputReceiver { input in
+            activeInputGate.authorizeInput(applicationEpoch: input.applicationEpoch)
+        }
         let inputQueue = hostInputQueue
         let flushImmediateInputsOnInputQueue: @Sendable () -> Bool = { [weak self, weak candidate] in
             let (items, resumes) = immediateInputs.drainItems()
@@ -4830,6 +4832,7 @@ final class DeskModel: ObservableObject, Identifiable {
             } else {
                 sourceSwitch = nil
             }
+            if message.kind == .releaseInput { reliableInputs.discardWaiting() }
             inputQueue.async {
                 let flushed = flushImmediateInputsOnInputQueue()
                 Task { @MainActor in
@@ -9763,7 +9766,8 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteTypingStatus = statusMessage
         showRemoteTypingNotice(statusMessage, persistent: true)
         do {
-            peer.send(try Wire.json(.typeTextRequest, request))
+            let message = try Wire.json(.typeTextRequest, request)
+            if viewer.media?.sendAfterReliableInput(message, to: peer) != true { peer.send(message) }
         } catch {
             viewer.typeTextRequestID = nil
             viewer.typeTextCharacterCount = 0
@@ -9793,7 +9797,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewerSession.typeTextTimeout = nil
         remoteTypingWorking = false
         if connected, let peer, let payload = try? Wire.json(.typeTextRequest, TypeTextRequest.cancel(id: requestID)) {
-            peer.send(payload)
+            if viewerSession.media?.sendAfterReliableInput(payload, to: peer) != true { peer.send(payload) }
         }
         showRemoteTypingNotice("已停止远端模拟键入")
     }
@@ -10415,7 +10419,10 @@ final class DeskModel: ObservableObject, Identifiable {
               let request = pauseTransmission.nextViewerRequest(mayView: viewerMayViewVideo) else { return }
         publishSessionPause()
         if request.keepInput != true { canvas.releaseControl() }
-        do { peer.send(try Wire.json(.sessionPauseRequest, request)) }
+        do {
+            let message = try Wire.json(.sessionPauseRequest, request)
+            if viewerSession.media?.sendAfterReliableInput(message, to: peer) != true { peer.send(message) }
+        }
         catch { peer.close(error.localizedDescription); return }
         viewerSession.pauseRequestTimeout?.cancel()
         let viewer = viewerSession

@@ -137,6 +137,7 @@ struct Endpoint {
 }
 
 pub(crate) struct DatagramPath {
+    pub meter: Option<crate::viewer::DatagramMeter>,
     relayed: bool,
     credentials: Option<Endpoint>,
     recovery: Recovery,
@@ -159,6 +160,7 @@ pub(crate) struct DatagramPath {
 impl DatagramPath {
     pub fn new(endpoint: Option<SocketAddr>) -> Self {
         Self {
+            meter: None,
             relayed: false,
             credentials: None,
             recovery: Recovery::default(),
@@ -356,7 +358,12 @@ impl DatagramPath {
     }
 
     pub fn send(&self, record: Vec<u8>) -> bool {
-        self.verified && !self.paused && self.driver.as_ref().is_some_and(|io| io.send.try_send(record))
+        let bytes = record.len();
+        let sent = self.verified && !self.paused && self.driver.as_ref().is_some_and(|io| io.send.try_send(record));
+        if sent && let Some(meter) = &self.meter {
+            meter(bytes, 0);
+        }
+        sent
     }
 
     pub async fn next(&mut self) -> PathEvent {
@@ -401,7 +408,12 @@ impl DatagramPath {
                     self.retire_after(Failure::Liveness);
                     return PathEvent::Lost;
                 }
-                Some(event) => return event,
+                Some(event) => {
+                    if let (Some(meter), PathEvent::Record(_, bytes)) = (&self.meter, &event) {
+                        meter(0, bytes.len());
+                    }
+                    return event;
+                }
             }
         }
     }

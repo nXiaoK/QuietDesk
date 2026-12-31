@@ -68,7 +68,21 @@ extension MobileViewerSession {
         collaboration.releaseContact()
         stickyModifiers.clearAll()
         inputState.release()
-        inputPeer?.send(Message(.releaseInput))
+        if let peer = inputPeer { sendOrdered(Message(.releaseInput), to: peer) }
+    }
+
+    private func sendOrdered(_ message: Message, to peer: Peer) {
+        if assistanceInput == nil, mediaSession?.sendAfterReliableInput(message, to: peer) == true { return }
+        peer.send(message)
+    }
+
+    private func sendInput(_ input: RemoteInput, to peer: Peer, flushMotion: Bool = false) {
+        guard (try? input.validate()) != nil else { return }
+        if assistanceInput == nil, peer === controlPeer, let media = mediaSession {
+            if !flushMotion, media.sendInteractiveInput(input) { return }
+            if media.sendReliableInput(input) { return }
+        }
+        if let message = try? Wire.json(.input, input) { sendOrdered(message, to: peer) }
     }
 
     // MARK: - Pointer & Gesture Input
@@ -202,9 +216,7 @@ extension MobileViewerSession {
         input.keyCode = keyCode
         input.isRepeat = down && isRepeat
         input.flags = activeModifierFlags() | extraFlags | MobileKeyMap.intrinsicFlags(for: keyCode)
-        if (try? input.validate()) != nil, let msg = try? Wire.json(.input, input) {
-            peer.send(msg)
-        }
+        sendInput(input, to: peer)
         if !down {
             stickyModifiers.consumeOneShot()
         }
@@ -220,7 +232,7 @@ extension MobileViewerSession {
         input.applicationEpoch = remoteApplications.selection?.epoch
         input.keyCode = code
         input.flags = MobileKeyMap.intrinsicFlags(for: code) | flags
-        if let message = try? Wire.json(.input, input) { peer.send(message) }
+        sendInput(input, to: peer)
     }
 
     public func tapQuickKey(_ quickKey: MobileKeyMap.QuickKey) {
@@ -271,7 +283,7 @@ extension MobileViewerSession {
         input.applicationEpoch = remoteApplications.selection?.epoch
         input.keyCode = keyCode
         input.flags = flags
-        if let message = try? Wire.json(.input, input) { peer.send(message) }
+        sendInput(input, to: peer)
     }
 
     var canSwitchInputSource: Bool {
@@ -284,9 +296,7 @@ extension MobileViewerSession {
         var input = RemoteInput(kind: kind)
         input.applicationEpoch = remoteApplications.selection?.epoch
         input.independentCapsLock = true
-        if let msg = try? Wire.json(.input, input) {
-            peer.send(msg)
-        }
+        sendInput(input, to: peer)
     }
 
     /// Routes local text commits without carrying shortcut modifiers into IME candidates.
@@ -382,16 +392,7 @@ extension MobileViewerSession {
         var input = base
         input.applicationEpoch = remoteApplications.selection?.epoch
         input.pointerSequence = inputState.advance()
-        guard (try? input.validate()) != nil else { return }
-
-        if !flush,
-           (input.kind == .move || input.kind == .drag || input.kind == .scroll),
-           mediaSession?.sendInteractiveInput(input) == true {
-            return
-        }
-        if let msg = try? Wire.json(.input, input) {
-            peer.send(msg)
-        }
+        sendInput(input, to: peer, flushMotion: flush)
     }
 
     func requestIndependentCursorIfNeeded() {

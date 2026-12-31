@@ -118,6 +118,7 @@ const EXTERNAL_SIZE: (u32, u32) = (320, 240);
 
 /// Stands in for capture and encoding: replays recorded encoder output from its first keyframe.
 struct ReplayHost {
+    synthetic_stream_canvas: bool,
     synthetic_input_block: bool,
     size: (u32, u32),
     replay: Arc<Mutex<Replay>>,
@@ -138,6 +139,10 @@ struct ReplayHost {
 }
 
 impl HostPlatform for ReplayHost {
+    fn uses_stream_canvas(&self) -> bool {
+        self.synthetic_stream_canvas
+    }
+
     fn supports_adaptive_video(&self) -> bool {
         self.live_bitrate
     }
@@ -187,7 +192,7 @@ impl HostPlatform for ReplayHost {
         replay.next = 0;
         let (width, height) = settings.dimensions(size.0, size.1);
         Ok(DisplaySwitch::Applied(VideoStreamState {
-            canvas_generation: None,
+            canvas_generation: std::num::NonZeroU32::new(u32::from(self.synthetic_stream_canvas)),
             canvas_binding: None,
             settings,
             width: i64::from(width),
@@ -202,7 +207,13 @@ impl HostPlatform for ReplayHost {
         }
         let size = self.display_size()?;
         let (width, height) = settings.dimensions(size.0, size.1);
-        let stream = VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) };
+        let stream = VideoStreamState {
+            canvas_generation: std::num::NonZeroU32::new(u32::from(self.synthetic_stream_canvas)),
+            canvas_binding: None,
+            settings,
+            width: i64::from(width),
+            height: i64::from(height),
+        };
         let mut replay = self.replay.lock().unwrap();
         replay.sink = Some(frames);
         replay.next = 0;
@@ -422,6 +433,7 @@ async fn run_host(arguments: &HashMap<String, String>) -> Result<()> {
         let (commands, command_queue) = mpsc::unbounded_channel();
         let clipboard = arguments.get("synthetic-clipboard").map(|directory| SyntheticClipboard::new(directory));
         let mut platform = ReplayHost {
+            synthetic_stream_canvas: arguments.contains_key("synthetic-stream-canvas"),
             synthetic_input_block: arguments.contains_key("synthetic-input-block"),
             size: (width, height),
             replay: replay.clone(),

@@ -77,6 +77,7 @@ public struct ReliableInputSender {
     public mutating func send(_ input: RemoteInput, now: TimeInterval, datagramsAvailable: Bool,
                               recentLoss: Bool = false) throws -> [Output] {
         var input = input
+        guard nextSequence < UInt64.max else { throw DeskError.invalid("输入序号已用尽，请重新连接") }
         input.reliableSequence = nextSequence
         let data = try JSONEncoder().encode(input)
         nextSequence += 1
@@ -183,9 +184,19 @@ public final class ReliableInputReceiver: @unchecked Sendable {
     private static let window: UInt64 = 256
     private let lock = NSLock()
     private var applied: UInt64 = 0
-    private var waiting: [UInt64: RemoteInput] = [:]
+    private var waiting: [UInt64: (RemoteInput, SessionPermissionTicket?)] = [:]
+    private let authorize: (@Sendable (RemoteInput) -> SessionPermissionTicket?)?
 
-    public init() {}
+    public init(authorize: (@Sendable (RemoteInput) -> SessionPermissionTicket?)? = nil) {
+        self.authorize = authorize
+    }
+
+    public func discardWaiting() {
+        lock.withLock {
+            applied = max(applied, waiting.keys.max() ?? 0)
+            waiting.removeAll()
+        }
+    }
 
     /// The highest sequence applied without a gap.
     public var acknowledged: UInt64 { lock.withLock { applied } }
@@ -195,9 +206,12 @@ public final class ReliableInputReceiver: @unchecked Sendable {
         guard let sequence = input.reliableSequence else { return }
         lock.withLock {
             guard sequence > applied, sequence - applied <= Self.window else { return }
-            waiting[sequence] = input
-            while let next = waiting.removeValue(forKey: applied + 1) {
+            if waiting[sequence] == nil { waiting[sequence] = (input, authorize?(input)) }
+            while applied < .max, let (next, ticket) = waiting.removeValue(forKey: applied + 1) {
                 applied += 1
+                // Never grant an out-of-order event a new permission revision
+                // merely because its missing predecessor arrived after re-grant.
+                if let authorize, ticket == nil || authorize(next) != ticket { continue }
                 deliver(next)
             }
         }

@@ -530,6 +530,8 @@ public struct RemoteInput: Codable, Sendable {
     public var gesturePhase: ScrollPhase?
     // Only after negotiating reliableInputV1: the order of inputs that may arrive on the datagram or the control path.
     public var reliableSequence: UInt64?
+    /// Preserved on TLS handoff so an old click cannot target a new display.
+    public var inputStreamV1: CursorStreamBinding?
 
     public init(kind: Kind) { self.kind = kind }
 
@@ -595,7 +597,10 @@ public struct RemoteInput: Codable, Sendable {
                   !applicationText.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
             else { throw DeskError.invalid("独立窗口输入无效") }
         }
-        guard reliableSequence != 0 else { throw DeskError.invalid("远端输入序号无效") }
+        guard reliableSequence != 0,
+              reliableSequence == nil || ![.move, .drag, .switchInputSource].contains(kind),
+              inputStreamV1.map({ $0.codecEpoch > 0 && $0.transportEpoch > 0 }) ?? true
+        else { throw DeskError.invalid("远端输入序号或画面标识无效") }
         let isPointerOrGestureKind = [.move, .drag, .down, .up, .scroll, .magnify, .rotate, .smartMagnify].contains(kind)
         if let pointerSequence {
             guard pointerSequence > 0, isPointerOrGestureKind else {

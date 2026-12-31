@@ -94,6 +94,47 @@ func runReliableInputChecks() {
         try rejects("Short acknowledgement") { _ = try ReliableInputDatagram.decodeAcknowledgement(Data([1])) }
     }
 
+    run("Reliable input stream binding is optional, consistent, and survives handoff") {
+        let request = MediaControl(.request, datagramInteractive: true, reliableInputV1: true, streamInputV1: true)
+        try check(MediaControl.read(request.message().payload).streamInputV1 == true, "Missing canvas capability")
+        try rejects("Canvas without reliable input") { try MediaControl(.request, datagramInteractive: true, streamInputV1: true).validate() }
+        try rejects("Canvas outside negotiation") { try MediaControl(.stats, sessionID: UUID(), encodeMilliseconds: 1, streamInputV1: true).validate() }
+        var input = RemoteInput(kind: .down)
+        let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 2)
+        input.inputStreamV1 = CursorStreamBinding(stream)
+        var sender = ReliableInputSender(maximumDatagramBytes: 1100)
+        let outputs = try sender.send(input, now: 0, datagramsAvailable: true)
+        guard case .datagram(let packet) = outputs.first,
+              case .control(let bytes) = sender.handOff().first else { throw DeskError.invalid("No fallback") }
+        let datagram = try ReliableInputDatagram.decode(packet)[0]
+        let fallback = try Wire.readJSON(RemoteInput.self, bytes)
+        try check(datagram.inputStreamV1?.stream == stream && fallback.inputStreamV1 == datagram.inputStreamV1
+            && fallback.reliableSequence == datagram.reliableSequence, "Stream changed across handoff")
+        for kind in [RemoteInput.Kind.move, .drag, .switchInputSource] {
+            var invalid = RemoteInput(kind: kind); invalid.reliableSequence = 1
+            try rejects("Motion or source change used the reliable lane") { try invalid.validate() }
+        }
+    }
+
+    run("Reliable input pending events cannot cross release or a permission revision") {
+        let binding = SessionPermissionBinding(actorID: "viewer", targetID: "host")
+        let gate = SessionPermissionGate(binding: binding, permissions: [.view, .input])
+        let receiver = ReliableInputReceiver { _ in gate.authorize(.input, for: binding) }
+        var applied: [UInt64] = []
+        func send(_ sequence: UInt64) {
+            var input = RemoteInput(kind: .keyDown); input.reliableSequence = sequence
+            receiver.accept(input) { applied.append($0.reliableSequence!) }
+        }
+        send(2)
+        _ = gate.replace(.view)
+        send(3)
+        _ = gate.replace([.view, .input])
+        send(2); send(1); send(5)
+        receiver.discardWaiting()
+        send(4); send(5); send(6)
+        try check(applied == [1, 6] && receiver.acknowledged == 6, "Stale key after re-grant or release")
+    }
+
     run("Reliable input over a clean datagram path never touches the control connection") {
         var link = ReliableInputLink()
         for key in keys { try link.press(key); try link.advance(0.02) }

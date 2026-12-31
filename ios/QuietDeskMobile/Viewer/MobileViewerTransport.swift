@@ -216,6 +216,7 @@ extension MobileViewerSession {
         fileReviewFailure = nil
         let clip = clipboardCoordinator
         let bridge = relayBridge
+        textTransmission.mediaSession = nil
         mediaSession = nil
         controlPeer = nil
         clipboardCoordinator = nil

@@ -209,6 +209,19 @@ class GitDetectionTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 rc.detect_changes(self.repo, releases, wrong, "v0.8.8")
 
+    def test_single_platform_artifacts_need_no_existing_release(self):
+        self._commit("README.md", "initial", "base")
+        for target in rc.TARGETS:
+            with self.subTest(target=target):
+                args = self.repo, {}, "", "v0.8.9", target
+                result = rc.detect_changes(*args, package_only=True)
+                self.assertEqual(result["built_targets"], [target])
+                summary = rc.format_detect_summary(result, "v0.8.9")
+                self.assertIn("artifacts only", summary)
+                self.assertNotIn("carry forward", summary)
+                with self.assertRaisesRegex(ValueError, "first release"):
+                    rc.detect_changes(*args)
+
     def test_doc_only_skips_and_linux_update_signs_only_its_own_manifest(self):
         self._commit("README.md", "base", "base")
         self._git("tag", "v0.8.5")

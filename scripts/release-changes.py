@@ -351,13 +351,13 @@ def check_baseline(inventory: dict, stable_tag: str, current_tag: str):
 
 
 def detect_changes(root: Path, inventory: dict, stable_tag: str, current_tag: str,
-                   targets_arg: str = "auto", ref: str = "HEAD") -> dict:
+                   targets_arg: str = "auto", ref: str = "HEAD", *, package_only: bool = False) -> dict:
     mode, manual_targets = parse_targets_argument(targets_arg)
     check_baseline(inventory, stable_tag, current_tag)
     merged = set(git(root, "tag", "--merged", ref, "--list", "v*").splitlines())
     if stable_tag and stable_tag not in merged:
         raise ValueError("The stable release must be an ancestor of this candidate")
-    if not stable_tag and mode == "manual" and set(manual_targets) != ALL_TARGETS:
+    if not package_only and not stable_tag and mode == "manual" and set(manual_targets) != ALL_TARGETS:
         raise ValueError("The first release must build all targets")
 
     # A manual release might have skipped relevant changes. Diff each target
@@ -370,7 +370,7 @@ def detect_changes(root: Path, inventory: dict, stable_tag: str, current_tag: st
         if mode == "all" or target in manual_targets:
             triggers[target] = ["manual selection"]
         elif mode == "manual":
-            if tag not in merged:
+            if not package_only and tag not in merged:
                 raise ValueError(f"No stable package to carry forward for {target}")
             triggers[target] = []
         elif tag not in merged:
@@ -385,6 +385,7 @@ def detect_changes(root: Path, inventory: dict, stable_tag: str, current_tag: st
     return {
         **{target: bool(triggers[target]) for target in TARGETS},
         "mode": "auto-initial" if mode == "auto" and not stable_tag else mode,
+        "package_only": package_only,
         "any_release": bool(built),
         "any_client": bool(CLIENT_SET.intersection(built)),
         "built_targets": built,
@@ -397,16 +398,21 @@ def detect_changes(root: Path, inventory: dict, stable_tag: str, current_tag: st
 
 def format_detect_summary(detection: dict, current_tag: str = "") -> str:
     lines = ["### Release target detection", ""]
+    package_only = detection.get("package_only", False)
+    if package_only:
+        lines.append("Actions artifacts only. This run will not create a tag or release.")
+        lines.append("")
     if current_tag:
-        lines.append(f"- Candidate tag: `{current_tag}`")
+        label = "Package version" if package_only else "Candidate tag"
+        lines.append(f"- {label}: `{current_tag}`")
     lines.append(f"- Mode: `{detection['mode']}`")
-    lines.append(f"- Baseline tag: `{detection['previous_tag'] or 'none (full build)'}`")
+    lines.append(f"- Baseline tag: `{detection['previous_tag'] or 'none'}`")
     lines.append(f"- Changed files since baseline: `{len(detection['changed_files'])}`")
     lines.append("")
     lines.append("| Target | Last stable package | Action | Sample trigger |")
     lines.append("| --- | --- | --- | --- |")
     for target in TARGETS:
-        action = "Build" if detection[target] else "Skip (carry forward)"
+        action = "Build" if detection[target] else ("Skip" if package_only else "Skip (carry forward)")
         triggers = detection["triggers"].get(target) or []
         if triggers:
             sample = ", ".join(f"`{item}`" for item in triggers[:3])
@@ -624,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
     detect_cmd.add_argument("--releases-json", type=Path, required=True)
     detect_cmd.add_argument("--ref", default="HEAD")
     detect_cmd.add_argument("--github-output", action="store_true")
+    detect_cmd.add_argument("--package-only", action="store_true", help="Build artifacts without carrying manifests or reserving a tag")
     detect_cmd.add_argument("--summary-file", default="")
 
     package_cmd = subparsers.add_parser("stable-package", help="Find last stable package tag, empty if none")
@@ -657,7 +664,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "detect":
             detection = detect_changes(args.root, stable_inventory(args.releases_json), args.stable_tag,
-                                       args.current_tag, targets_arg=args.targets, ref=args.ref)
+                                       args.current_tag, targets_arg=args.targets, ref=args.ref,
+                                       package_only=args.package_only)
             if args.github_output:
                 output_path = os.environ.get("GITHUB_OUTPUT")
                 if not output_path:

@@ -13,6 +13,10 @@ on:
         type: choice
         options: [all, auto, macos, windows, ios, android, linux, relay]
         default: all
+      package_only:
+        description: Keep packages as Actions artifacts only, without a tag or release draft
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -81,12 +85,15 @@ jobs:
         env:
           STABLE_TAG: ${{ steps.baseline.outputs.stable }}
           INPUT_TARGETS: ${{ inputs.targets }}
+          PACKAGE_ONLY: ${{ inputs.package_only }}
           CURRENT_TAG: ${{ steps.version.outputs.tag }}
         run: |
+          args=()
+          if [[ "$PACKAGE_ONLY" == true ]]; then args+=(--package-only); fi
           python3 scripts/release-changes.py detect \
             --targets "$INPUT_TARGETS" --stable-tag "$STABLE_TAG" \
             --releases-json "$RUNNER_TEMP/quietdesk-releases.json" \
-            --current-tag "$CURRENT_TAG" --github-output --summary-file "$GITHUB_STEP_SUMMARY"
+            --current-tag "$CURRENT_TAG" --github-output --summary-file "$GITHUB_STEP_SUMMARY" "${args[@]}"
 
   select-macos:
     needs: release-version
@@ -603,7 +610,7 @@ jobs:
   release:
     needs: [release-version, relay-docker, linux-packages, linux-client, windows-installer, macos-package, ios-package, android-package]
     if: >-
-      always() && !cancelled()
+      always() && !cancelled() && !inputs.package_only
       && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success'
       && needs.release-version.outputs.any_release == 'true'

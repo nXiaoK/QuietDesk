@@ -100,11 +100,18 @@ class CandidateTests(unittest.TestCase):
         for item in ("workflow_dispatch:", "fetch-depth: 0", "--draft --prerelease", "--stable-tag",
                      "scripts/check-public-archive.py", "scripts/candidate.py seal", "validate-carried-manifest",
                      "prepare-macos-delta.py", "verify-windows", "verify-ios", "verify-android", "check-key",
-                     "QUIETDESK_REQUIRE_CERT: '1'", 'test -n "$QUIETDESK_SIGNING_LEAF_SHA1"',
+                     "QUIETDESK_REQUIRE_CERT: '1'", "QUIETDESK_REQUIRE_SELF_SIGNED: '1'",
+                     'test -n "$QUIETDESK_SIGNING_LEAF_SHA1"',
                      'test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"', "--platform relay"):
             self.assertIn(item, release)
         self.assertEqual(release.count("set -o pipefail\n          gh api --paginate"), 2)
         self.assertEqual(release.count("missing release pages"), 2)
+        packages, publish = release.split("\n  release:\n")
+        self.assertIn("PACKAGE_ONLY: ${{ inputs.package_only }}", packages)
+        self.assertIn("args+=(--package-only)", packages)
+        self.assertNotIn("contents: write", packages)
+        self.assertNotIn("gh release create", packages)
+        self.assertIn("!inputs.package_only", publish.split("runs-on:")[0])
         for forbidden in ("\n  push:", "--latest", "--draft=false", "--cleanup-tag",
                           "packages: write", "NOTARY_KEY", "DEVELOPER_ID", "release delete"):
             self.assertNotIn(forbidden, release)

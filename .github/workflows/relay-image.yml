@@ -32,13 +32,15 @@ jobs:
         with:
           go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
       - name: Verify signed offline images and publish the stable multi-platform index
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/publish_relay_image.py
+        shell: bash
+        run: |
+          # Use the hosted runner's Docker CLI and Buildx under the repository's Actions allowlist.
+          docker buildx version
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/relay-docker.XXXXXXXX")"
+          export DOCKER_CONFIG
+          trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          python3 scripts/publish_relay_image.py

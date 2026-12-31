@@ -77,9 +77,13 @@ class CandidateTests(unittest.TestCase):
                 self.assertTrue(events)
                 if path.name == "relay-image.yml":
                     self.assertEqual(events, {"release:", "workflow_dispatch:"})
+                    # Only GitHub-owned actions are needed to publish the existing archives.
+                    self.assertEqual(re.findall(r"(?m)^ +- uses: ([^@]+)@", source),
+                                     ["actions/checkout", "actions/setup-go"])
                     for guard in ("types: [published, released]", "!github.event.release.draft",
                                   "!github.event.release.prerelease", "github.ref == 'refs/heads/main'",
                                   "github.repository == 'nXiaoK/QuietDesk'", "ref: main",
+                                  "docker buildx version", "docker login ghcr.io", "--password-stdin",
                                   "scripts/publish_relay_image.py", "packages: write"):
                         self.assertIn(guard, source)
                 else:

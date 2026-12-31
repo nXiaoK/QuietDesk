@@ -251,11 +251,12 @@ impl Canvas {
         let width = (frame.width as f64 * scale).round().max(1.0) as usize;
         let height = (frame.height as f64 * scale).round().max(1.0) as usize;
         let mut pixels = Vec::with_capacity(width * height * 4);
+        let source = frame.pixels()?;
         for y in 0..height {
             let row = y * frame.height / height * frame.width;
             for x in 0..width {
                 let offset = (row + x * frame.width / width) * 4;
-                pixels.extend_from_slice(&frame.bgra[offset..offset + 4]);
+                pixels.extend_from_slice(&source[offset..offset + 4]);
             }
         }
         Some((pixels, width as i32, height as i32))

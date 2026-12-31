@@ -10,6 +10,44 @@ use quietdesk_core::media::MediaFrameHeader;
 use uuid::Uuid;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 
+#[test]
+#[ignore = "requires a physical D3D11 video processor and Media Foundation H.264 decoder"]
+fn gpu_decoder_preserves_held_picture_and_readback_during_pool_reuse() {
+    use crate::win::codec::{DecodedPicture, MediaFoundation, VideoDecoder};
+    use quietdesk_core::video::VideoPacket;
+    let _com = crate::win::util::Com::enter();
+    let _mf = MediaFoundation::start().unwrap();
+    let mut decoder = VideoDecoder::gpu(VideoCodec::H264, None).unwrap();
+    let mut held = Vec::new();
+    for luma in [32, 208] {
+        let packet = VideoPacket::h264(1, link::encode(luma));
+        let data = packet.decoder_bytes().unwrap();
+        let before = held.len();
+        for _ in 0..3 {
+            decoder
+                .decode_media(&data, &packet.sps, |picture| {
+                    let DecodedPicture::Texture { surface, size, .. } = picture else { panic!("GPU did not produce a texture") };
+                    assert_eq!(size, (link::WIDTH, link::HEIGHT));
+                    if held.len() == before {
+                        held.push(surface);
+                    }
+                })
+                .unwrap();
+            if held.len() > before {
+                break;
+            }
+        }
+        assert!(held.len() > before);
+    }
+    for (frame, expected) in held.iter().zip([19, 224]) {
+        let image = frame.readback((link::WIDTH, link::HEIGHT)).unwrap();
+        assert!(image[0..3].iter().all(|v| v.abs_diff(expected) < 20));
+        assert!(frame.readback((link::WIDTH / 2, link::HEIGHT)).is_err());
+    }
+    held[0].disable();
+    assert!(!held[1].usable());
+}
+
 struct Pair {
     host: Handoff,
     viewer: ViewerHandoff,

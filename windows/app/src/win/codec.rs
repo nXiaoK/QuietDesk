@@ -1,5 +1,6 @@
 //! H.264, HEVC and AV1 through Windows Media Foundation transforms.
 
+use super::gpu_viewer::{DecoderDevice, Surface};
 use super::util::failed;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::messages::{StreamSettings, VideoCodec};
@@ -517,9 +518,25 @@ mod decoder_tests {
     }
 }
 
-/// The Microsoft H.264 decoder in low-latency mode, producing NV12 in system memory.
+pub(super) enum DecodedPicture<'a> {
+    Pixels(Picture<'a>),
+    Texture { surface: std::sync::Arc<Surface>, size: (usize, usize), time: Option<i64>, converting: std::time::Instant },
+}
+
+impl DecodedPicture<'_> {
+    pub(super) fn time(&self) -> Option<i64> {
+        match self {
+            Self::Pixels(picture) => picture.sample_time,
+            Self::Texture { time, .. } => *time,
+        }
+    }
+}
+
+/// The ordinary path produces system memory. Interactive viewers may
+/// negotiate D3D11 surfaces on a fresh transform at a stream boundary.
 pub struct VideoDecoder {
     transform: IMFTransform,
+    gpu: Option<DecoderDevice>,
     layout: Layout,
     next_sample_time: i64,
     sps: Vec<u8>,
@@ -538,14 +555,34 @@ impl VideoDecoder {
 
     pub fn new() -> Result<Self> {
         let transform = unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }.map_err(failed("创建 H.264 解码器"))?;
-        Self::configure(transform, VideoCodec::H264, false)
+        Self::configure(transform, VideoCodec::H264, false, None)
     }
 
     pub(super) fn open_codec(activate: &IMFActivate, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         let transform = unsafe { activate.ActivateObject() }.map_err(failed("创建视频解码器"))?;
         // Give each media epoch its own transform, even when the activation object is reused.
         unsafe { activate.DetachObject() }.map_err(failed("分离视频解码器"))?;
-        Self::configure(transform, codec, main10_pq)
+        Self::configure(transform, codec, main10_pq, None)
+    }
+
+    pub(super) fn gpu(codec: VideoCodec, activate: Option<&IMFActivate>) -> Result<Self> {
+        if !matches!(codec, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1) {
+            return Err(DeskError::platform("不支持的 GPU 解码格式"));
+        }
+        let transform: IMFTransform = if codec == VideoCodec::H264 {
+            unsafe { CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }.map_err(failed("创建硬件视频解码器"))?
+        } else {
+            let activate = activate.ok_or_else(|| DeskError::platform("硬件视频解码器不可用"))?;
+            let transform = unsafe { activate.ActivateObject() }.map_err(failed("创建硬件视频解码器"))?;
+            unsafe { activate.DetachObject() }.map_err(failed("分离硬件视频解码器"))?;
+            transform
+        };
+        let device = DecoderDevice::bind(&transform)?;
+        Self::configure(transform, codec, false, Some(device))
+    }
+
+    pub(super) fn gpu_bound(&self) -> bool {
+        self.gpu.is_some()
     }
 
     pub(super) fn probe_codec(codec: VideoCodec, main10_pq: bool, mut render: impl FnMut(Picture) -> bool) -> Option<IMFActivate> {
@@ -592,7 +629,7 @@ impl VideoDecoder {
         })
     }
 
-    fn configure(transform: IMFTransform, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
+    fn configure(transform: IMFTransform, codec: VideoCodec, main10_pq: bool, gpu: Option<DecoderDevice>) -> Result<Self> {
         unsafe {
             // Without this the decoder holds frames back for reordering the stream never uses.
             let attributes = transform.GetAttributes().ok();
@@ -614,7 +651,7 @@ impl VideoDecoder {
             }
             input.SetUINT64(&MF_MT_FRAME_RATE, pack(Self::CLOCK_RATE, 1)).map_err(failed("配置解码时间基准"))?;
             transform.SetInputType(0, &input, 0).map_err(failed("配置 视频解码器"))?;
-            let mut decoder = Self { transform, layout: Layout::default(), next_sample_time: 0, sps: Vec::new(), sps_color: Nv12Color::Bt709, main10_pq };
+            let mut decoder = Self { transform, gpu, layout: Layout::default(), next_sample_time: 0, sps: Vec::new(), sps_color: Nv12Color::Bt709, main10_pq };
             decoder.choose_output().map_err(failed("配置 视频解码输出"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(failed("启动 视频解码器"))?;
             decoder.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(failed("启动 视频解码器"))?;
@@ -658,6 +695,9 @@ impl VideoDecoder {
                 Ok(()) if area.Area.cx > 0 && area.Area.cy > 0 => (area.Area.cx as usize, area.Area.cy as usize),
                 _ => (coded_width, coded_height),
             };
+            if self.gpu.is_some() && (area.OffsetX.value != 0 || area.OffsetX.fract != 0 || area.OffsetY.value != 0 || area.OffsetY.fract != 0) {
+                return Err(E_INVALIDARG.into());
+            }
             let row_bytes = coded_width * if self.main10_pq { 2 } else { 1 };
             let stride = output.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(row_bytes, |stride| (stride as i32).unsigned_abs() as usize);
             let maximum_edge = StreamSettings::NATIVE_LONGEST_EDGE as usize;
@@ -689,6 +729,17 @@ impl VideoDecoder {
 
     /// Decodes one access unit and hands every picture it completes to `picture`.
     pub fn decode(&mut self, annex_b: &[u8], sps: &[u8], mut picture: impl FnMut(Picture)) -> Result<()> {
+        if self.gpu_bound() {
+            return Err(DeskError::platform("此解码器需要纹理输出"));
+        }
+        self.decode_media(annex_b, sps, |output| {
+            if let DecodedPicture::Pixels(pixels) = output {
+                picture(pixels);
+            }
+        })
+    }
+
+    pub(super) fn decode_media(&mut self, annex_b: &[u8], sps: &[u8], mut picture: impl FnMut(DecodedPicture)) -> Result<()> {
         unsafe {
             let sample = sample_with(annex_b, self.next_sample_time, Self::SAMPLE_DURATION).map_err(failed("准备解码输入"))?;
             self.next_sample_time += Self::SAMPLE_DURATION;
@@ -722,20 +773,30 @@ impl VideoDecoder {
                     continue;
                 }
                 let sample_time = output.GetSampleTime().ok();
+                let color = layout.color.unwrap_or(self.sps_color);
+                if let Some(gpu) = &mut self.gpu {
+                    if color != Nv12Color::Bt709 || self.main10_pq {
+                        return Err(DeskError::platform("此色彩模式需要兼容解码"));
+                    }
+                    let converting = std::time::Instant::now();
+                    let surface = gpu.convert(&output, (layout.width as u32, layout.height as u32)).map_err(failed("转换解码纹理"))?;
+                    picture(DecodedPicture::Texture { surface, size: (layout.width, layout.height), time: sample_time, converting });
+                    continue;
+                }
                 let locked = LockedOutput::new(&output).map_err(failed("读取解码输出"))?;
                 let bytes = locked.bytes();
                 let chroma_start = layout.stride * layout.coded_height;
                 let row_bytes = layout.width * if self.main10_pq { 2 } else { 1 };
                 if bytes.len() >= chroma_start + layout.stride * (layout.height / 2 - 1) + row_bytes {
-                    picture(Picture {
+                    picture(DecodedPicture::Pixels(Picture {
                         sample_time,
                         luma: Plane { data: &bytes[..chroma_start], stride: layout.stride },
                         chroma: Plane { data: &bytes[chroma_start..], stride: layout.stride },
                         width: layout.width,
                         height: layout.height,
-                        color: layout.color.unwrap_or(self.sps_color),
+                        color,
                         main10_pq: self.main10_pq,
-                    });
+                    }));
                 } else {
                     log::warn!(
                         "decoded buffer of {} bytes does not hold a {}x{} picture with stride {}",

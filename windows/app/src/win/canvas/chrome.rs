@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteObject,
@@ -557,7 +557,7 @@ impl Chrome {
         Some(TopBarAction::DismissPopover)
     }
 
-    pub(super) unsafe fn paint_bands(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, client: RECT, viewport: RECT) {
+    pub(super) unsafe fn paint_bands(&self, target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, client: RECT, viewport: RECT) {
         unsafe {
             let fill = |top: i32, bottom: i32, surface| {
                 if bottom <= top {
@@ -591,7 +591,7 @@ impl Chrome {
         }
     }
 
-    pub(super) unsafe fn paint_placeholder(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT) {
+    pub(super) unsafe fn paint_placeholder(&self, target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT) {
         unsafe {
             brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Preview)));
             target.FillRectangle(

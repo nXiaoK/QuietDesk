@@ -29,6 +29,7 @@ pub mod displays;
 mod file_viewer;
 mod gesture_host;
 mod gpu_video;
+mod gpu_viewer;
 mod host_cursor;
 mod id_session;
 pub mod local_mute;

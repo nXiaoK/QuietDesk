@@ -57,7 +57,7 @@ impl Chrome {
     }
 
     /// A pinned readout folds away while its one expanded card is visible.
-    pub(in crate::win::canvas) unsafe fn paint_link_card(&self, target: &ID2D1HwndRenderTarget, client: RECT, viewport: RECT, painted: bool) {
+    pub(in crate::win::canvas) unsafe fn paint_link_card(&self, target: &ID2D1RenderTarget, client: RECT, viewport: RECT, painted: bool) {
         let px = |n| self.theme.scale(n);
         let open = self.network_popover_open;
         if !open && !(painted && self.hud_visible) {

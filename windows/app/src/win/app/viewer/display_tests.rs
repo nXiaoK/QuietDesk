@@ -3,6 +3,19 @@ use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::video::EncodedFrame;
 
 #[test]
+fn cpu_readback_validates_the_entire_image_and_keeps_the_published_lease() {
+    let mut frame = Frame { width: 2, height: 2, bgra: Arc::new(vec![1; 16]), ..Frame::default() };
+    let pixels = frame.pixels().unwrap();
+    assert!(Arc::ptr_eq(&pixels, &frame.bgra));
+    frame.width = 4;
+    assert!(frame.pixels().is_none());
+    frame.width = usize::MAX;
+    assert!(frame.pixels().is_none());
+    frame.bgra = Arc::default();
+    assert_eq!(&*pixels, &[1; 16]);
+}
+
+#[test]
 fn pointer_scale_follows_desktop_coordinates_not_the_current_stream_resolution() {
     let mut screen = RemoteDisplayInfo::new(7, "Retina", 3840, 2160, true);
     let legacy = DisplayGeometry::selected(&[screen.clone()], Some(7), 1);

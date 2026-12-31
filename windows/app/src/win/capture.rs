@@ -114,7 +114,7 @@ struct Gdi {
     desktop: u32,
 }
 
-fn create_device(adapter: Option<&IDXGIAdapter>) -> Result<ID3D11Device> {
+pub(super) fn create_device(adapter: Option<&IDXGIAdapter>) -> Result<ID3D11Device> {
     let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
     let bgra = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     let create = |flags| {

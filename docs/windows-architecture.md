@@ -22,6 +22,14 @@ Windows x64 与 ARM64 共用 Rust 宿主、Tauri 工作台和 Win32 原生会话
 | 显示和操作 | [顶栏](../windows/app/src/win/canvas/chrome.rs)在窗口和全屏共用布局。安全、当前线路、RTT、费用和媒体状态由会话驱动。未测得的指标不显示为健康。[工具抽屉](../windows/app/src/win/canvas/drawer.rs)和[画板](../windows/app/src/win/canvas/ink.rs)依据权限开放，并在会话变化时清理陈旧输入。 |
 | 恢复 | [运行时](../windows/app/src/session_runtime.rs)与[重连策略](../windows/core/src/reliability.rs)区分可重试的网络错误、明确拒绝及用户取消。退出控制、失去焦点和切换会话时要释放按键状态。 |
 
+### 主控端的 GPU 显示
+
+交互会话在新流的首个关键帧上尝试 [D3D11 解码与显示](../windows/app/src/win/gpu_viewer.rs)。普通 BT.709 NV12 可从解码器的纹理数组直接转入 GPU 上的 BGRA 纹理，Direct2D 与视频处理器使用同一设备。已显示、正在绘制和等待发布的纹理各自保留引用。重绘、光标与标注仍走原窗口逻辑。截图和桌面预览只在原有条件允许时回读。
+
+Main10 PQ、Display P3、旧协议及不支持该转换的设备保留兼容管线。开流失败时用原关键帧重试，播放中的设备失败会请求恢复并在当前连接停用 GPU 路径。可在启动前设置进程环境变量 `QUIETDESK_DISABLE_GPU_VIEWER=1` 做同机对照，退出并移除变量即可恢复自动选择。日志需要同时出现 `D3D11 decoded opening` 和 `DXGI presentation target` 才能确认两段都已初始化。绘制耗时统计只覆盖 CPU 调用和提交。
+
+在有物理 GPU 的隔离 Windows 桌面，可在 `windows` 目录执行 `cargo test --locked -p quietdesk-app --lib gpu_decoder_preserves -- --ignored` 检查合成视频的颜色、在途纹理复用与读回。另需实际检查缩放、跨屏、全屏、设备丢失及重新连接。
+
 ## 进程与权限
 
 - 常规程序操作当前交互桌面。登录服务使用独立安装路径检查、账号状态和日志。启用前检查[安装归属](../windows/app/src/unattended_install.rs)，操作时再次核对。锁屏、UAC 和快速用户切换的验证需记录是普通程序还是登录服务。

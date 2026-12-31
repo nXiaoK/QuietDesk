@@ -1,6 +1,6 @@
 //! One viewer lifetime, with separate network attempts, decoder state and committed frames.
 use super::{DiagnosticControlRoute, DiagnosticRouteSelection, ViewerTarget, open_clipboard};
-use crate::win::codec::{MediaFoundation, Picture, VideoDecoder};
+use crate::win::codec::{DecodedPicture, MediaFoundation, Picture, VideoDecoder};
 use crate::win::diagnostic_export::{DecodeTiming, FrameTiming};
 use crate::win::util::Com;
 use quietdesk_core::account_relay::ExchangePeer;
@@ -34,6 +34,7 @@ pub struct Frame {
     pub height: usize,
     /// Rows of `width * 4` bytes, top down.
     pub bgra: Arc<Vec<u8>>,
+    pub(in crate::win) texture: Option<Arc<crate::win::gpu_viewer::Surface>>,
     /// Counts pictures, so a reader can tell whether it has drawn this one.
     pub serial: u64,
     pub(in crate::win) timing: Option<FrameTiming>,
@@ -69,8 +70,32 @@ impl DisplayGeometry {
 }
 
 impl Frame {
+    fn update_media(&mut self, picture: DecodedPicture<'_>) {
+        match picture {
+            DecodedPicture::Pixels(pixels) => self.update(pixels),
+            DecodedPicture::Texture { surface, size, converting, .. } => {
+                let converted = WallInstant::now();
+                (self.width, self.height) = size;
+                self.tone_mapped_pq = false;
+                self.bgra = Arc::default();
+                self.texture = Some(surface);
+                self.timing = Some(FrameTiming { decode: None, converting, converted, published: converted });
+            }
+        }
+    }
+
+    pub(in crate::win) fn pixels(&self) -> Option<Arc<Vec<u8>>> {
+        let expected = self.width.checked_mul(self.height)?.checked_mul(4)?;
+        if let Some(texture) = &self.texture {
+            texture.readback((self.width, self.height)).ok()
+        } else {
+            (expected == self.bgra.len()).then(|| self.bgra.clone())
+        }
+    }
+
     fn update(&mut self, picture: Picture<'_>) {
         let converting = WallInstant::now();
+        self.texture = None;
         self.width = picture.width;
         self.height = picture.height;
         if Arc::get_mut(&mut self.bgra).is_none() {
@@ -89,7 +114,8 @@ impl Frame {
     }
 
     pub(in crate::win) fn for_upload(&self, uploaded: Option<u64>) -> Option<Self> {
-        (uploaded != Some(self.serial) && self.width > 0 && self.height > 0 && self.bgra.len() == self.width * self.height * 4).then(|| self.clone())
+        (uploaded != Some(self.serial) && self.width > 0 && self.height > 0 && (self.texture.is_some() || self.bgra.len() == self.width * self.height * 4))
+            .then(|| self.clone())
     }
 
     fn present(&mut self, next: &mut Self) {
@@ -103,6 +129,10 @@ impl Frame {
 
 /// Where a viewer session reports to. Called from the network and decode threads.
 pub trait ViewerSink: Send + Sync + 'static {
+    fn accepts_gpu_frames(&self) -> bool {
+        false
+    }
+    fn recover_decoder(&self, _receipt: DecodeReceipt) {}
     fn session_tools(&self) -> bool {
         false
     }

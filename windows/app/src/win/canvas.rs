@@ -95,6 +95,7 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
 /// What the session threads leave for the window thread.
 enum Notice {
+    RecoverDecoder(quietdesk_core::media::DecodeReceipt),
     Application(Box<applications::Event>),
     Session(ViewerEvent),
     QualitySelection(Option<VideoScenario>, bool),
@@ -186,6 +187,14 @@ impl Mailbox {
 }
 
 impl ViewerSink for Mailbox {
+    fn accepts_gpu_frames(&self) -> bool {
+        true
+    }
+
+    fn recover_decoder(&self, receipt: quietdesk_core::media::DecodeReceipt) {
+        self.enqueue(Notice::RecoverDecoder(receipt));
+    }
+
     fn session_tools(&self) -> bool {
         true
     }
@@ -514,6 +523,8 @@ struct Canvas {
     mailbox: Arc<Mailbox>,
     generation: u64,
     target: Option<(ID2D1HwndRenderTarget, ID2D1SolidColorBrush)>,
+    gpu_target: Option<super::gpu_viewer::Presentation>,
+    surface: Option<Arc<super::gpu_viewer::Surface>>,
     bitmap: Option<(ID2D1Bitmap, usize, usize)>,
     uploaded_serial: Option<u64>,
     uploaded_timing: Option<UploadTiming>,
@@ -768,6 +779,8 @@ fn open_window(
             mailbox: mailbox.clone(),
             generation: 0,
             target: None,
+            gpu_target: None,
+            surface: None,
             bitmap: None,
             uploaded_serial: None,
             uploaded_timing: None,
@@ -1674,11 +1687,38 @@ impl Canvas {
     fn discard_picture(&mut self) {
         self.forget_presentation();
         self.bitmap = None;
+        self.surface = None;
         self.uploaded_serial = None;
         self.uploaded_timing = None;
         self.uploaded_codec = None;
         self.uploaded_display = None;
         self.drawn_stream = None;
+    }
+
+    fn bind_texture(&mut self, frame: &Frame, size: D2D_SIZE_U) -> windows::core::Result<()> {
+        let surface = frame.texture.as_ref().ok_or(E_POINTER)?;
+        if self.gpu_target.as_ref().is_none_or(|target| !target.matches(surface, size)) {
+            // Release all window/back-buffer references before creating a
+            // swap chain on a different device or at a different size.
+            self.discard_picture();
+            self.target = None;
+            self.gpu_target = None;
+            self.gpu_target = Some(super::gpu_viewer::Presentation::new(&self.factory, self.window, surface, size)?);
+            log::info!("DXGI presentation target {}x{}", size.width, size.height);
+        }
+        let gpu = self.gpu_target.as_ref().ok_or(E_POINTER)?;
+        let bitmap = surface.bitmap(&gpu.target)?;
+        self.bitmap = Some((bitmap, frame.width, frame.height));
+        self.surface = Some(surface.clone());
+        Ok(())
+    }
+
+    fn uploaded(&mut self, frame: &Frame, started: Instant) {
+        self.uploaded_timing = frame.timing.map(|frame| UploadTiming { frame, started, finished: Instant::now() });
+        self.uploaded_serial = Some(frame.serial);
+        self.uploaded_codec = frame.codec;
+        self.uploaded_display = frame.display;
+        self.drawn_stream = frame.stream;
     }
 
     /// True only after Direct2D accepted this draw at the requested size.
@@ -1687,6 +1727,7 @@ impl Canvas {
         unsafe {
             if self.mailbox.picture_retired.load(Ordering::Acquire) {
                 self.discard_picture();
+                self.gpu_target = None;
             }
             self.refresh_status_mode();
             let mut client = RECT::default();
@@ -1694,7 +1735,30 @@ impl Canvas {
             let viewport = self.chrome.viewport(client, self.full_screen.is_some());
             let size = D2D_SIZE_U { width: (client.right - client.left).max(1) as u32, height: (client.bottom - client.top).max(1) as u32 };
             let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE };
-            if self.target.is_none() {
+            let resize = self.gpu_target.as_ref().is_some_and(|target| target.target.GetPixelSize() != size);
+            let upload = if self.mailbox.picture_retired.load(Ordering::Acquire) {
+                None
+            } else {
+                self.mailbox.frame.lock().unwrap().for_upload(if resize { None } else { self.uploaded_serial })
+            };
+            if let Some(frame) = &upload {
+                if let Some(surface) = frame.texture.as_ref().filter(|surface| surface.usable()) {
+                    let started = Instant::now();
+                    match self.bind_texture(frame, size) {
+                        Ok(()) => self.uploaded(frame, started),
+                        Err(error) => {
+                            log::warn!("DXGI presentation unavailable, using the compatible target: {error}");
+                            surface.disable();
+                            self.discard_picture();
+                            self.gpu_target = None;
+                        }
+                    }
+                } else if self.gpu_target.is_some() {
+                    self.discard_picture();
+                    self.gpu_target = None;
+                }
+            }
+            if self.target.is_none() && self.gpu_target.is_none() {
                 let properties = D2D1_RENDER_TARGET_PROPERTIES {
                     pixelFormat: format,
                     dpiX: 96.0,
@@ -1716,12 +1780,21 @@ impl Canvas {
                 }
                 self.discard_picture();
             }
-            let Some((target, chrome_brush)) = self.target.clone() else { return false };
-            let upload =
-                if self.mailbox.picture_retired.load(Ordering::Acquire) { None } else { self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial) };
-            if let Some(frame) = upload {
+            let (target, chrome_brush, sized): (ID2D1RenderTarget, _, _) = if let Some(gpu) = &self.gpu_target {
+                (gpu.target.clone(), gpu.brush.clone(), gpu.target.GetPixelSize() == size)
+            } else if let Some((hwnd, brush)) = &self.target {
+                let sized = hwnd.GetPixelSize() == size || hwnd.Resize(&size).is_ok();
+                ((**hwnd).clone(), brush.clone(), sized)
+            } else {
+                return false;
+            };
+            if let Some(frame) = upload.filter(|_| self.gpu_target.is_none()) {
                 let started = Instant::now();
-                let pixels = frame.bgra.as_ptr().cast();
+                let Some(storage) = frame.pixels() else {
+                    self.discard_picture();
+                    return false;
+                };
+                let pixels = storage.as_ptr().cast();
                 let stride = (frame.width * 4) as u32;
                 let copied = if let Some((bitmap, _, _)) = self.bitmap.as_ref().filter(|(_, w, h)| (*w, *h) == (frame.width, frame.height)) {
                     bitmap.CopyFromMemory(None, pixels, stride).is_ok()
@@ -1731,16 +1804,10 @@ impl Canvas {
                     target.CreateBitmap(size, Some(pixels), stride, &properties).map(|bitmap| self.bitmap = Some((bitmap, frame.width, frame.height))).is_ok()
                 };
                 if copied {
-                    self.uploaded_timing = frame.timing.map(|frame| UploadTiming { frame, started, finished: Instant::now() });
-                    self.uploaded_serial = Some(frame.serial);
-                    self.uploaded_codec = frame.codec;
-                    self.uploaded_display = frame.display;
-                    self.drawn_stream = frame.stream;
+                    self.uploaded(&frame, started);
                 }
             }
             let drawing = Instant::now();
-            let current = target.GetPixelSize();
-            let sized = (current.width, current.height) == (size.width, size.height) || target.Resize(&size).is_ok();
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
             let picture = self.matches_uploaded_display().then(|| self.picture_in(viewport)).flatten();
@@ -1791,10 +1858,15 @@ impl Canvas {
                 log::debug!("could not draw the independent cursor: {error}");
             }
             let ending = Instant::now();
-            let completed = target.EndDraw(None, None).is_ok() && sized;
+            let completed = target.EndDraw(None, None).is_ok() && sized && self.gpu_target.as_ref().is_none_or(|gpu| gpu.present().is_ok());
             if !completed {
+                if let Some(surface) = &self.surface {
+                    surface.disable();
+                    let _ = InvalidateRect(Some(self.window), None, false);
+                }
                 self.target = None;
                 self.discard_picture();
+                self.gpu_target = None;
             } else if painted {
                 self.presented_stream = self.drawn_stream;
                 self.declare_picture(self.presented_stream.zip(self.bitmap.as_ref()).map(|(id, (_, w, h))| (id, *w as i64, *h as i64)));
@@ -2834,6 +2906,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         match event {
                             Notice::Application(event) if canvas.current_generation() => canvas.application_event(*event),
                             Notice::Session(event) if canvas.current_generation() => canvas.session_event(event),
+                            Notice::RecoverDecoder(receipt) if canvas.current_generation() => canvas.send(ViewerCommand::DecoderFailed(receipt)),
                             Notice::Effects(reply) if canvas.current_generation() => canvas.effects_result(reply),
                             Notice::Print(event) if canvas.current_generation() => canvas.pdf_print_event(event),
                             Notice::RelayPicker(picker) if canvas.current_generation() => canvas.chrome.picker = Some(picker),
@@ -2874,6 +2947,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             }
                             Notice::AudioLayout(layout) if canvas.current_generation() => canvas.audio_layout = layout,
                             Notice::Session(_)
+                            | Notice::RecoverDecoder(_)
                             | Notice::Application(_)
                             | Notice::Effects(_)
                             | Notice::Print(_)
@@ -2915,7 +2989,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     };
                     canvas.set_status(reason);
                     *canvas.mailbox.frame.lock().unwrap() = Frame::default();
-                    canvas.bitmap = None;
+                    canvas.discard_picture();
+                    canvas.gpu_target = None;
                     canvas.draw();
                     let detail = canvas.session_tools.unconfirmed_on_disconnect().map_or_else(|| reason.to_owned(), |tool| L::no_confirmation(reason, tool));
                     let text = wide(&detail);

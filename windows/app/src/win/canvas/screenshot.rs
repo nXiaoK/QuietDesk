@@ -151,21 +151,30 @@ impl Canvas {
             return None;
         }
         let state = self.mailbox.screenshot.lock().unwrap();
-        let frame = self.mailbox.frame.lock().unwrap();
+        let frame = self.mailbox.frame.lock().unwrap().clone();
         let permission = self.extension_tools.snapshot;
-        (state.permits(permission)
+        if !(state.permits(permission)
             && state.confirms(&frame)
             && Some(frame.serial) == self.presented_serial
             && frame.display == self.presented_display
             && frame.stream == self.presented_stream)
-            .then(|| Capture {
-                generation: self.generation,
-                revision: state.revision,
-                permission,
-                width: frame.width,
-                height: frame.height,
-                pixels: frame.bgra.clone(),
-            })
+        {
+            return None;
+        }
+        let revision = state.revision;
+        drop(state);
+        let pixels = frame.pixels()?;
+        // Readback may have waited on the GPU. Don't hold either mailbox
+        // lock during that wait, or miss a concurrent revocation.
+        let state = self.mailbox.screenshot.lock().unwrap();
+        (state.revision == revision && state.permits(permission) && state.confirms(&frame)).then_some(Capture {
+            generation: self.generation,
+            revision,
+            permission,
+            width: frame.width,
+            height: frame.height,
+            pixels,
+        })
     }
 
     fn finish_screenshot(&self, capture: &Capture, path: &Path, png: &[u8]) -> Option<io::Result<()>> {

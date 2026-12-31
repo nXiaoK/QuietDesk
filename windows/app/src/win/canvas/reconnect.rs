@@ -67,7 +67,7 @@ impl RetryPanel {
         }
     }
 
-    pub(super) unsafe fn paint(target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT, chrome: &Chrome) {
+    pub(super) unsafe fn paint(target: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT, chrome: &Chrome) {
         let bounds = Self::bounds(viewport, chrome);
         let radius = chrome.theme.scale(10) as f32;
         let card = D2D1_ROUNDED_RECT {

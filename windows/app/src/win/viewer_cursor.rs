@@ -2,7 +2,7 @@ use super::util::failed;
 use quietdesk_core::cursor::CursorImage;
 use quietdesk_core::error::{DeskError, Result};
 use std::sync::Arc;
-use windows::Win32::Graphics::Direct2D::{D2D1_DC_INITIALIZE_MODE_COPY, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget};
+use windows::Win32::Graphics::Direct2D::{D2D1_DC_INITIALIZE_MODE_COPY, ID2D1GdiInteropRenderTarget, ID2D1RenderTarget};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Interface;
@@ -115,7 +115,7 @@ impl ViewerCursor {
         self.cursor.as_ref().map(|c| HCURSOR(c.icon.0)).or_else(|| unsafe { LoadCursorW(None, IDC_ARROW).ok() })
     }
 
-    pub fn draw(&self, target: &ID2D1HwndRenderTarget, rect: (f32, f32, f32, f32), x: f64, y: f64) -> windows::core::Result<()> {
+    pub fn draw(&self, target: &ID2D1RenderTarget, rect: (f32, f32, f32, f32), x: f64, y: f64) -> windows::core::Result<()> {
         let Some(cursor) = self.handle() else { return Ok(()) };
         let (left, top, width, height) = rect;
         let (hx, hy) = self.cursor.as_ref().map_or((0, 0), |cursor| cursor.hotspot);

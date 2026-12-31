@@ -100,12 +100,12 @@ impl<S: ViewerSink> Output<'_, S> {
                 return Ok(());
             }
             lane.pending.push(decoder.next_sample_time(), (input.receipt, input.timing, input.display))?;
-            decoder.decode(&bytes, &packet.sps, |picture| {
-                let Some((receipt, timing, display)) = lane.pending.complete(picture.sample_time, opening) else { return };
+            decoder.decode_media(&bytes, &packet.sps, |picture| {
+                let Some((receipt, timing, display)) = lane.pending.complete(picture.time(), opening) else { return };
                 self.staging.stream = Some(stream);
                 self.staging.codec = Some(packet.codec);
                 self.staging.display = display;
-                self.staging.update(picture);
+                self.staging.update_media(picture);
                 if let Some(frame) = &mut self.staging.timing {
                     frame.decode = Some(timing);
                 }
@@ -166,6 +166,8 @@ pub(super) fn run<S: ViewerSink>(
         return Ok(());
     }
 
+    let mut try_gpu = sink.accepts_gpu_frames() && std::env::var_os("QUIETDESK_DISABLE_GPU_VIEWER").is_none();
+    let mut recovering = None;
     let mut output =
         Output { queue: packets, visible: frame, sink, ack: acknowledgements, staging: Frame::default(), legacy: Frame::default(), candidate: None };
     let mut legacy: Option<Transform> = None;
@@ -220,14 +222,59 @@ pub(super) fn run<S: ViewerSink>(
                 if first {
                     output.candidate = None;
                     media = None;
-                    let transform = create(codec, profile.unwrap_or(false), input.display)?;
+                    recovering = None;
+                    let advanced = profile == Some(true) || (codec == VideoCodec::H264 && quietdesk_core::video::h264_sps_is_display_p3(&input.packet.sps));
+                    let hardware = if try_gpu && !advanced {
+                        let factory = match codec {
+                            VideoCodec::Av1 => av1.as_ref(),
+                            VideoCodec::Hevc => hevc.as_ref(),
+                            _ => None,
+                        };
+                        match VideoDecoder::gpu(codec, factory) {
+                            Ok(decoder) => Some(Transform { codec, decoder, display: input.display }),
+                            Err(error) => {
+                                log::info!("D3D11 decode unavailable: {error}");
+                                try_gpu = false;
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let transform = match hardware {
+                        Some(transform) => transform,
+                        None => create(codec, profile.unwrap_or(false), input.display)?,
+                    };
                     media = Some(Media { stream: id, transform, pending: Samples::new() });
+                }
+                if recovering == Some(id) {
+                    return Ok(());
                 }
                 let lane = media
                     .as_mut()
                     .filter(|lane| lane.stream == id && compatible(&lane.transform))
                     .ok_or_else(|| DeskError::invalid("媒体流未打开或格式改变"))?;
-                output.media(lane, &input, first)
+                let result = output.media(lane, &input, first);
+                if first && result.is_ok() && lane.transform.decoder.gpu_bound() && output.candidate == Some(id) {
+                    log::info!("D3D11 decoded opening {codec:?} frame to a GPU texture");
+                }
+                if let Err(error) = &result
+                    && lane.transform.decoder.gpu_bound()
+                {
+                    // No compressed reference may be skipped. Retry the opening
+                    // IDR locally or wait for a fresh stream on a running lane.
+                    log::warn!("D3D11 decode retired: {error}");
+                    try_gpu = false;
+                    if first && output.candidate != Some(id) {
+                        lane.transform = create(codec, profile.unwrap_or(false), input.display)?;
+                        lane.pending = Samples::new();
+                        return output.media(lane, &input, true);
+                    }
+                    recovering = Some(id);
+                    packets.while_current(id, || output.sink.recover_decoder(input.receipt));
+                    return Ok(());
+                }
+                result
             }
             _ => Err(DeskError::invalid("无效的视频请求")),
         })();

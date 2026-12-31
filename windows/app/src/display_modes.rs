@@ -58,8 +58,8 @@ impl DisplayEvents {
     }
 }
 
-/// Capture polls and paced video sends share a surface. Only the driver query
-/// for orientation and scaling may be reused, never the live monitor bounds.
+/// Capture polls and paced video sends share a surface. Only driver queries
+/// for output identity, orientation and scaling may be reused, never bounds.
 #[derive(Default)]
 pub(crate) struct VideoMapping {
     verified: Option<(DisplayEvents, Instant)>,

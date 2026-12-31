@@ -24,6 +24,7 @@ pub(super) struct Display {
     pub bounds: RECT,
     monitor: isize,
     device: [u16; 32],
+    interface: Arc<str>,
     dpi: Option<(u32, u32)>,
     refresh_hz: Option<i64>,
     mapping: (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>),
@@ -39,6 +40,7 @@ impl Display {
         self.info.id == other.info.id
             && self.bounds == other.bounds
             && self.device == other.device
+            && self.interface.eq_ignore_ascii_case(&other.interface)
             && self.monitor == other.monitor
             && self.dpi == other.dpi
             && self.mapping == other.mapping
@@ -46,16 +48,28 @@ impl Display {
     }
 
     pub(super) fn still_on_surface(&self) -> bool {
-        self.still_at_bounds() && mode_mapping(current_mode(&self.device).as_ref()) == self.mapping
+        self.surface_current(true)
     }
 
     pub(super) fn video_surface_current(&self) -> bool {
-        self.still_at_bounds()
-            && self
-                .video_mapping
-                .lock()
-                .unwrap()
-                .current(Instant::now(), super::desktop_session::display_events, || mode_mapping(current_mode(&self.device).as_ref()) == self.mapping)
+        self.surface_current(false)
+    }
+
+    fn surface_current(&self, require_live_mode: bool) -> bool {
+        if !self.still_at_bounds() {
+            return false;
+        }
+        // A virtual output may replace a physical one in the same GDI slot
+        // with identical geometry. Invalidate the mapping on a device event,
+        // even if Windows reused the monitor handle and the desktop name.
+        let mode_matches = || mode_mapping(current_mode(&self.device).as_ref()) == self.mapping;
+        let mut checked_mode = false;
+        let current = self.video_mapping.lock().unwrap().current(Instant::now(), super::desktop_session::display_events, || {
+            let active = monitor_devices(&self.device).next().map(|device| from_wide(&device.DeviceID)).unwrap_or_default();
+            checked_mode = true;
+            self.interface.eq_ignore_ascii_case(&active) && mode_matches()
+        });
+        current && (!require_live_mode || checked_mode || mode_matches())
     }
 
     pub(super) fn still_at_bounds(&self) -> bool {
@@ -218,6 +232,7 @@ fn enumerate_outputs() -> Result<Vec<Display>> {
             bounds,
             monitor: monitor.0 as isize,
             device: source.szDevice,
+            interface: interface.into(),
             refresh_hz: mode_refresh(mode.as_ref()),
             mapping: mode_mapping(mode.as_ref()),
             video_mapping: Default::default(),
@@ -451,6 +466,7 @@ mod tests {
             bounds: RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
             monitor: 1,
             device: [0; 32],
+            interface: Arc::from("Monitor#Fixture#A"),
             refresh_hz: Some(60),
             mapping: (None, None),
             video_mapping: Default::default(),
@@ -462,6 +478,34 @@ mod tests {
         assert_eq!(display_id("Monitor#Dell#A"), display_id("MONITOR#DELL#A"));
         assert_ne!(display_id("Monitor#Dell#A"), display_id("Monitor#Dell#B"));
         assert_ne!(display_id("Monitor#Dell#A"), 0);
+    }
+
+    #[test]
+    fn reused_gdi_slot_cannot_keep_a_replaced_monitor_or_its_shared_textures() {
+        let before = external(7);
+        let mut next = before.clone();
+        next.interface = Arc::from("MONITOR#FIXTURE#A");
+        assert!(before.same_surface(&next));
+        // Even a wire ID collision must not transfer local surface ownership.
+        next.interface = Arc::from("Monitor#Fixture#B");
+        assert!(!before.same_surface(&next));
+        next.interface = Arc::from("");
+        assert!(!before.same_surface(&next));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated desktop with an active display"]
+    fn isolated_display_checks_identity_before_input_and_video_without_changing_modes() {
+        assert_eq!(std::env::var("QUIETDESK_ISOLATED_DESKTOP_CHECK").as_deref(), Ok("1"));
+        let original = outputs().unwrap().remove(0);
+        assert!(original.still_on_surface() && original.video_surface_current());
+        let mut replaced = original.clone();
+        replaced.video_mapping = Default::default();
+        replaced.interface = Arc::from("Monitor#Replaced#Fixture");
+        assert!(replaced.still_at_bounds());
+        assert!(!replaced.still_on_surface());
+        assert!(!replaced.video_surface_current());
+        assert!(original.still_on_surface());
     }
 
     #[test]

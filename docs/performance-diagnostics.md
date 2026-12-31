@@ -88,6 +88,12 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 事件、指标和单位以 [PerformanceDiagnostics.swift](../Sources/QuietDeskCore/PerformanceDiagnostics.swift)、[DiagnosticLog.swift](../Sources/QuietDesk/DiagnosticLog.swift) 和脚本为准。日志使用枚举事件、数值、可选的已校验构建标识与匿名连接/帧标识。性能窗口不记录画面内容、原始输入、剪贴板载荷或配对码。诊断启用会产生计时和写盘开销。
 
+## Windows 物理与虚拟显示器切换
+
+显示器热插拔后，Windows 可能沿用相同的桌面位置和分辨率。被控端在校验画面映射时同时核对[系统提供的监视器接口名](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw)。设备或模式通知会令缓存失效，未收到通知时最多复用 250 ms。输入仍每次检查位置及当前方向和缩放。接口不同的输出不能沿用旧共享纹理。系统始终未提供接口名的输出仍沿用原有桌面标识和几何检查。
+
+验证时使用隔离桌面和已配置好的输出，检查替换成同尺寸显示器、主屏移动、分辨率变化和上一个观看端断开。临时设备仍由本机显式管理。普通会话不安装驱动或创建输出。
+
 ## Windows 声音输出切换
 
 USB、蓝牙或已有的虚拟输出切换时，[查询默认设备](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdefaultaudioendpoint)可能暂时没有结果，正在使用的 [WASAPI 客户端也可能失效](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)。已经启动的回环与播放线程会重新打开当前默认输出。仅在设备暂时缺失或失效时每 20 ms 重试一次，最多 50 次。恢复时丢弃等待期间的旧声音，暂停和断开会取消重试。首次启动、权限错误、格式不支持及麦克风采集保留原处理。

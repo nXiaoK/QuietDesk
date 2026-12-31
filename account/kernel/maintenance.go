@@ -17,6 +17,7 @@ var errDirectorySuperseded = errors.New("directory changed during refresh")
 type session struct {
 	tool              *wire.TrafficRequest
 	traffic           *wire.TrafficGrant
+	skipOwned         bool // registered private nodes were already offered in this plan
 	exchangeSession   string
 	assistInvite      string
 	ctx               context.Context
@@ -170,6 +171,10 @@ func (k *Kernel) watchPresence(active session) {
 		if k.metadata.Platform == "windows" && h.WindowsDesktopUnavailable {
 			payload.Sharing = false
 		}
+		epoch := k.relayEpoch
+		if k.ownedHostEnabledLocked() {
+			payload.OwnedRelays = append([]wire.OwnedRelayRef{}, k.ownedOnline...)
+		}
 		if k.state.Info.Features.PublicDirect && payload.Sharing && payload.AccountDirect {
 			payload.PublicDirect = h.PublicDirect
 		}
@@ -209,6 +214,19 @@ func (k *Kernel) watchPresence(active session) {
 			k.handleSessionError(active, err)
 		} else if response.OK && response.Interval > 0 && response.Interval <= 24*60*60 {
 			interval = response.Interval
+			if payload.OwnedRelays != nil {
+				k.mu.Lock()
+				if k.sessionCurrentLocked(active) && epoch == k.relayEpoch && k.ownedHostEnabledLocked() {
+					if !wire.ValidOwnedRelays(response.OwnedRelays) {
+						response.OwnedRelays = nil
+					}
+					if !slices.Equal(k.ownedHosts, response.OwnedRelays) {
+						k.ownedHosts = response.OwnedRelays
+						k.refreshLocked()
+					}
+				}
+				k.mu.Unlock()
+			}
 		}
 		delay = time.Duration(max(1, interval)) * time.Second
 	}
@@ -433,7 +451,7 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 	seen := make(map[string]bool, len(directory.Devices))
 	for _, device := range directory.Devices {
 		if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidNID(device.NID) || !wire.ValidDeviceName(device.Name) ||
-			device.Relay != nil && !device.Relay.Valid() ||
+			!wire.ValidOwnedRelays(device.OwnedRelays) || device.Relay != nil && !device.Relay.Valid() ||
 			device.NativeDeviceID != "" && !wire.ValidDeviceUUID(device.NativeDeviceID) ||
 			!wire.ValidPlatform(device.Platform) || seen[device.UUID] || device.LastSeen < 0 ||
 			device.Port < 0 || device.Port > 65535 || len(device.LAN) > 4 || len(device.Caps) > 64 {

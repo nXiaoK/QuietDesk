@@ -619,6 +619,22 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			}
 			return ok{true}, k.ExtraHostStatusAtEpoch(params.Node, *params.Online, params.RelayEpoch)
 		}
+	case "relay.ownedHostStatus", "relay.ownedHostTicket":
+		var params struct {
+			Ref        wire.OwnedRelayRef `json:"ref"`
+			RelayEpoch *uint64            `json:"relayEpoch"`
+			Online     *bool              `json:"online"`
+		}
+		if err := read(request.Params, &params); err != nil || !params.Ref.Valid() || params.RelayEpoch == nil {
+			return nil, kernel.ErrInvalid
+		}
+		if request.Op == "relay.ownedHostTicket" && params.Online == nil {
+			return k.OwnedHostTicket(ctx, params.Ref, *params.RelayEpoch)
+		}
+		if request.Op == "relay.ownedHostStatus" && params.Online != nil {
+			return ok{true}, k.OwnedHostStatus(params.Ref, *params.RelayEpoch, *params.Online)
+		}
+		return nil, kernel.ErrInvalid
 	case "relay.hostTicket":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

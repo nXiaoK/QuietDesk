@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"reflect"
 	"slices"
 
 	"quietdesk/account/wire"
@@ -66,6 +67,7 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 }
 
 type routeOptions struct {
+	owned        bool
 	retryOf      *session
 	ticketRelay  bool
 	publicDirect bool
@@ -100,7 +102,12 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options rou
 	}
 	networkEpoch := k.networkEpoch
 	target, ok := k.routeTargetLocked(uuid)
+	var owned []Route
+	if options.owned {
+		owned = k.privateRoutesLocked(target)
+	}
 	useRelay, blocked := k.relayCandidateLocked(target, options.ticketRelay)
+	hasExchange := len(owned) > 0 && k.exchangeAllowedLocked(active, uuid, "")
 	publicDirect := options.publicDirect && k.state.Info.Features.PublicDirect && (stage == "" || stage == "preferred")
 	hostStatus := k.host
 	k.mu.Unlock()
@@ -140,8 +147,18 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options rou
 	}
 	requestedTicket := false
 	var relayQuota error
-	if (useRelay || blocked != "") && stage != "" && len(result.Routes) > 0 {
+	deferRelays := stage != "" && len(result.Routes) > 0
+	if !deferRelays {
+		result.Routes = append(result.Routes, owned...)
+	}
+	if (len(owned) > 0 || useRelay || blocked != "") && deferRelays {
 		result.NextStage = "relay"
+	} else if stage != "" && len(owned) > 0 {
+		// Do not allocate platform tickets or probe paid relays while a free
+		// registration is available. A later batch rechecks the current directory.
+		if useRelay || hasExchange {
+			result.NextStage = "platform"
+		}
 	} else if useRelay {
 		if err := ctx.Err(); err != nil {
 			return RoutePlan{}, err
@@ -162,6 +179,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options rou
 		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) ||
 		publicDirect && (current.PublicDirect == nil) != (target.PublicDirect == nil) ||
 		publicDirect && current.PublicDirect != nil && target.PublicDirect != nil && *current.PublicDirect != *target.PublicDirect ||
+		options.owned && (active.relayEpoch != k.relayEpoch || !reflect.DeepEqual(owned, k.privateRoutesLocked(current))) ||
 		useRelay && (active.relayEpoch != k.relayEpoch || current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		k.mu.Unlock()
 		return RoutePlan{}, errRouteChanged
@@ -183,7 +201,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options rou
 	defer k.mu.Unlock()
 	if useRelay && k.relayDisabledLocked(target.Relay.Node) {
 		blocked = k.relayReasonLocked(target.Relay.Node)
-		result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool { return r.Kind == "relay" })
+		result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool { return r.Kind == "relay" && r.Owned == nil })
 	}
 	if len(result.Routes) == 0 {
 		if blocked != "" {
@@ -192,7 +210,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid, stage string, options rou
 		if relayQuota != nil {
 			return RoutePlan{}, relayQuota
 		}
-		if stage != "relay" {
+		if stage != "relay" && stage != "platform" {
 			return RoutePlan{}, noRoute("没有可用的连接线路")
 		}
 		result.Routes = []Route{}

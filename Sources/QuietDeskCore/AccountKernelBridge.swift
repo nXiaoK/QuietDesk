@@ -353,7 +353,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
         public let generation: Int64
         public let boot: String
     }
-    public enum Stage: String, Codable, Sendable { case preferred, relay, exchange }
+    public enum Stage: String, Codable, Sendable { case preferred, relay, platform, exchange }
 
     public let mode: AccountExchangeMode
     public let session: String?

@@ -26,7 +26,7 @@ type viewerRefresh struct {
 
 func (k *Kernel) prepareViewerStartLocked(routes []Route, uuid, session string) {
 	for i, r := range routes {
-		if r.Kind != "relay" || r.RelayRoute == nil || len(k.viewerStarts) >= 64 {
+		if r.Kind != "relay" || r.Owned != nil || r.RelayRoute == nil || len(k.viewerStarts) >= 64 {
 			continue
 		}
 		if k.viewerStarts == nil {

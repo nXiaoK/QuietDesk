@@ -146,6 +146,14 @@ private actor ScriptedBridge: AccountKernelBridge {
         guard !steps.isEmpty else { throw CheckFailure("Unexpected operation \(op)") }
         let step = steps.removeFirst()
         try require(op == step.op, "Wrong kernel operation \(op), expected \(step.op)")
+        if op == "relay.ownedHostTicket" || op == "relay.ownedHostStatus" {
+            let ref = params["ref"] as? [String: Any]
+            try require(ref?["node"] as? String == "rprivate" && ref?["generation"] as? Int == 2 &&
+                        params["relayEpoch"] as? Int == 7 && params["accessKey"] == nil,
+                        "Private registration lost its binding")
+            try require(op == "relay.ownedHostTicket" ? params["online"] == nil : params["online"] as? Bool == true,
+                        "Wrong private registration state")
+        }
         if op == "qdax.viewer.start" {
             if step.codeMode {
                 try require(params["mode"] as? String == "code" && params["uuid"] == nil &&
@@ -179,7 +187,27 @@ private func reply(_ fields: [String: Any]) throws -> Data {
 
 @main
 private struct AccountExchangeChecks {
+    private static func checkOwnedRelay() async throws {
+        let features = try JSONDecoder().decode(AccountServerFeatures.self, from: reply([
+            "platformRelay": false, "idConnect": false, "ownedRelay": true]))
+        try require(features.supportsPersonalRoutes && features.exchangeRelay == nil, "Private route incorrectly gated")
+        let ref = try JSONDecoder().decode(AccountOwnedRelayRef.self, from: reply([
+            "node": "rprivate", "config": "rc_AAAAAAAAAAAAAAAAAAAAAA", "generation": 2, "boot": "AAAAAAAAAAAAAAAAAAAAAA"]))
+        let fields: [String: Any] = ["node": ref.node, "endpoint": "tls://relay.example.test:7443",
+            "certSHA256": String(repeating: "ab", count: 32), "deviceID": hostUUID.uuidString,
+            "ownerKey": Data(repeating: 6, count: 32).base64EncodedString()]
+        let bridge = try ScriptedBridge([.init(op: "relay.ownedHostTicket", result: reply(fields)),
+                                         .init(op: "relay.ownedHostStatus", result: reply(["ok": true]))])
+        let ticket = try await AccountIDConnection.ownedHostTicket(ref, epoch: 7, through: bridge)
+        try require(ticket.route.deviceID == hostUUID, "Private relay registered another installation")
+        try await AccountIDConnection.ownedHostStatus(ref, epoch: 7, online: true, through: bridge)
+        let complete = await bridge.completed
+        try require(complete, "Missing registration report")
+        print("PASS Private account relay without platform or exchange")
+    }
+
     static func main() async throws {
+        try await checkOwnedRelay()
         try require(AccountExchange.prefix == Data([0x51, 0x44, 0x50, 0x58, 0x01]), "Wrong QDPX version or prefix")
         try require(try AccountExchange.frame(Frames.v1).prefix(2) == Data([0x20, 0x00]), "Length 8192 did not encode big endian")
         try requireRejected { _ = try AccountExchange.frame(Data()) }

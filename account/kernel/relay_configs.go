@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"net/http"
+	"slices"
 	"time"
 
 	"quietdesk/account/wire"
@@ -94,6 +95,9 @@ func (k *Kernel) watchRelayConfigs(active session) {
 
 		k.mu.Lock()
 		if k.sessionCurrentLocked(active) && k.relayRefreshEpoch == epoch {
+			if k.ownedHostEnabledLocked() && !slices.Equal(k.relayConfigs, response.Nodes) {
+				k.signalPresence()
+			}
 			k.relayConfigs = response.Nodes
 			k.refreshLocked()
 		}

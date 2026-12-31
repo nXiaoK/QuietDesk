@@ -25,6 +25,16 @@ func (k *Kernel) OwnedTicket(ctx context.Context, target, scope, node string, ow
 	}
 	active.exchangeSession = scope
 	k.mu.Lock()
+	if scope == "" && k.state.Info.Features.OwnedRelay {
+		peer, _ := k.routeTargetLocked(target)
+		for _, ref := range peer.OwnedRelays {
+			if ref.Node == node && ref.Generation == own.Generation && ref.Boot == own.Boot {
+				k.mu.Unlock()
+				ticket, err := k.privateTicket(ctx, active, ref, target)
+				return ticket.RelayTicketResponse, err
+			}
+		}
+	}
 	if scope != "" {
 		if offer := k.liveIDLocked(scope, active.client.now().Unix()); offer != nil && offer.incoming == nil {
 			target = offer.exchangeTarget

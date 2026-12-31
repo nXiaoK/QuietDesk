@@ -255,7 +255,10 @@ func (k *Kernel) ClientRoutes(ctx context.Context, uuid string, nid *int, stage 
 			uuid = plan.Target.UUID
 		}
 	} else {
-		plan, original = k.RouteBatchWithPublicDirect(ctx, uuid, true, stage, publicDirect)
+		if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "relay" && stage != "platform") {
+			return RoutePlan{}, ErrInvalid
+		}
+		plan, original = k.routeBatch(ctx, uuid, stage, routeOptions{ticketRelay: true, publicDirect: publicDirect, owned: stage != "platform"})
 	}
 	if original != nil && PublicError(original).Code != "no_route" && serviceCode(original) != wire.CodeQuotaExceeded {
 		return plan, original
@@ -270,6 +273,10 @@ func (k *Kernel) ClientRoutes(ctx context.Context, uuid string, nid *int, stage 
 	if err != nil {
 		return plan, original
 	}
+	active.skipOwned = stage == "platform" || slices.ContainsFunc(plan.Routes, func(r Route) bool { return r.Owned != nil })
+	if active.skipOwned && stage != "" && stage != "platform" {
+		return plan, original
+	}
 	probe, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
 	directory, err := k.exchangeDirectory(probe, active, uuid)
 	stop()
@@ -279,7 +286,7 @@ func (k *Kernel) ClientRoutes(ctx context.Context, uuid string, nid *int, stage 
 	// Preferred batches keep useful free routes intact. Cold hosts
 	// aren't asked to register until the next stage is actually reached.
 	hasPreferred := slices.ContainsFunc(directory.Candidates, func(n wire.ExchangeCandidate) bool { return n.Owned || n.Favorite || n.PreferredRegion || n.Platform })
-	if stage != "" && len(plan.Routes) > 0 && (!directory.QualityFirst && !hasPreferred || plan.Routes[0].Kind != "relay") {
+	if stage != "" && stage != "platform" && len(plan.Routes) > 0 && (!directory.QualityFirst && !hasPreferred || plan.Routes[0].Kind != "relay") {
 		plan.NextStage = "exchange"
 		return plan, nil
 	}
@@ -302,6 +309,9 @@ func (k *Kernel) ClientRoutes(ctx context.Context, uuid string, nid *int, stage 
 		return RoutePlan{}, errRouteChanged
 	}
 	if original != nil || len(plan.Routes) == 0 {
+		if active.skipOwned {
+			prioritizePrivateRoutes(next.Routes)
+		}
 		return next, nil
 	}
 	if next.Target.NID != plan.Target.NID || next.Target.UUID != plan.Target.UUID {
@@ -314,5 +324,26 @@ func (k *Kernel) ClientRoutes(ctx context.Context, uuid string, nid *int, stage 
 		}
 	}
 	plan.Routes = slices.Insert(plan.Routes, at, next.Routes...)
+	if active.skipOwned {
+		prioritizePrivateRoutes(plan.Routes)
+	}
 	return plan, nil
+}
+
+// Keep manual and legacy exchange choices intact. With private registration,
+// free routes take precedence over platform and then mutual traffic.
+func prioritizePrivateRoutes(routes []Route) {
+	rank := func(r Route) int {
+		switch {
+		case r.Kind != "relay":
+			return 0
+		case r.Owned != nil:
+			return 1
+		case r.Exchange == nil || r.Exchange.Platform:
+			return 2
+		default:
+			return 3
+		}
+	}
+	slices.SortStableFunc(routes, func(a, b Route) int { return rank(a) - rank(b) })
 }

@@ -264,7 +264,7 @@ final class MobileAccountRouteExecutor {
                 plan = try await AccountIDConnection.routes(for: device, through: bridge,
                     publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct),
                     exchange: (onProxy != nil || tool != nil) && !requireProxy && !OutboundProxyRouting.required(.relay)
-                        && bridge.snapshot?.server.features.exchangeRelay == true, tool: tool)
+                        && bridge.snapshot?.server.features.supportsPersonalRoutes == true, tool: tool)
             }
         } catch let failure as AccountKernelError where failure.code == "no_route" {
             let name = bridge.snapshot?.devices.first(where: { $0.uuid == device })?.name ?? "设备"
@@ -294,7 +294,7 @@ final class MobileAccountRouteExecutor {
         let plan = try await AccountIDConnection.routes(for: address, through: bridge,
             publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct),
             exchange: onProxy != nil && !requireProxy && !OutboundProxyRouting.required(.relay)
-                && bridge.snapshot?.server.features.exchangeRelay == true)
+                && bridge.snapshot?.server.features.supportsPersonalRoutes == true)
         let offer = plan.session.map { MobileIDOffer(id: $0, bridge: bridge) }
         do {
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }

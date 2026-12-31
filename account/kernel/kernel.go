@@ -76,6 +76,8 @@ type Kernel struct {
 	inventoryChanged   chan struct{}
 	extraRelays        []string
 	relayConfigs       []wire.RelayConfig
+	ownedHosts         []wire.OwnedRelayRef
+	ownedOnline        []wire.OwnedRelayRef
 	relayRefreshEpoch  uint64
 
 	requireOutboundProxy bool
@@ -275,6 +277,7 @@ func (k *Kernel) resetWorkLocked() {
 
 // The device owner key and ID settings outlive any one relay installation.
 func (k *Kernel) clearPlatformRelayLocked() {
+	k.ownedHosts, k.ownedOnline = nil, nil
 	k.hostRelayTicket, k.platformRelay = nil, nil
 	k.switchHost, k.relayRequests, k.extraRelays = false, nil, nil
 	k.stopHostSamplesLocked()
@@ -305,6 +308,7 @@ func (k *Kernel) Snapshot() Snapshot {
 	state.Devices = slices.Clone(state.Devices)
 	state.PlatformRelays = slices.Clone(state.PlatformRelays)
 	state.ExchangeInventory = copyInventory(state.ExchangeInventory)
+	state.OwnedHosts = slices.Clone(state.OwnedHosts)
 	state.RelayConfigs = slices.Clone(state.RelayConfigs)
 	state.RelayRequests = slices.Clone(state.RelayRequests)
 	state.Revoked = slices.Clone(state.Revoked)
@@ -337,7 +341,7 @@ func (k *Kernel) refreshLocked() {
 	} else {
 		now = k.clock.Now()
 	}
-	next := Snapshot{Rev: k.view.Rev, RelayEpoch: k.relayEpoch, DirectoryEpoch: k.generation, Phase: k.phase, Server: server, Login: k.login,
+	next := Snapshot{OwnedHosts: k.ownedRegistrationsLocked(), Rev: k.view.Rev, RelayEpoch: k.relayEpoch, DirectoryEpoch: k.generation, Phase: k.phase, Server: server, Login: k.login,
 		Device: DeviceSnapshot{UUID: s.Identity.UUID, Name: k.metadata.Name}, Settings: s.Settings,
 		Devices: []PeerSnapshot{}, Revoked: []string{}, Notices: slices.Clone(s.Notices)}
 	if next.Notices == nil {
@@ -516,6 +520,9 @@ func (k *Kernel) SetHost(host HostStatus) error {
 			k.networkEpoch++
 		}
 		k.host = host
+		if !k.ownedHostEnabledLocked() {
+			k.ownedHosts, k.ownedOnline = nil, nil
+		}
 		if !host.Sharing {
 			k.platformRelay = nil
 			k.switchHost, k.relayRequests, k.extraRelays = false, nil, nil

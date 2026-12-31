@@ -2,7 +2,7 @@ package kernel
 
 import (
 	"context"
-	"io"
+
 	"net/http"
 	"net/url"
 	"slices"
@@ -39,7 +39,7 @@ func (k *Kernel) initialByNID(ctx context.Context, nid int, ticketRelay bool, st
 	for _, peer := range k.state.Directory.Devices {
 		if peer.NID == nid {
 			k.mu.Unlock()
-			return k.RouteBatchWithPublicDirect(ctx, peer.UUID, ticketRelay, stage, publicDirect)
+			return k.routeBatch(ctx, peer.UUID, stage, routeOptions{ticketRelay: ticketRelay, publicDirect: publicDirect, owned: exchange && ticketRelay})
 		}
 	}
 	k.mu.Unlock()
@@ -269,17 +269,10 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 		}
 	}
 	slices.Sort(avoid)
-	next := k.state.idSettings()
-	if len(next.OwnerKey) != 32 {
-		next.OwnerKey = make([]byte, 32)
-		if _, err := io.ReadFull(k.random, next.OwnerKey); err != nil {
-			k.mu.Unlock()
-			return HostRelayTicket{}, ErrInternal
-		}
-		if err := k.setIDLocked(next); err != nil {
-			k.mu.Unlock()
-			return HostRelayTicket{}, err
-		}
+	ownerKey, err := k.relayOwnerKeyLocked()
+	if err != nil {
+		k.mu.Unlock()
+		return HostRelayTicket{}, err
 	}
 	old := k.hostRelayTicket
 	now := active.client.wallClock.Now()
@@ -295,7 +288,7 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 		copy := *old
 		copy.Alternative = nil
 		copy.RelayRoute = cloneRelayRoute(copy.RelayRoute)
-		result := HostRelayTicket{RelayTicketResponse: copy, OwnerKey: slices.Clone(next.OwnerKey)}
+		result := HostRelayTicket{RelayTicketResponse: copy, OwnerKey: ownerKey}
 		k.mu.Unlock()
 		return result, nil
 	}
@@ -354,7 +347,7 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 		reply.Alternative = nil
 	}
 	k.hostRelayTicket = &stored
-	return HostRelayTicket{RelayTicketResponse: reply, OwnerKey: slices.Clone(next.OwnerKey)}, nil
+	return HostRelayTicket{RelayTicketResponse: reply, OwnerKey: ownerKey}, nil
 }
 
 func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire.RelayTicketResponse, error) {

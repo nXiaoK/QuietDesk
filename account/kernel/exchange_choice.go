@@ -44,7 +44,7 @@ func (k *Kernel) exchangeDirectory(ctx context.Context, s session, target string
 	if !allowed {
 		return none, ErrNotFound
 	}
-	if err := k.deviceRequest(ctx, s, http.MethodPost, "/relay/exchange", wire.ExchangeRequest{Owned: true, Session: s.exchangeSession, Operation: "list", Target: target}, &out); err != nil {
+	if err := k.deviceRequest(ctx, s, http.MethodPost, "/relay/exchange", wire.ExchangeRequest{Owned: !s.skipOwned, Session: s.exchangeSession, Operation: "list", Target: target}, &out); err != nil {
 		return none, err
 	}
 	k.mu.Lock()
@@ -62,6 +62,9 @@ func (k *Kernel) exchangeDirectory(ctx context.Context, s session, target string
 		if !wire.ValidRelayNodeID(n.Node) || !wire.ValidRelaySHA256(n.Pin) || !validRelayEndpoint(n.Endpoint) ||
 			n.Generation < 1 || k.exchangeDisabledLocked(n.Node) || n.Name != "" && !wire.ValidRelayConfigName(n.Name) ||
 			n.Boot != "" && !protocol.ValidUsageID(n.Boot) || n.Dispatch != nil && !n.Dispatch.Valid() {
+			continue
+		}
+		if s.skipOwned && n.Owned {
 			continue
 		}
 		if n.Degraded {

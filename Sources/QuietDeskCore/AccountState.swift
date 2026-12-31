@@ -82,6 +82,8 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let clientRouteSwitch: Bool?
     public let idRelaySwitch: Bool?
     public let exchangeRelay: Bool?
+    public let ownedRelay: Bool?
+    public var supportsPersonalRoutes: Bool { ownedRelay == true || exchangeRelay == true }
     public let idConnect: Bool
     public let reports: Bool?
     public let mailConfigured: Bool?
@@ -96,13 +98,14 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
                 reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil,
                 addressBook: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
-                clientRouteSwitch: Bool? = nil, exchangeRelay: Bool? = nil, clientIncidents: Bool? = nil,
+                clientRouteSwitch: Bool? = nil, exchangeRelay: Bool? = nil, ownedRelay: Bool? = nil, clientIncidents: Bool? = nil,
                 platformRelayList: Bool? = nil, connectionReports: Bool? = nil, idRelaySwitch: Bool? = nil) {
         self.platformRelayList = platformRelayList
         self.platformRelay = platformRelay
         self.clientRouteSwitch = clientRouteSwitch
         self.idRelaySwitch = idRelaySwitch
         self.exchangeRelay = exchangeRelay
+        self.ownedRelay = ownedRelay
         self.idConnect = idConnect
         self.reports = reports
         self.mailConfigured = mailConfigured
@@ -287,6 +290,13 @@ public struct AccountPlatformRelayState: Codable, Equatable, Identifiable, Senda
     }
 }
 
+public struct AccountOwnedRelayRef: Codable, Equatable, Hashable, Sendable {
+    public let config: String
+    public let node: String
+    public let generation: Int64
+    public let boot: String
+}
+
 public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     /// Keep a selected computer in view as sharing changes between Windows hosts.
     public func connectionListPeer(for selection: UUID?) -> AccountPeerState? {
@@ -315,6 +325,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let notices: [AccountNoticeState]
     public let idConnect: AccountIDConnectState?
     public let endedSessions: [String]?
+    public let ownedHosts: [AccountOwnedRelayRef]?
     public let relayConfigs: [AccountRelayConfig]?
     public let relayEpoch: UInt64?
     public let platformRelays: [AccountPlatformRelayState]?
@@ -327,7 +338,8 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 device: AccountLocalDeviceState, devices: [AccountPeerState] = [],
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
-                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
+                endedSessions: [String]? = nil, ownedHosts: [AccountOwnedRelayRef]? = nil,
+                relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
                 relayRequests: [String]? = nil, telemetryRevision: String? = nil, relayEpoch: UInt64? = nil,
                 platformRelays: [AccountPlatformRelayState]? = nil, exchangeInventory: AccountExchangeInventory? = nil,
                 connectionReportRevision: String? = nil) {
@@ -349,6 +361,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.revokedAt = revokedAt
         self.idConnect = idConnect
         self.endedSessions = endedSessions
+        self.ownedHosts = ownedHosts
         self.relayConfigs = relayConfigs
         self.relayEpoch = relayEpoch
         self.relayRequests = relayRequests

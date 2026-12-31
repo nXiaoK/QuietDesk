@@ -30,6 +30,7 @@ type ServerInfo struct {
 }
 
 type ServerFeatures struct {
+	OwnedRelay        bool  `json:"ownedRelay,omitempty"`
 	CheckIn           bool  `json:"checkIn,omitempty"`
 	IDRelaySwitch     bool  `json:"idRelaySwitch,omitempty"`
 	ExchangeRelay     bool  `json:"exchangeRelay,omitempty"`
@@ -166,6 +167,7 @@ type IDConnectPermissions struct {
 }
 
 type DirectoryDevice struct {
+	OwnedRelays    []OwnedRelayRef       `json:"ownedRelays,omitempty"`
 	UUID           string                `json:"uuid"`
 	NativeDeviceID string                `json:"nativeDeviceID,omitempty"`
 	NID            int                   `json:"nid"`
@@ -194,7 +196,34 @@ type RenameDeviceRequest struct {
 	Name string `json:"name"`
 }
 
+// OwnedRelayRef is an account-local binding, never a credential or an
+// endpoint reported by the peer. Both devices resolve Config independently.
+type OwnedRelayRef struct {
+	Config     string `json:"config"`
+	Node       string `json:"node"`
+	Generation int64  `json:"generation"`
+	Boot       string `json:"boot"`
+}
+
+func (r OwnedRelayRef) Valid() bool {
+	return ValidRelayConfigID(r.Config) && ValidRelayNodeID(r.Node) && r.Generation > 0 && validTicketUsageID(r.Boot)
+}
+
+func ValidOwnedRelays(refs []OwnedRelayRef) bool {
+	if len(refs) > MaxRelayConfigs {
+		return false
+	}
+	for i, r := range refs {
+		if !r.Valid() || slices.ContainsFunc(refs[:i], func(other OwnedRelayRef) bool { return other.Node == r.Node || other.Config == r.Config }) {
+			return false
+		}
+	}
+	return true
+}
+
 type PresenceRequest struct {
+	// An empty array requests discovery. Omit on older clients and servers.
+	OwnedRelays    []OwnedRelayRef       `json:"ownedRelays,omitzero"`
 	NativeDeviceID string                `json:"nativeDeviceID,omitempty"`
 	Sharing        bool                  `json:"sharing"`
 	Port           int                   `json:"port"`
@@ -266,9 +295,10 @@ type IDConnectPresence struct {
 }
 
 type PresenceResponse struct {
-	OK       bool  `json:"ok"`
-	Interval int   `json:"interval"`
-	Rev      int64 `json:"rev"`
+	OwnedRelays []OwnedRelayRef `json:"ownedRelays,omitempty"`
+	OK          bool            `json:"ok"`
+	Interval    int             `json:"interval"`
+	Rev         int64           `json:"rev"`
 }
 
 // SessionTraffic counts bytes on the reporting device across all session channels.

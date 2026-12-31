@@ -3444,6 +3444,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let admission = PendingHandshakeGate()
         // Relay streams share a loopback source; give them a separate pending handshake budget.
         let relayAdmission = !registrationNodes.isEmpty || services.account.snapshot?.server.features.platformRelay == true
+            || services.account.snapshot?.server.features.ownedRelay == true
             ? PendingHandshakeGate() : nil
         server.newConnectionHandler = { [weak self, weak server] connection in
             let address: String?
@@ -5835,7 +5836,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
                     allowPublicDirect: attempt.allowsPublicDirect,
-                    allowExchange: screenWallTile == nil && activeRouteBenchmarkOverride == nil && snapshot?.server.features.exchangeRelay == true,
+                    allowExchange: screenWallTile == nil && activeRouteBenchmarkOverride == nil && snapshot?.server.features.supportsPersonalRoutes == true,
                     selectedRelay: attempt.selectedRelay, reverseDirect: dialBack,
                     onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in

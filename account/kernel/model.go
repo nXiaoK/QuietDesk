@@ -179,6 +179,7 @@ type Snapshot struct {
 	Login          LoginSnapshot               `json:"login"`
 	Account        *AccountSnapshot            `json:"account"`
 	Device         DeviceSnapshot              `json:"device"`
+	OwnedHosts     []wire.OwnedRelayRef        `json:"ownedHosts,omitempty"`
 	RelayConfigs   []wire.RelayConfig          `json:"relayConfigs,omitempty"`
 	RelayEpoch     uint64                      `json:"relayEpoch,omitempty"`
 	RelayRequests  []string                    `json:"relayRequests,omitempty"`

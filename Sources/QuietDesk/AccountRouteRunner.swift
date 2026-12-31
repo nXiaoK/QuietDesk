@@ -403,6 +403,7 @@ struct AccountRouteRunner {
         let plan = try await AccountIDConnection.routes(for: uuid, through: bridge, stage: stage, exchange: exchange, tool: tool)
         guard plan.mode == .account, plan.session == nil, plan.target.uuid == uuid, plan.target.nid == nid,
               plan.nextStage == nil ||
+                (exchange && stage == .relay && plan.nextStage == .platform) ||
                 (exchange && stage != .exchange && plan.nextStage == .exchange) else { throw invalidRoute }
         return plan
     }

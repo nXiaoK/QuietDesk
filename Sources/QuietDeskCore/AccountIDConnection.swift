@@ -124,6 +124,26 @@ public enum AccountIDConnection {
         return plan
     }
 
+    private struct OwnedRegistration: Encodable {
+        let ref: AccountOwnedRelayRef
+        let relayEpoch: UInt64
+        let online: Bool?
+    }
+
+    public static func ownedHostTicket(_ ref: AccountOwnedRelayRef, epoch: UInt64,
+                                       through bridge: any AccountKernelBridge) async throws -> HostTicket {
+        let ticket: HostTicket = try await bridge.call("relay.ownedHostTicket",
+            params: OwnedRegistration(ref: ref, relayEpoch: epoch, online: nil))
+        guard ticket.route.node == ref.node, ticket.route.certSHA256 != nil else { throw invalidRoute }
+        return ticket
+    }
+
+    public static func ownedHostStatus(_ ref: AccountOwnedRelayRef, epoch: UInt64, online: Bool,
+                                       through bridge: any AccountKernelBridge) async throws {
+        let _: OK = try await bridge.call("relay.ownedHostStatus",
+            params: OwnedRegistration(ref: ref, relayEpoch: epoch, online: online))
+    }
+
     public static func extraHostTicket(node: String, through bridge: any AccountKernelBridge) async throws -> HostTicket {
         let ticket: HostTicket = try await bridge.call("relay.extraHostTicket", params: NodeRequest(node: node))
         guard ticket.route.node == node else { throw invalidRoute }
@@ -236,12 +256,16 @@ public enum AccountIDConnection {
     }
 
     public static func hostRegistration(for ticket: HostTicket, localPort: UInt16, through bridge: any AccountKernelBridge,
-                                        peerAssist: RelayPeerAssistMode = .off, additional: Bool = false) throws -> RelayHostRegistration {
+                                        peerAssist: RelayPeerAssistMode = .off, additional: Bool = false,
+                                        owned: AccountOwnedRelayRef? = nil, relayEpoch: UInt64 = 0) throws -> RelayHostRegistration {
         let route = ticket.route
         return try RelayHostRegistration(endpoint: RelayEndpoint(address: route.endpoint),
             credential: .ticket {
                 let reply: RelayTicket
-                if additional {
+                if let owned {
+                    reply = try await bridge.call("relay.ownedHostTicket",
+                        params: OwnedRegistration(ref: owned, relayEpoch: relayEpoch, online: nil))
+                } else if additional {
                     reply = try await bridge.call("relay.extraHostTicket", params: NodeRequest(node: route.node))
                 } else {
                     reply = try await bridge.call("relay.hostTicket", params: Empty())

@@ -427,8 +427,9 @@ final class RemoteCanvas: NSView {
     private let videoLayer: AVSampleBufferDisplayLayer
     private var displayLink: CADisplayLink?
     private var lastPresentedAt: TimeInterval = 0
-    private typealias StagedPresentation = (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?, codec: VideoCodec?, stagedAt: TimeInterval)
-    private var stagedPresentation: StagedPresentation?
+    // The mailbox remains the sole owner of the pending sample until the
+    // refresh or layer-readiness callback actually consumes it.
+    private var awaitingDisplayTick = false
     private var decoder: MediaCanvasDecoding = VideoDecoder()
     private var mailbox = LatestFrameMailbox()
     private var formatCache = VideoDisplayFormatCache()
@@ -956,7 +957,7 @@ final class RemoteCanvas: NSView {
         updateLayerFrame()
         updateAnnotationLayers()
         updateAnnotationReadiness()
-        if videoLayer.status == .failed || displayedFrame == nil || (stagedPresentation == nil && mailbox.hasPendingFrame) {
+        if videoLayer.status == .failed || displayedFrame == nil || (!awaitingDisplayTick && mailbox.hasPendingFrame) {
             showLatestFrame()
         }
         let currentPictureRect = pictureRect
@@ -1328,7 +1329,7 @@ final class RemoteCanvas: NSView {
         mediaReceiver = nil
         decoder.stop()
         mailbox.stopDiagnostics()
-        stagedPresentation = nil
+        awaitingDisplayTick = false
         cancelDisplayReadiness()
         decoder = makeDecoder(diagnostics)
         mailbox = LatestFrameMailbox(diagnostics: diagnostics)
@@ -1385,7 +1386,7 @@ final class RemoteCanvas: NSView {
             if self.mailbox !== inbox {
                 self.decoder.stop()
                 self.mailbox.stopDiagnostics()
-                self.stagedPresentation = nil
+                self.awaitingDisplayTick = false
                 self.cancelDisplayReadiness()
                 self.screenshotCandidates.removeAll()
                 self.videoLayer.flush()
@@ -1424,8 +1425,13 @@ final class RemoteCanvas: NSView {
     fileprivate func displayLinkFired(_ link: CADisplayLink) {
         guard displayLink === link else { return }
         updateAnnotationReadiness()
-        guard stagedPresentation != nil || mailbox.hasPendingFrame else {
-            link.isPaused = !waitingForAnnotationPresentation
+        presentPendingFrame()
+    }
+
+    func presentPendingFrame() {
+        awaitingDisplayTick = false
+        guard mailbox.hasPendingFrame else {
+            displayLink?.isPaused = !waitingForAnnotationPresentation
             return
         }
         showLatestFrame()
@@ -1434,31 +1440,27 @@ final class RemoteCanvas: NSView {
     private func resumeFramePresentation() {
         // A link bound to the old window may never tick again. An occupied
         // mailbox coalesces future notifications until we drain it.
-        if stagedPresentation != nil || mailbox.hasPendingFrame {
-            showLatestFrame(preferLatest: true)
-        }
+        presentPendingFrame()
         if waitingForAnnotationPresentation { ensureDisplayLink()?.isPaused = false }
     }
 
-    private func requestFramePresentation() {
+    func requestFramePresentation() {
         // Layout or reattachment can consume this notification first.
         // The mailbox retains the last sample for display-layer recovery.
         guard mailbox.hasPendingFrame else { return }
         guard let window, window.isVisible, window.occlusionState.contains(.visible), displayedFrame != nil else {
-            showLatestFrame(preferLatest: true)
+            showLatestFrame()
             return
         }
         let maxFPS = max(60, window.screen?.maximumFramesPerSecond ?? 60)
         let vsyncInterval = 1.0 / Double(maxFPS)
         let now = SessionClock.uptime
-        if stagedPresentation == nil, now - lastPresentedAt >= vsyncInterval * 0.85 {
+        if !awaitingDisplayTick, now - lastPresentedAt >= vsyncInterval * 0.85 {
             showLatestFrame()
             return
         }
         if let link = ensureDisplayLink() {
-            if stagedPresentation == nil, let next = mailbox.takeSampleWithTiming() {
-                stagedPresentation = (next.frame, next.sampleBuffer, next.decodedAt, next.sequence, next.codec, now)
-            }
+            awaitingDisplayTick = true
             link.isPaused = false
         } else {
             showLatestFrame()
@@ -1471,7 +1473,7 @@ final class RemoteCanvas: NSView {
         videoLayer.stopRequestingMediaData()
     }
 
-    private func showLatestFrame(preferLatest: Bool = false) {
+    private func showLatestFrame() {
         if videoLayer.status == .failed { videoLayer.flush() }
         guard videoLayer.isReadyForMoreMediaData else {
             if displayReadinessRequest == nil {
@@ -1480,41 +1482,18 @@ final class RemoteCanvas: NSView {
                 videoLayer.requestMediaDataWhenReady(on: .main) { [weak self] in
                     MainActor.assumeIsolated {
                         guard let self, self.displayReadinessRequest == request else { return }
-                        self.showLatestFrame(preferLatest: preferLatest)
+                        self.showLatestFrame()
                     }
                 }
             }
             return
         }
         cancelDisplayReadiness()
-        let now = SessionClock.uptime
-        let maxFPS = max(60, window?.screen?.maximumFramesPerSecond ?? 60)
-        let vsyncInterval = 1.0 / Double(maxFPS)
-        let received: (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?, codec: VideoCodec?)
-        if let staged = stagedPresentation {
-            stagedPresentation = nil
-            if (preferLatest || displayLink == nil || window?.occlusionState.contains(.visible) != true
-                || now - staged.stagedAt > vsyncInterval * 1.6),
-               mailbox.hasPendingFrame, let newer = mailbox.takeSampleWithTiming() {
-                diagnostics?.recordValue(.displayReplaced, 1)
-                received = newer
-            } else {
-                received = (staged.frame, staged.sampleBuffer, staged.decodedAt, staged.sequence, staged.codec)
-            }
-        } else if let latest = mailbox.takeSampleWithTiming() {
-            received = latest
-        } else {
-            displayLink?.isPaused = !waitingForAnnotationPresentation
-            return
-        }
-        if stagedPresentation == nil, mailbox.hasPendingFrame,
-           let window, window.isVisible, window.occlusionState.contains(.visible),
-           let next = mailbox.takeSampleWithTiming() {
-            stagedPresentation = (next.frame, next.sampleBuffer, next.decodedAt, next.sequence, next.codec, now)
-            ensureDisplayLink()?.isPaused = false
-        } else if stagedPresentation == nil, !mailbox.hasPendingFrame {
-            displayLink?.isPaused = !waitingForAnnotationPresentation
-        }
+        awaitingDisplayTick = false
+        displayLink?.isPaused = !waitingForAnnotationPresentation
+        // An offer racing this take either wins this tick or schedules
+        // exactly one new notification. Never hold an older frame aside.
+        guard let received = mailbox.takeSampleWithTiming() else { return }
         let enqueueStarted = diagnostics?.start()
         guard let input = received.sampleBuffer ?? formatCache.sampleBuffer(for: received.frame) else { return }
         let hdr = VideoColorProfile.isPQDecoded(received.frame)
@@ -1571,7 +1550,7 @@ final class RemoteCanvas: NSView {
         displayLink?.invalidate()
         displayLink = nil
         lastPresentedAt = 0
-        stagedPresentation = nil
+        awaitingDisplayTick = false
         disengageRelativeMouseCapture()
         cancelPointerMoves()
         activeScroll = nil

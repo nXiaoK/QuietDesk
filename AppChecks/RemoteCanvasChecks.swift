@@ -1962,6 +1962,48 @@ private struct RemoteCanvasChecks {
             }
         }
 
+        run("A refresh presents the newest decoded sample once across a burst and a busy layer") {
+            final class VisibleCanvasWindow: NSWindow {
+                override var occlusionState: NSWindow.OcclusionState { [.visible] }
+                override var isVisible: Bool { true }
+            }
+            let bounds = NSRect(x: 0, y: 0, width: 320, height: 240)
+            let window = VisibleCanvasWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            let layer = CanvasDisplayLayerProbe()
+            let canvas = RemoteCanvas(frame: bounds, videoLayer: layer)
+            window.contentView = canvas
+            defer { canvas.reset(); window.contentView = nil }
+            let decoder = CanvasDecoderProbe()
+            let receive = canvas.makeVideoReceiver(makeDecoder: { _ in decoder })
+            let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+            let frames = try (1...6).map { _ in try canvasPixel() }
+            let packets = try (1...6).map { try mediaFrame(stream: stream, id: UInt64($0), keyFrame: $0 == 1).packet }
+            let submit: (Int) -> Void = { i in
+                receive(packets[i]) {}
+                decoder.finish(UInt32(i + 1), .success(frames[i]))
+            }
+            submit(0)
+            canvas.layout()
+            // Drive the refresh synchronously. A real display tick between
+            // the submissions would legitimately present the middle frame.
+            submit(1)
+            canvas.requestFramePresentation()
+            submit(2)
+            canvas.presentPendingFrame()
+            try require(layer.displayedImage === frames[2], "First refresh missed the latest sample")
+            canvas.presentPendingFrame()
+            drainCanvasDisplay()
+            try require(layer.displayedFormats.count == 2, "Expected the opener and one refresh, saw \(layer.displayedFormats.count) submissions")
+            layer.acceptsFrames = false
+            submit(3)
+            canvas.presentPendingFrame()
+            submit(4); submit(5)
+            try require(layer.displayedImage === frames[2], "Backpressure replaced visible pixels before admission")
+            layer.becomeReady(callbacks: 3)
+            drainCanvasDisplay()
+            try require(layer.displayedImage === frames[5] && layer.displayedFormats.count == 3, "Busy layer lost or replayed a sample")
+        }
+
         run("Reattaching a canvas drains its pending burst even without further display ticks") {
             final class VisibleCanvasWindow: NSWindow {
                 override var occlusionState: NSWindow.OcclusionState { [.visible] }
@@ -1991,7 +2033,7 @@ private struct RemoteCanvasChecks {
                 let decoder = CanvasDecoderProbe()
                 let receive = canvas.makeVideoReceiver(makeDecoder: { _ in decoder })
                 // Drain frame 1 from layout. Queue frame 2 for VSync, then reparent while it
-                // is staged, with and without a newer frame waiting in the mailbox.
+                // is pending, with and without a newer frame replacing it in the mailbox.
                 receive(packets[0]) {}
                 decoder.finish(1, .success(frames[0]))
                 canvas.layout()

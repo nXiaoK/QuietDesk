@@ -1,8 +1,6 @@
 name: Publish stable relay image
 
 on:
-  release:
-    types: [published, released]
   workflow_dispatch:
     inputs:
       bootstrap:
@@ -34,8 +32,7 @@ jobs:
       ((inputs.bootstrap && needs.bootstrap-build.result == 'success') ||
        (!inputs.bootstrap && needs.bootstrap-build.result == 'skipped')) &&
       github.repository == 'nXiaoK/QuietDesk' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease))
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:

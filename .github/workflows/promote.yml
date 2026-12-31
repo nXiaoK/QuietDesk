@@ -1,4 +1,4 @@
-name: Publish reviewed prerelease
+name: Publish reviewed release
 
 on:
   workflow_dispatch:
@@ -11,6 +11,15 @@ on:
         description: SHA-256 from candidate workflow summary including sha256 prefix
         required: true
         type: string
+      stage:
+        description: Publish a draft as a prerelease, or promote an existing prerelease after full rollout
+        type: choice
+        options: [prerelease, stable]
+        default: prerelease
+      confirm_latest:
+        description: For stable only, confirm that this release should become Latest
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,8 +30,9 @@ concurrency:
 
 jobs:
   promote:
-    if: github.ref == 'refs/heads/main' && github.repository == 'nXiaoK/QuietDesk'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'nXiaoK/QuietDesk'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     environment: public-release
     permissions:
       contents: write
@@ -31,9 +41,14 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check unchanged release inventory and tag
+      - name: Verify the reviewed assets, tag and required rollout before publishing
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           REVIEW_DIGEST: ${{ inputs.digest }}
+          RELEASE_STAGE: ${{ inputs.stage }}
+          CONFIRM_LATEST: ${{ inputs.confirm_latest }}
+          STABLE_AUTHORIZED: >-
+            ${{ github.ref_protected && github.actor == github.repository_owner
+                && github.triggering_actor == github.repository_owner }}
         run: python3 scripts/promote.py

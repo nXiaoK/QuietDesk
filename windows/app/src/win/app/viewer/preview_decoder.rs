@@ -6,9 +6,13 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
-struct Sink(mpsc::UnboundedSender<MediaStreamId>);
+struct Sink(mpsc::UnboundedSender<MediaStreamId>, bool);
 
 impl ViewerSink for Sink {
+    fn accepts_gpu_frames(&self) -> bool {
+        self.1
+    }
+
     fn event(&self, event: ViewerEvent) {
         if let ViewerEvent::MediaCommitted(stream) = event {
             self.0.send(stream).unwrap();
@@ -29,13 +33,13 @@ pub(in crate::win) struct PreviewDecoder {
 }
 
 impl PreviewDecoder {
-    pub(in crate::win) fn new(runtime: &Runtime, visible: Arc<Mutex<Frame>>) -> Self {
+    pub(in crate::win) fn new(runtime: &Runtime, visible: Arc<Mutex<Frame>>, prefer_gpu: bool) -> Self {
         let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
         let (ack, decoded) = mpsc::unbounded_channel();
         let (notify, published) = mpsc::unbounded_channel();
         let (ready, started) = oneshot::channel();
         let queue = packets.clone();
-        let worker = thread::spawn(move || decoder::run(&queue, ack, visible, Arc::new(Sink(notify)), ready));
+        let worker = thread::spawn(move || decoder::run(&queue, ack, visible, Arc::new(Sink(notify, prefer_gpu)), ready));
         let decoder = Self { packets, decoded, published, worker: Some(worker) };
         runtime.block_on(async { timeout(Duration::from_secs(15), started).await.unwrap().unwrap() });
         decoder

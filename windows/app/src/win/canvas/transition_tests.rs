@@ -20,7 +20,7 @@ fn gpu_decoder_preserves_held_picture_and_readback_during_pool_reuse() {
     let mut decoder = VideoDecoder::gpu(VideoCodec::H264, None).unwrap();
     let mut held = Vec::new();
     for luma in [32, 208] {
-        let packet = VideoPacket::h264(1, link::encode(luma));
+        let packet = VideoPacket::h264(1, link::synthetic(luma));
         let data = packet.decoder_bytes().unwrap();
         let before = held.len();
         for _ in 0..3 {
@@ -93,11 +93,18 @@ fn open_pair(lease: LocalLease) -> Pair {
     pair
 }
 
-unsafe fn present(pair: &mut Pair, canvas: *mut Canvas, lease: LocalLease, stream: MediaStreamId, luma: u8) -> Stamp {
+unsafe fn present(
+    pair: &mut Pair,
+    canvas: *mut Canvas,
+    lease: LocalLease,
+    stream: MediaStreamId,
+    luma: u8,
+    frame: quietdesk_core::video::EncodedFrame,
+) -> Stamp {
     let pending = pair.host.state().stamp;
     assert!(pair.host.attach(pending, lease, stream));
     let view = pair.sync();
-    let (message, header) = pair.link.opening(link::encode(luma));
+    let (message, header) = pair.link.opening(frame);
     assert_eq!(header, MediaFrameHeader { stream, frame_id: 1, is_idr: true });
     let ticket = pair.host.enqueue(view, Action::Frame(header)).unwrap();
     let mut outgoing = None;
@@ -120,7 +127,8 @@ unsafe fn present(pair: &mut Pair, canvas: *mut Canvas, lease: LocalLease, strea
         assert_eq!(frame.stream, Some(received.stream));
         assert_eq!(frame.codec, Some(VideoCodec::H264));
         assert_eq!(frame.serial, 1, "each new decoder begins at the same counter");
-        let center = &frame.bgra[(frame.height / 2 * frame.width + frame.width / 2) * 4..][..3];
+        let pixels = frame.pixels().expect("the committed image must also be readable");
+        let center = &pixels[(frame.height / 2 * frame.width + frame.width / 2) * 4..][..3];
         assert!(center.iter().all(|value| value.abs_diff(luma) < 32), "old pixels after the switch");
         frame.serial
     };
@@ -139,6 +147,7 @@ unsafe fn present(pair: &mut Pair, canvas: *mut Canvas, lease: LocalLease, strea
         assert_eq!((*canvas).presented_serial, Some(serial));
         assert_eq!((*canvas).presented_stream, Some(stream));
         assert!((*canvas).presented_at.is_some());
+        println!("synthetic Y={luma} texture={} dxgi={}", mailbox.frame.lock().unwrap().texture.is_some(), (*canvas).gpu_target.is_some());
     }
     pair.confirm(work, DisplayChange::Present(received), Some(lease));
     let live = pair.sync();
@@ -149,6 +158,16 @@ unsafe fn present(pair: &mut Pair, canvas: *mut Canvas, lease: LocalLease, strea
 #[test]
 #[ignore = "requires an isolated Windows preview desktop with Direct2D"]
 fn direct2d_requires_two_successful_pictures_and_a_clear_in_the_same_window() {
+    verify_transition(link::encode, false);
+}
+
+#[test]
+#[ignore = "requires isolated Direct2D and an H.264 decoder, no local encoder"]
+fn direct2d_preencoded_transition_uses_gpu_or_its_compatible_fallback() {
+    verify_transition(link::synthetic, true);
+}
+
+fn verify_transition(encode: fn(u8) -> quietdesk_core::video::EncodedFrame, prefer_gpu: bool) {
     assert_ne!(env!("QUIETDESK_WINDOWS_APP_ID"), "QuietDesk.Windows");
     assert_eq!(std::env::var("QUIETDESK_ISOLATED_DESKTOP_CHECK").as_deref(), Ok("1"));
     let grants = SessionPermission::VIEW | SessionPermission::INPUT;
@@ -177,10 +196,11 @@ fn direct2d_requires_two_successful_pictures_and_a_clear_in_the_same_window() {
         (*canvas).connected = true;
         let mailbox = (*canvas).mailbox.clone();
         let mut pair = open_pair(old);
-        let initial = pair.link.prepare(mailbox.frame.clone(), None);
-        let first = present(&mut pair, canvas, old, initial, 32);
+        let initial = pair.link.prepare(mailbox.frame.clone(), None, prefer_gpu);
+        let first = present(&mut pair, canvas, old, initial, 32, encode(32));
         let stale = pair.host.enqueue(first, Action::Input).unwrap();
         let pixels = Arc::downgrade(&mailbox.frame.lock().unwrap().bgra);
+        let old_texture = mailbox.frame.lock().unwrap().texture.as_ref().map(Arc::downgrade);
         let mut recovery = None;
         assert!(pair.host.begin_change(first, || {
             recovery = Some(pair.link.switch());
@@ -195,14 +215,15 @@ fn direct2d_requires_two_successful_pictures_and_a_clear_in_the_same_window() {
         assert!(pixels.upgrade().is_none());
         assert!((*canvas).bitmap.is_some(), "the CPU release alone did not clear the window");
         (*canvas).discard_picture();
+        assert!(old_texture.is_none_or(|surface| surface.upgrade().is_none()));
         assert!((*canvas).draw());
         assert!((*canvas).bitmap.is_none() && (*canvas).presented_at.is_none());
         assert!((*canvas).presented_stream.is_none() && (*canvas).drawn_stream.is_none());
         assert!((*canvas).uploaded_serial.is_none() && (*canvas).presented_serial.is_none());
         pair.confirm(clear, DisplayChange::Clear, None);
-        let fresh = pair.link.prepare(mailbox.frame.clone(), recovery);
+        let fresh = pair.link.prepare(mailbox.frame.clone(), recovery, prefer_gpu);
         assert!(fresh.session_id == initial.session_id && fresh.transport_epoch > initial.transport_epoch && fresh.codec_epoch > initial.codec_epoch);
-        let second = present(&mut pair, canvas, new, fresh, 208);
+        let second = present(&mut pair, canvas, new, fresh, 208, encode(208));
         assert_eq!(first.session_id, second.session_id);
         assert_eq!(canvas, GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas);
         assert!(!pair.viewer.allows_input(first, fresh));

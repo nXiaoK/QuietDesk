@@ -16,6 +16,19 @@ use tokio::time::{Instant as Time, timeout};
 pub(super) const WIDTH: usize = 320;
 pub(super) const HEIGHT: usize = 192;
 
+/// Synthetic one-frame Annex B clips. Each is baseline H.264, 320x192,
+/// Y=32 or Y=208, U=V=128. No desktop pixels or encoder metadata.
+pub(super) fn synthetic(luma: u8) -> EncodedFrame {
+    let bytes = match luma {
+        32 => &include_bytes!("synthetic-y32.h264")[..],
+        208 => &include_bytes!("synthetic-y208.h264")[..],
+        _ => panic!("unknown synthetic chart"),
+    };
+    let frame = quietdesk_core::video::FrameAssembler::default().assemble(bytes).unwrap().unwrap();
+    assert!(frame.is_key_frame());
+    frame
+}
+
 pub(super) fn encode(luma: u8) -> EncodedFrame {
     std::thread::spawn(move || {
         let _com = Com::enter();
@@ -81,9 +94,9 @@ impl Link {
         })
     }
 
-    pub(super) fn prepare(&mut self, visible: Arc<Mutex<Frame>>, recovery: Option<MediaControl>) -> MediaStreamId {
+    pub(super) fn prepare(&mut self, visible: Arc<Mutex<Frame>>, recovery: Option<MediaControl>, prefer_gpu: bool) -> MediaStreamId {
         assert!(self.decoder.is_none() && self.published.is_none());
-        self.decoder = Some(PreviewDecoder::new(&self.runtime, visible));
+        self.decoder = Some(PreviewDecoder::new(&self.runtime, visible, prefer_gpu));
         match recovery {
             None => self.exchange(true, ViewerMedia::request().message().unwrap()),
             Some(offer) => self.exchange(false, offer.message().unwrap()),

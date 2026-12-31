@@ -30,6 +30,16 @@ Main10 PQ、Display P3、旧协议及不支持该转换的设备保留兼容管�
 
 在有物理 GPU 的隔离 Windows 桌面，可在 `windows` 目录执行 `cargo test --locked -p quietdesk-app --lib gpu_decoder_preserves -- --ignored` 检查合成视频的颜色、在途纹理复用与读回。另需实际检查缩放、跨屏、全屏、设备丢失及重新连接。
 
+只有解码能力的测试机也能验证同一窗口内的两次显示、清屏和输入授权。下面的 PowerShell 命令限独立测试桌面使用。合成样本由 320×192 的 8 位 YUV 4:2:0 单色帧编码而成，亮度分别为 32 和 208，两个色度分量均为 128。它们仅链接到测试程序。
+
+```powershell
+$env:QUIETDESK_WINDOWS_APP_ID = "QuietDesk.ViewerPreview.Checks"
+$env:QUIETDESK_ISOLATED_DESKTOP_CHECK = "1"
+cargo test --locked -p quietdesk-app --lib direct2d_preencoded -- --ignored --nocapture
+```
+
+每次绘制后检查 `texture` 和 `dxgi`。两项都为 `true` 才能确认硬件纹理链路。兼容回退也需通过像素、清屏和旧授权失效断言。使用 `direct2d_requires_two_successful_pictures` 过滤器可另外检查本机 Media Foundation 编码器实时生成关键帧的场景。
+
 ## 进程与权限
 
 - 常规程序操作当前交互桌面。登录服务使用独立安装路径检查、账号状态和日志。启用前检查[安装归属](../windows/app/src/unattended_install.rs)，操作时再次核对。锁屏、UAC 和快速用户切换的验证需记录是普通程序还是登录服务。

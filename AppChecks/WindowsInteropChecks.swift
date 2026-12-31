@@ -121,6 +121,7 @@ private final class InteropMediaRoute: @unchecked Sendable {
     enum FragmentLoss {
         case firstFullFragmentAndParity
         case everyFullFragment
+        case firstFourFullFragments
     }
 
     let port: UInt16
@@ -192,7 +193,8 @@ private final class InteropMediaRoute: @unchecked Sendable {
             if video, data.first == 23, let loss = self.loss {
                 self.sizes[data.count, default: 0] += 1
                 if data.count == Self.full {
-                    if loss == .everyFullFragment || self.sizes[data.count] == 1 { forward = false }
+                    let burst = loss == .firstFourFullFragments ? 4 : 1
+                    if loss == .everyFullFragment || (self.sizes[data.count] ?? 0) <= burst { forward = false }
                 } else if loss == .firstFullFragmentAndParity && (data.count == Self.xor || data.count == Self.block) {
                     forward = false
                 }
@@ -1548,8 +1550,13 @@ private final class MacHost: @unchecked Sendable {
                 if control.operation == .request, let fec {
                     let xor = fec == .xor && control.parityFEC == true, block = fec == .block && control.blockFEC == true
                     try require(fec == .legacy || xor || block, "The Windows viewer did not advertise the requested FEC mode")
+                    if block {
+                        try require(control.timedFragmentsV1 == true && control.interleavedFECV1 == true,
+                                    "The Windows viewer omitted extended fragment support")
+                    }
                     let request = MediaControl(.request, receiveFrameWindow: control.receiveFrameWindow, markedRepairs: control.markedRepairs,
-                                               parityFEC: xor ? true : nil, blockFEC: block ? true : nil, fecFragmentLimit: control.fecFragmentLimit)
+                                               parityFEC: xor ? true : nil, blockFEC: block ? true : nil, fecFragmentLimit: control.fecFragmentLimit,
+                                               timedFragmentsV1: block ? true : nil, interleavedFECV1: block ? true : nil)
                     _ = media?.receive(try request.message())
                     return
                 }
@@ -4011,6 +4018,14 @@ private struct WindowsInteropChecks {
                         let counts = route.sizesAfterLoss(), shard = fec == .block ? InteropMediaRoute.block : InteropMediaRoute.xor
                         try require(counts[shard, default: 0] >= holes && counts[InteropMediaRoute.full, default: 0] >= holes,
                                     "FEC did not recover all continuously withheld data shards")
+                        if fec == .block {
+                            let before = route.dropped.get()
+                            route.loseVideoFragments(.firstFourFullFragments)
+                            try verify(packets[3], holes: 39)
+                            let records = route.sizesAfterLoss()
+                            try require(route.dropped.get() - before == 4 && records[InteropMediaRoute.block, default: 0] >= 4,
+                                        "Missing four full-size drops or interleaved parity")
+                        }
                     } else {
                         let counts = route.sizesAfterLoss()
                         try require(counts[InteropMediaRoute.xor] == nil && counts[InteropMediaRoute.block] == nil, "A legacy peer received parity")

@@ -441,8 +441,10 @@ impl FragmentFeatures {
 }
 
 impl MediaControl {
-    pub(crate) fn request_fragment_features(&mut self) {
+    fn request_fragment_features(&mut self) {
         self.marked_repairs = Some(true);
+        self.timed_fragments_v1 = Some(true);
+        self.interleaved_fec_v1 = Some(true);
         self.parity_fec = Some(true);
         self.block_fec = Some(true);
         self.fec_fragment_limit = Some(fragment::fec::MAX_PROTECTED_FRAGMENTS as i64);
@@ -1196,6 +1198,7 @@ pub struct ViewerMedia {
     video_bound: bool,
     udp_available: bool,
     fragments: FragmentFeatures,
+    extended_fragments_requested: bool,
     fast_recovery: bool,
     dynamic_window: bool,
     datagram_audio: bool,
@@ -1235,11 +1238,21 @@ impl ViewerMedia {
         if self.session.is_some() && self.dynamic_window { window::MAX_DYNAMIC_FRAMES } else { window::STATIC_FRAMES }
     }
 
+    pub(crate) fn request_fragments(&mut self, request: &mut MediaControl) {
+        request.request_fragment_features();
+        self.extended_fragments_requested = true;
+    }
+
+    pub(crate) fn timed_fragments(&self) -> bool {
+        self.fragments.timed_fragments
+    }
+
     pub(crate) fn accepts_fec(&self, kind: u8) -> bool {
         self.udp_available
             && match kind {
                 fragment::fec::XOR_KIND => self.fragments.xor,
                 fragment::fec::BLOCK_KIND => self.fragments.block_limit > 0,
+                fragment::INTERLEAVED_KIND => self.fragments.interleaved_fec,
                 _ => false,
             }
     }
@@ -1529,6 +1542,10 @@ impl ViewerMedia {
                 self.relay_routing = control.relay_routing == Some(true);
                 self.relay_probe = control.media_probe_v1 == Some(true);
                 self.fragments = FragmentFeatures::from_peer(control);
+                // markedRepairs is request-only. An offer may acknowledge
+                // timed originals without echoing that dependency.
+                self.fragments.timed_fragments = self.extended_fragments_requested && control.timed_fragments_v1 == Some(true);
+                self.fragments.interleaved_fec &= self.extended_fragments_requested;
                 self.fast_recovery &= control.fast_recovery == Some(true);
                 self.datagram_interactive &= control.datagram_interactive == Some(true);
                 self.reliable_inputs = self.datagram_interactive && control.reliable_input_v1 == Some(true);
@@ -1855,6 +1872,30 @@ mod tests {
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["interleavedFECV1"], true);
         assert_eq!(json["timedFragmentsV1"], true);
+    }
+
+    #[test]
+    fn timed_and_interleaved_originals_need_explicit_bilateral_support() {
+        for (ask, agree) in [(false, true), (true, false), (true, true)] {
+            let mut viewer = ViewerMedia::default();
+            let mut host = HostMedia::default();
+            let mut request = ViewerMedia::request();
+            viewer.set_udp_available(true);
+            host.set_udp_available(true);
+            if ask {
+                viewer.request_fragments(&mut request);
+            }
+            let Some(HostMediaEvent::Send(mut offer)) = host.control(&request, false).unwrap().pop() else { panic!("expected offer") };
+            if agree {
+                offer.timed_fragments_v1 = Some(true);
+                offer.interleaved_fec_v1 = Some(true);
+                offer.block_fec = Some(true);
+            }
+            offer.validate().unwrap();
+            viewer.control(&offer, Instant::now()).unwrap();
+            assert_eq!(viewer.timed_fragments(), ask && agree);
+            assert_eq!(viewer.accepts_fec(fragment::INTERLEAVED_KIND), ask && agree);
+        }
     }
 
     #[test]

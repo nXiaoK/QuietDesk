@@ -15,12 +15,26 @@ struct FragmentTiming {
     repaired: bool,
 }
 
+#[derive(Default)]
+struct Interleaved {
+    start: usize,
+    next: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct Stamp {
+    sent: u64,
+    arrived: Instant,
+}
+
 struct Assembly {
     header: MediaFrameHeader,
     data: Vec<u8>,
     received: Vec<bool>,
     timing: Vec<FragmentTiming>,
     exposed: usize,
+    group: Option<Interleaved>,
+    originals: Option<(Stamp, Stamp)>,
     count: usize,
     first: Instant,
     progress: Instant,
@@ -38,6 +52,8 @@ impl Assembly {
             received: vec![false; count],
             timing: vec![FragmentTiming::default(); count],
             exposed: 0,
+            group: None,
+            originals: None,
             count: 0,
             first: now,
             progress: now,
@@ -57,6 +73,37 @@ impl Assembly {
         }
     }
 
+    fn expose_block(&mut self, start: usize, end: usize, now: Instant) {
+        for part in &mut self.timing[start..end] {
+            part.exposed_at.get_or_insert(now);
+        }
+        self.exposed = self.exposed.max(end);
+    }
+
+    /// A large index in a stripe does not mean lower columns are missing.
+    /// Wait until that block's parity arrives, the next group starts, or
+    /// progress actually stalls. Existing deadlines must not be restarted.
+    fn interleaved_original(&mut self, index: usize, now: Instant) {
+        let count = self.received.len();
+        let mut group = self.group.take().unwrap_or_else(|| Interleaved { start: 0, next: fec::next_group(0, count) });
+        while let Some((block, end)) = group.next.filter(|&(_, end)| index >= end) {
+            self.expose_block(group.start, end, now);
+            group = Interleaved { start: end, next: fec::next_group(block, count) };
+        }
+        self.group = Some(group);
+    }
+
+    fn record_original(&mut self, sent: u64, now: Instant) {
+        if sent == 0 {
+            return;
+        }
+        let stamp = Stamp { sent, arrived: now };
+        let (_, last) = self.originals.get_or_insert((stamp, stamp));
+        if sent > last.sent {
+            *last = stamp;
+        }
+    }
+
     fn add(&mut self, index: usize, payload: &[u8], now: Instant) -> Result<bool> {
         let start = index * PAYLOAD;
         let slice = &mut self.data[start..start + payload.len()];
@@ -69,7 +116,9 @@ impl Assembly {
         slice.copy_from_slice(payload);
         self.received[index] = true;
         self.count += 1;
-        self.expose(index + 1, now);
+        if self.group.is_none() {
+            self.expose(index + 1, now);
+        }
         self.progress = now;
         self.data_progress = now;
         if self.count == self.received.len() {
@@ -128,7 +177,7 @@ impl Assembly {
 
 enum Slot {
     Gap { since: Instant, last_nack: Option<Instant> },
-    Parts(Assembly),
+    Parts(Box<Assembly>),
 }
 
 pub struct Receiver {
@@ -303,7 +352,7 @@ impl Receiver {
             if matches!(self.slots.get(&id), Some(Slot::Gap { last_nack: Some(_), .. })) {
                 assembly.timing[0].repaired = true;
             }
-            self.slots.insert(id, Slot::Parts(assembly));
+            self.slots.insert(id, Slot::Parts(Box::new(assembly)));
             self.buffered += bytes;
             if id == self.next_delivery {
                 self.gap_started = None;
@@ -330,15 +379,48 @@ impl Receiver {
     }
 
     pub fn push(&mut self, record: &[u8], now: Instant) -> Result<Vec<ReceiveEvent>> {
+        self.push_record(3, record, now, false)
+    }
+
+    /// Relative elapsed times cancel the two devices' clock offset. Exclude
+    /// repairs, duplicate copies, stale streams and untrusted long intervals.
+    pub(crate) fn queue_delay(&self, header: MediaFrameHeader) -> Option<Duration> {
+        let Slot::Parts(a) = self.slots.get(&header.frame_id)? else { return None };
+        if a.header != header || a.complete.is_none() {
+            return None;
+        }
+        let (first, last) = a.originals?;
+        let sent = last.sent.checked_sub(first.sent)?;
+        let elapsed = last.arrived.checked_duration_since(first.arrived)?;
+        if !(1..=5_000_000).contains(&sent) || elapsed > DECODE_TIMEOUT {
+            return None;
+        }
+        Some(elapsed.saturating_sub(Duration::from_micros(sent)))
+    }
+
+    pub(crate) fn push_record(&mut self, kind: u8, record: &[u8], now: Instant, timed: bool) -> Result<Vec<ReceiveEvent>> {
         let f = Incoming::read(record)?;
+        if kind == INTERLEAVED_KIND && !(2..=fec::MAX_PROTECTED_FRAGMENTS).contains(&f.count) {
+            return Err(DeskError::invalid("交织分片数量无效"));
+        }
         if let Some(events) = self.prepare(f.header, f.bytes, f.count, now) {
             return Ok(events);
         }
         let Some(Slot::Parts(a)) = self.slots.get_mut(&f.header.frame_id) else { unreachable!() };
+        if kind == INTERLEAVED_KIND && !a.received[f.index] {
+            a.interleaved_original(f.index, now);
+        }
         match a.add(f.index, f.payload, now) {
             Err(_) => Ok(self.fail(f.header)),
             Ok(false) => Ok(Vec::new()),
-            Ok(true) => self.progress(f.header, f.index, now),
+            Ok(true) => {
+                if kind == 5 {
+                    a.timing[f.index].repaired = true;
+                } else if timed {
+                    a.record_original(f.sequence, now);
+                }
+                self.progress(f.header, f.index, now)
+            }
         }
     }
 
@@ -360,7 +442,11 @@ impl Receiver {
             return Ok(Vec::new());
         }
         let end = record.exposed_end();
-        a.expose(end, now);
+        if a.group.is_some() {
+            a.expose_block(record.exposed_start(), end, now);
+        } else {
+            a.expose(end, now);
+        }
         a.progress = now;
         self.progress(header, end - 1, now)
     }

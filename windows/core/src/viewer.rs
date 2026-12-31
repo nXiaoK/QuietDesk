@@ -1551,7 +1551,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             if self.datagrams.enabled() {
                 self.datagrams.request_relay_probes(&mut request, self.platform.relayed_datagrams());
                 self.datagrams.peer_control.request(&mut request, self.platform.relay_bridge().is_some_and(|bridge| bridge.peer_control));
-                request.request_fragment_features();
+                media.request_fragments(&mut request);
                 media.request_interactive(&mut request);
                 if self.audio.supported {
                     media.request_datagram_audio(&mut request);

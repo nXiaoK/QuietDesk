@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub const MAX_RECORD_BYTES: usize = 1100;
 const RECORD_KIND: u8 = 2;
+pub(crate) const INTERLEAVED_KIND: u8 = 14;
 const FRAGMENT_HEADER: usize = super::HEADER_BYTES + 16;
 pub const PAYLOAD: usize = MAX_RECORD_BYTES - FRAGMENT_HEADER;
 pub(crate) use super::window::MAX_BUFFERED_BYTES as BYTE_BUDGET;
@@ -24,6 +25,7 @@ const DECODE_TIMEOUT: Duration = Duration::from_secs(5);
 struct Incoming<'a> {
     header: MediaFrameHeader,
     bytes: usize,
+    sequence: u64,
     index: usize,
     count: usize,
     payload: &'a [u8],
@@ -36,7 +38,7 @@ impl<'a> Incoming<'a> {
         }
         let mut reader = ByteReader::new(record);
         let header = read_header(&mut reader, RECORD_KIND)?;
-        let _packet_sequence = reader.u64()?;
+        let sequence = reader.u64()?;
         let bytes = reader.u32()? as usize;
         let index = usize::from(reader.u16()?);
         let count = usize::from(reader.u16()?);
@@ -47,7 +49,7 @@ impl<'a> Incoming<'a> {
         if payload.len() != PAYLOAD.min(bytes - index * PAYLOAD) {
             return Err(DeskError::invalid("媒体分片长度无效"));
         }
-        Ok(Self { header, bytes, index, count, payload })
+        Ok(Self { header, bytes, sequence, index, count, payload })
     }
 }
 

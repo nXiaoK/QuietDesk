@@ -146,6 +146,7 @@ const PROBATION: Duration = Duration::from_secs(15);
 struct Window {
     bytes: usize,
     frames: u32,
+    sustained_queue_ms: [f64; 3],
     delivery_ms: Option<f64>,
     encode_ms: Option<f64>,
     repair: bool,
@@ -357,6 +358,24 @@ impl AdaptiveQuality {
         }
     }
 
+    pub(super) fn original_delay(&mut self, stream: MediaStreamId, delay: Duration) {
+        if self.stream != Some(stream) || self.committed_path != Some(MediaPath::Udp) {
+            return;
+        }
+        // At least three delayed predicted frames within this sample. The
+        // third largest caps the effect of one isolated burst or outlier.
+        let mut value = delay.as_secs_f64() * 1000.0;
+        for slot in &mut self.window.sustained_queue_ms {
+            if value > *slot {
+                std::mem::swap(slot, &mut value);
+            }
+        }
+        let floor = self.window.sustained_queue_ms[2];
+        if floor >= 75.0 {
+            self.window.delivery_ms = Some(self.window.delivery_ms.unwrap_or_default().max(floor));
+        }
+    }
+
     pub(super) fn repair_requested(&mut self, stream: MediaStreamId) {
         if self.stream == Some(stream) {
             self.window.repair = true;
@@ -424,6 +443,27 @@ impl AdaptiveQuality {
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn only_sustained_original_delays_from_the_committed_udp_stream_contribute() {
+        let now = Instant::now();
+        let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+        let other = MediaStreamId { codec_epoch: 2, ..stream };
+        let mut quality = AdaptiveQuality::new(12, now);
+        quality.use_stream(Some((stream, MediaPath::Udp)), now);
+        for ms in [500, 90, 12] {
+            quality.original_delay(stream, Duration::from_millis(ms));
+        }
+        quality.original_delay(other, Duration::from_millis(130));
+        assert_eq!(quality.window.delivery_ms, None);
+        quality.original_delay(stream, Duration::from_millis(130));
+        assert_eq!(quality.window.delivery_ms, Some(90.0));
+        quality.use_stream(Some((other, MediaPath::Tcp)), now);
+        for _ in 0..4 {
+            quality.original_delay(other, Duration::from_millis(400));
+        }
+        assert_eq!(quality.window.delivery_ms, None);
+    }
 
     fn traffic(delivery_ms: Option<f64>, megabits: f64) -> Sample {
         Sample { duration: SAMPLE_WINDOW, frames: 40, megabits, delivery_ms, rtt_growth_ms: Some(5.0), encode_ms: None, repair: false }

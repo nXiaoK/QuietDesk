@@ -36,6 +36,21 @@ struct Layout {
     parity: usize,
 }
 
+/// Keep the same balanced groups as Apple's BlockFECPlanner. Avoid a
+/// final group with a single block which would lose all burst protection.
+pub(crate) fn group_end(start: usize, blocks: usize) -> usize {
+    if blocks - start < 8 { blocks } else { start + 4 }
+}
+
+pub(super) fn next_group(start: usize, count: usize) -> Option<(usize, usize)> {
+    let blocks = count.div_ceil(SEND_BLOCK);
+    if start >= blocks || count > MAX_PROTECTED_FRAGMENTS {
+        return None;
+    }
+    let end = group_end(start, blocks);
+    (end < blocks).then(|| (end, end * (count / blocks) + end.min(count % blocks)))
+}
+
 fn partition(count: usize, parity: u8) -> impl Iterator<Item = Layout> {
     let blocks = if (2..=MAX_PROTECTED_FRAGMENTS).contains(&count) && (1..=3).contains(&parity) { count.div_ceil(SEND_BLOCK) } else { 0 };
     (0..blocks).map(move |i| {
@@ -189,6 +204,10 @@ impl<'a> Record<'a> {
             return Err(DeskError::invalid("纠错校验片长度无效"));
         }
         Ok(Self { header, bytes, count, block, payload: reader.bytes(PAYLOAD)? })
+    }
+
+    pub fn exposed_start(&self) -> usize {
+        self.block.map_or(0, |(block, _)| block.start)
     }
 
     pub fn exposed_end(&self) -> usize {

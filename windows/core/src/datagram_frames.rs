@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const INTERLEAVED_KIND: u8 = 14;
+use crate::media::fragment::INTERLEAVED_KIND;
 
 enum Pending {
     Fragment { fragment: OutgoingFragment, repair: bool, interleaved: bool, prefix: u16 },
@@ -129,13 +129,7 @@ impl DatagramFrames {
             let interleaved = self.features.interleaved_fec && blocks.len() > 1;
             let mut start = 0;
             while start < blocks.len() {
-                let end = if !interleaved {
-                    start + 1
-                } else if blocks.len() - start < 8 {
-                    blocks.len()
-                } else {
-                    start + 4
-                };
+                let end = if !interleaved { start + 1 } else { fec::group_end(start, blocks.len()) };
                 let group = &blocks[start..end];
                 let longest = group[0].data_count();
                 let last_long = group.iter().rposition(|block| block.data_count() == longest).unwrap();

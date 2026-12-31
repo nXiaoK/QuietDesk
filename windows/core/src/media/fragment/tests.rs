@@ -96,6 +96,83 @@ fn nearly_complete_recovery_allows_an_extra_round_trip_and_never_cancels_decode(
 }
 
 #[test]
+fn interleaved_stripes_avoid_speculative_nacks_and_cover_a_four_packet_burst() {
+    let now = Instant::now();
+    let frame = frame(1, PAYLOAD * 40 - 120);
+    let original = originals(&mut RepairCache::new(stream()), &frame, now);
+    assert_eq!(original.len(), 40);
+    let blocks = fec::plan(&original, fec::Protection::Block { parity_per_block: 1 }).unwrap();
+    let mut interleaved = Receiver::new(stream());
+    let mut sequential = Receiver::new(stream());
+    let mut burst = Receiver::new(stream());
+    let mut events = Vec::new();
+    let mut ordinary = Vec::new();
+    for position in 0..40 {
+        let time = now + Duration::from_millis(position as u64);
+        let index = position % 4 * 10 + position / 4;
+        let record = original[index].record();
+        assert!(interleaved.poll(time).is_empty(), "requested an unsent column at {position}");
+        events.extend(interleaved.push_record(INTERLEAVED_KIND, &record, time, true).unwrap());
+        if !(8..12).contains(&position) {
+            burst.push_record(INTERLEAVED_KIND, &record, time, true).unwrap();
+            sequential.push(&original[position].record(), time).unwrap();
+        }
+    }
+    assert!(matches!(&events[..], [_, ReceiveEvent::Frame(decoded)] if decoded == &frame));
+    let mut recovered = Vec::new();
+    for block in blocks {
+        let parity = block.encode_row(0).datagram();
+        let at = now + Duration::from_millis(40);
+        recovered.extend(burst.parity(parity[0], &parity[1..], at).unwrap());
+        ordinary.extend(sequential.parity(parity[0], &parity[1..], at).unwrap());
+    }
+    assert!(matches!(&recovered[..], [_, ReceiveEvent::Frame(decoded)] if decoded == &frame));
+    assert!(ordinary.is_empty());
+    assert!(matches!(sequential.poll(now + Duration::from_millis(50)).first(), Some(ReceiveEvent::Feedback(f)) if f.kind == FeedbackKind::Nack));
+    assert_eq!(burst.take_delivery(), (40, 4));
+}
+
+#[test]
+fn interleaved_gaps_open_only_after_their_block_or_group_and_still_expire_when_parity_is_lost() {
+    let now = Instant::now();
+    let frame = frame(1, PAYLOAD * 81 - 100);
+    let original = originals(&mut RepairCache::new(stream()), &frame, now);
+    assert_eq!(original.len(), 81);
+    let mut rx = Receiver::new(stream());
+    let next = fec::next_group(0, 81).unwrap().1;
+    assert_eq!(next, 36);
+    for i in [0, 9, 18, 27] {
+        rx.push_record(INTERLEAVED_KIND, &original[i].record(), now, true).unwrap();
+    }
+    assert!(rx.poll(now + REORDER_DELAY).is_empty());
+    rx.push_record(INTERLEAVED_KIND, &original[next].record(), now + REORDER_DELAY, true).unwrap();
+    let first = rx.poll(now + REORDER_DELAY * 2);
+    let [ReceiveEvent::Feedback(nack)] = &first[..] else { panic!("previous group needs repairs") };
+    assert_eq!(nack.missing_ranges(), [1, 10, 19, 28].map(|first| FragmentRange { first, count: 8 }));
+    let second = rx.poll(now + REORDER_DELAY * 2 + NACK_INTERVAL);
+    let [ReceiveEvent::Feedback(tail)] = &second[..] else { panic!("stalled tail needs repairs") };
+    assert_eq!(tail.missing_ranges().last().unwrap().first, 37);
+}
+
+#[test]
+fn original_queue_time_rejects_repairs_clock_outliers_and_legacy_numbers() {
+    let now = Instant::now();
+    let frame = frame(1, PAYLOAD * 4 - 100);
+    let originals = originals(&mut RepairCache::new(stream()), &frame, now);
+    for (timed, last_stamp, expected) in [(false, 55000, None), (true, 55000, Some(Duration::from_millis(95))), (true, u64::MAX, None)] {
+        let mut rx = Receiver::new(stream());
+        for (index, kind, sent, arrived) in [(0, 3, 50_000u64, 0), (0, 3, 52_000, 1), (2, 3, last_stamp, 100), (1, 3, 40_000, 103), (3, 5, 70_000, 150)] {
+            let mut data = originals[index].record();
+            let offset = crate::media::HEADER_BYTES;
+            data[offset..offset + 8].copy_from_slice(&sent.to_be_bytes());
+            rx.push_record(kind, &data, now + Duration::from_millis(arrived), timed).unwrap();
+        }
+        assert_eq!(rx.queue_delay(frame.header), expected);
+        assert_eq!(rx.take_delivery(), (4, 1));
+    }
+}
+
+#[test]
 fn only_unique_delivered_repairs_affect_the_viewer_measurement() {
     let now = Instant::now();
     let mut tx = RepairCache::new(stream());

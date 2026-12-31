@@ -74,14 +74,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let packet = AudioPacket::read_system(&data[1..], self.audio.surround_supported)?;
                 if self.paused { Ok(()) } else { self.play_audio(packet) }
             }
-            PathEvent::Record(kind @ (3 | 5 | 8 | 10), data) => {
+            PathEvent::Record(kind @ (3 | 5 | 8 | 10 | crate::media::fragment::INTERLEAVED_KIND), data) => {
                 let parity = matches!(kind, 8 | 10);
-                if parity && !self.media.as_ref().is_some_and(|media| media.accepts_fec(kind)) {
+                if (parity || kind == crate::media::fragment::INTERLEAVED_KIND) && !self.media.as_ref().is_some_and(|media| media.accepts_fec(kind)) {
                     return Ok(());
                 }
                 let Some(receiver) = &mut self.udp_receiver else { return Ok(()) };
                 let now = Instant::now();
-                let events = if parity { receiver.frames.parity(kind, &data[1..], now) } else { receiver.frames.push(&data[1..], now) };
+                let timed = self.media.as_ref().is_some_and(ViewerMedia::timed_fragments);
+                let events = if parity { receiver.frames.parity(kind, &data[1..], now) } else { receiver.frames.push_record(kind, &data[1..], now, timed) };
                 match events {
                     Ok(events) => self.receive_datagrams(events),
                     Err(_) => self.lose_datagrams(crate::media::cause::INVALID_RECORD),
@@ -137,6 +138,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 ReceiveEvent::Frame(frame) => self.update_media(|media| media.assembled_frame(frame, Instant::now()))?,
                 ReceiveEvent::Feedback(feedback) => {
                     self.send_datagram_feedback(&feedback);
+                    if feedback.kind == FeedbackKind::Reassembled
+                        && !feedback.header.is_idr
+                        && let Some(quality) = &mut self.adaptive
+                        && let Some(delay) = self.udp_receiver.as_ref().and_then(|rx| rx.frames.queue_delay(feedback.header))
+                    {
+                        quality.original_delay(feedback.header.stream, delay);
+                    }
                     if let Some(media) = &mut self.media {
                         media.observe_repair(feedback.kind, Instant::now());
                     }

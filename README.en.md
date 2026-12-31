@@ -4,7 +4,7 @@
 
 Use QuietDesk to reach your computer, help someone by entering a nine-digit device ID, or transfer files. Pair devices on a LAN without an account. For remote access, QuietDesk tries direct paths and your own relays first. Sharing spare relay capacity can earn traffic credit for later sessions.
 
-This repository contains the five clients, the shared protocols, the account client and helper, and the standalone relay. See [Development](docs/development.md), [Local packaging](docs/local-package.md) and [Local releases](docs/local-release.md). See [Contributors](AUTHORS.md).
+This repository contains the five clients, the shared protocols, the account client and helper, and the standalone relay. Use [manual GitHub Actions workflows](docs/actions-release.md) for packaging and releases. See [Development](docs/development.md), [Local previews](docs/local-package.md) and [Contributors](AUTHORS.md).
 
 ![Connect by ID, invitation or address in the shared desktop workspace](docs/images/workspace-devices-en.png)
 

@@ -156,12 +156,8 @@ python3 scripts/check-update-tool.py \
 
 涉及网络、权限、硬件媒体、安装和升级的交付记录要写明系统、架构、连接方向、包与提交。按实际运行环境记录静态检查、合成测试、本机回环、Wine、虚拟机、模拟器或物理真机。
 
-## 本地发布与手动备用工作流
+## GitHub Actions 手动打包与发布
 
-发布以[本机签名、核验和直接上传 GitHub Releases](local-release.md)为主。下面是保留的手动备用工作流。请勿与本地发布同时运行。
+按[手动发版指南](actions-release.md)从 `main` 运行候选工作流。勾选 `package_only` 可以只打包单端。正式候选使用固定的 macOS 自签证书、Android 签名和独立的更新清单签名。首次发版构建全部五端和中继，后续可按稳定版分别判断哪些平台需要重建。
 
-仅在 main 显式启动 [Build verified public candidate](../.github/workflows/release.yml)。首次选 all，以后 auto 按各端上次稳定附件对应提交选端。版本基值保留 0.8.0 和 25，分配下限为已在本地使用的 0.8.8 和 276。包含草稿和预发布的全部三段数字标签占号。失败后仅原运行可重用其尚未公开的标签，保留标签供追溯。正式构建沿用已有签名，macOS 保持 Universal，自签名身份与更新验签公钥独立。
-
-候选仅生成预发布草稿。核对运行摘要中的 QuietDesk-candidate.json 摘要、源码、安装包、更新清单和中继离线镜像。沿用清单指向原稳定附件，不复制旧包。完整历史和手工归档的公开边界检查需要非浅克隆的干净检出。中继构建只使用 relay 目录，离线镜像逐架构加载并核对二进制版本。评审前不得把草稿直接转为 latest。
-
-候选构建需提供既有 macOS 签名身份及匹配的 QUIETDESK_SIGNING_LEAF_SHA1、Android 签名密钥及 QUIETDESK_ANDROID_SIGNING_CERT_SHA256 和更新私钥。缺失时停止候选构建。日常 CI 仅使用临时身份。通过受保护的 public-release 环境人工确认版本标签和构建摘要后，[手动预发布](../.github/workflows/promote.yml) 会重新核对原始附件、标签提交和稳定基线。预发布保留双架构离线附件。转为正式版后，[镜像同步工作流](local-release.md#中继镜像同步)会将已验签的离线镜像发布到 GHCR。
+核验草稿后手动公开预发布。五端全量策略生效后，再手动升为 Latest。中继镜像另行手动同步。[本地发布](local-release.md)保留为备用入口。

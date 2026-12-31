@@ -1,6 +1,6 @@
 # 从本机发布 QuietDesk
 
-普通开发运行[本地打包](local-package.md)。GitHub Actions 保留手动检查和备用候选入口，推送、创建标签和拉取请求都不会自动运行工作流。下列本地发布流程将文件直接送到 GitHub Releases，不经 Actions 暂存。只有 `draft`、`publish` 和 `stable` 会改动远端，各自需要本次操作的授权。不要在本地发版期间同时启动远端候选。
+日常发布使用 [GitHub Actions 手动工作流](actions-release.md)。普通开发运行[本地打包](local-package.md)。下列本地发布流程将文件直接送到 GitHub Releases，不经 Actions 暂存。只有 `draft`、`publish` 和 `stable` 会改动远端，各自需要本次操作的授权。不要在本地发版期间同时启动远端候选。
 
 ## 准备同一份源码
 
@@ -16,7 +16,7 @@ python3 scripts/local_release.py plan
 
 ## 构建正式候选
 
-使用 [各平台工具链](local-package.md)，按环境分别运行以下命令。每条命令都可单独执行。此路径每次构建五个客户端和中继的完整包，使用完整的 macOS ZIP。需要按平台增量选择或差分补丁时，仍可手动选用原有的备用候选工作流。
+使用 [各平台工具链](local-package.md)，按环境分别运行以下命令。每条命令都可单独执行。此路径每次构建五个客户端和中继的完整包，使用完整的 macOS ZIP。需要按平台增量选择或差分补丁时，请使用 [Actions 候选工作流](actions-release.md)。
 
 ```sh
 python3 scripts/local_package.py --candidate macos windows ios

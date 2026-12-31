@@ -28,6 +28,7 @@ mod display_mode_session;
 pub mod displays;
 mod file_viewer;
 mod gesture_host;
+mod gpu_p010;
 mod gpu_video;
 mod gpu_viewer;
 mod host_cursor;

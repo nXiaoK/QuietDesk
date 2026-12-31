@@ -544,14 +544,16 @@ impl ScreenCapture {
         }
     }
 
-    pub(super) fn gpu_scaling_device(&self) -> Option<&ID3D11Device> {
+    pub(super) fn gpu_scaling_device(&self, pq: bool) -> Option<&ID3D11Device> {
         match &self.source {
-            Source::Duplication(source) if self.independent && !source.advanced_color => Some(&source.device),
+            Source::Duplication(source) if self.independent && !source.frame_from_gdi && source.advanced_color == pq && (!pq || !self.scrgb.is_empty()) => {
+                Some(&source.device)
+            }
             _ => None,
         }
     }
 
-    pub(super) fn enable_gpu_capture(&mut self) -> Result<()> {
+    pub(super) fn enable_gpu_capture(&mut self, pq: bool) -> Result<()> {
         let row_bytes = self.width() as u32 * 4;
         let Source::Duplication(source) = &mut self.source else { return Err(DeskError::platform("GPU 处理需要 DXGI 桌面采集")) };
         if source.gpu.is_some() {
@@ -562,11 +564,26 @@ impl ScreenCapture {
             source.staging.GetDesc(&mut desc);
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.CPUAccessFlags = 0;
-            // Seed a still desktop from the opening picture; DXGI may have nothing newer to give us.
+            // FP16 rows are twice the width of the SDR preview. Seed a still
+            // HDR desktop from the original staging texture, never from BGRA.
+            if pq {
+                if desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || self.scrgb.is_empty() || source.frame_from_gdi {
+                    return Err(DeskError::platform("当前桌面没有 HDR 原始纹理"));
+                }
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            } else if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err(DeskError::platform("当前桌面不是 BGRA 纹理"));
+            }
             let initial = D3D11_SUBRESOURCE_DATA { pSysMem: self.frame.as_ptr().cast(), SysMemPitch: row_bytes, ..Default::default() };
             let mut texture = None;
-            source.device.CreateTexture2D(&desc, self.has_frame.then_some(&initial as *const _), Some(&mut texture)).map_err(failed("创建设备桌面纹理"))?;
+            source
+                .device
+                .CreateTexture2D(&desc, (self.has_frame && !pq).then_some(&initial as *const _), Some(&mut texture))
+                .map_err(failed("创建设备桌面纹理"))?;
             let texture = texture.ok_or_else(|| DeskError::platform("没有设备桌面纹理"))?;
+            if pq && self.has_frame {
+                source.context.CopyResource(&texture, &source.staging);
+            }
             source.gpu = Some(GpuCapture { texture, current: self.has_frame });
         }
         Ok(())
@@ -670,10 +687,12 @@ impl ScreenCapture {
                         {
                             return Err(DeskError::platform("桌面采集格式已改变"));
                         }
+                        if incoming.Format != staging.Format {
+                            // Re-enter the CPU path for this first sample so
+                            // the stream can renegotiate a lost HDR desktop.
+                            source.gpu = None;
+                        }
                         if let Some(gpu) = source.gpu.as_mut().filter(|_| independent) {
-                            if incoming.Format != staging.Format {
-                                return Err(DeskError::platform("GPU 桌面采集格式已改变"));
-                            }
                             source.context.CopyResource(&gpu.texture, &texture);
                             gpu.current = true;
                             return Ok(());

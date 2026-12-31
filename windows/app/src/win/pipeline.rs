@@ -9,6 +9,7 @@ use super::desktop_session::DesktopLease;
 use super::display_mode_session;
 use super::displays::{self, Display};
 use super::gesture_host::GestureHost;
+use super::gpu_p010::HdrConverter;
 use super::gpu_video::GpuScaler;
 use super::host_cursor::{CursorTarget, CursorWorker, EmbeddedPointer};
 use super::local_privacy::{self, Overlay, PrivacyState};
@@ -53,9 +54,29 @@ enum Command {
     Cursor(Option<watch::Sender<Option<HostCursorSample>>>, oneshot::Sender<Result<()>>),
 }
 
+enum DeviceConversion {
+    Nv12(GpuScaler),
+    P010(HdrConverter),
+}
+
+impl DeviceConversion {
+    fn device(&self) -> &ID3D11Device {
+        match self {
+            Self::Nv12(scaler) => scaler.device(),
+            Self::P010(scaler) => scaler.device(),
+        }
+    }
+    fn texture(&self) -> &ID3D11Texture2D {
+        match self {
+            Self::Nv12(scaler) => scaler.texture(),
+            Self::P010(scaler) => scaler.texture(),
+        }
+    }
+}
+
 struct PictureConversion {
     cpu: Nv12Converter,
-    gpu: Option<GpuScaler>,
+    gpu: Option<DeviceConversion>,
     gpu_unavailable: bool,
     gpu_picture: bool,
     has_picture: bool,
@@ -72,13 +93,40 @@ impl PictureConversion {
         Self { cpu, gpu: None, gpu_unavailable: false, gpu_picture: false, has_picture: false, size, fps, nv12, p010: Vec::new() }
     }
 
-    fn prepare(&mut self, screen: &mut ScreenCapture) -> Result<()> {
-        if self.gpu_unavailable || (self.gpu.is_some() && screen.gpu_frame().is_some()) {
-            return Ok(());
+    fn clear_device(&mut self) {
+        self.gpu = None;
+        if self.gpu_picture {
+            self.gpu_picture = false;
+            self.has_picture = false;
         }
-        let Some(device) = screen.gpu_scaling_device().cloned() else { return Ok(()) };
+    }
+
+    fn prepare(&mut self, screen: &mut ScreenCapture, pq: bool, direct: bool) -> Result<()> {
+        let Some(device) = screen
+            .gpu_scaling_device(pq)
+            .filter(|_| !self.gpu_unavailable && (!pq || direct && std::env::var_os("QUIETDESK_DISABLE_GPU_P010").is_none()))
+            .cloned()
+        else {
+            self.clear_device();
+            return screen.disable_gpu_capture();
+        };
+        if let Some(existing) = &self.gpu {
+            if existing.device() != &device || matches!(existing, DeviceConversion::P010(_)) != pq {
+                self.clear_device();
+                screen.disable_gpu_capture()?;
+            } else if screen.gpu_frame().is_some() {
+                return Ok(());
+            }
+        }
         let source = (screen.width() as u32, screen.height() as u32);
-        match bind_gpu_capture(self.gpu.take(), || GpuScaler::new(&device, source, self.size, self.fps), || screen.enable_gpu_capture()) {
+        let create = || {
+            if pq {
+                HdrConverter::new(&device, self.size).map(DeviceConversion::P010)
+            } else {
+                GpuScaler::new(&device, source, self.size, self.fps).map(DeviceConversion::Nv12)
+            }
+        };
+        match bind_gpu_capture(self.gpu.take(), create, || screen.enable_gpu_capture(pq)) {
             Ok(scaler) => self.gpu = Some(scaler),
             Err(error) => {
                 self.gpu_unavailable = true;
@@ -89,28 +137,24 @@ impl PictureConversion {
         Ok(())
     }
 
-    fn convert(&mut self, screen: &mut ScreenCapture, direct_gpu_input: bool) -> Result<()> {
+    fn convert_on_device(&mut self, screen: &mut ScreenCapture, direct: bool) -> Result<bool> {
         self.gpu_picture = false;
-        if let Some(texture) = screen.gpu_frame() {
-            let scaler = self.gpu.as_mut().ok_or_else(|| DeskError::platform("GPU 缩放器已切换"))?;
-            match scaler.convert(texture).and_then(|()| if direct_gpu_input { Ok(()) } else { scaler.read_nv12(&mut self.nv12) }) {
-                Ok(()) => {
-                    self.gpu_picture = direct_gpu_input;
-                    self.has_picture = true;
-                    return Ok(());
-                }
-                Err(error) => {
-                    log::warn!("GPU scaling failed; using CPU conversion: {error}");
-                    self.gpu = None;
-                    self.gpu_unavailable = true;
-                    screen.disable_gpu_capture()?;
-                }
-            }
+        let Some(texture) = screen.gpu_frame() else { return Ok(false) };
+        let result = match self.gpu.as_mut() {
+            Some(DeviceConversion::Nv12(scaler)) => scaler.convert(texture).and_then(|()| if direct { Ok(()) } else { scaler.read_nv12(&mut self.nv12) }),
+            Some(DeviceConversion::P010(scaler)) if direct => scaler.convert(texture),
+            _ => Err(DeskError::platform("GPU 转换器或编码设备已切换")),
+        };
+        if let Err(error) = result {
+            log::warn!("GPU scaling failed; using CPU conversion: {error}");
+            self.clear_device();
+            self.gpu_unavailable = true;
+            screen.disable_gpu_capture()?;
+            return Ok(false);
         }
-        let size = (screen.width(), screen.height());
-        let pointer = screen.pointer();
-        self.convert_pixels(&mut screen.frame, size, pointer.as_ref());
-        Ok(())
+        self.gpu_picture = direct;
+        self.has_picture = true;
+        Ok(true)
     }
 
     fn convert_main10(&mut self, pixels: &mut [u8], scrgb: &[[f32; 3]], source: (usize, usize), pointer: Option<&Pointer>) {
@@ -194,9 +238,19 @@ impl HardwareVideo {
             self.encoder.can_submit(),
             |pixels| encoder_texture(&self.device, picture.size, pixels, pq),
             |snapshot, scaled| {
-                // CopyResource cannot report a device or format mismatch. The
-                // scaler outputs NV12, never a Main10 P010 surface.
-                if pq || unsafe { scaled.GetDevice() }.map_err(failed("读取缩放纹理设备"))? != self.device {
+                // CopyResource has no error return. Validate every reusable
+                // output before making the encoder's immutable snapshot.
+                use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_FORMAT_P010};
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                unsafe { scaled.GetDesc(&mut desc) };
+                let expected = if pq { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
+                if desc.Format != expected
+                    || (desc.Width, desc.Height) != picture.size
+                    || desc.ArraySize != 1
+                    || desc.MipLevels != 1
+                    || desc.SampleDesc.Count != 1
+                    || unsafe { scaled.GetDevice() }.map_err(failed("读取缩放纹理设备"))? != self.device
+                {
                     return Err(DeskError::platform("GPU 缩放纹理与编码设备或格式不匹配"));
                 }
                 unsafe { self.context.CopyResource(snapshot, scaled) };

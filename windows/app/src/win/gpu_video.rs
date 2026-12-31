@@ -119,6 +119,10 @@ impl GpuScaler {
     }
 
     /// The scaler reuses this surface at the next conversion. Async encoders need their own copy.
+    pub(super) fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
     pub(super) fn texture(&self) -> &ID3D11Texture2D {
         &self.output
     }

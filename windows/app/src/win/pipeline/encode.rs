@@ -65,7 +65,7 @@ impl Stream {
             self.picture.gpu = None;
             screen.disable_gpu_capture()?;
         } else {
-            self.picture.prepare(screen)?;
+            self.picture.prepare(screen, pq, direct_gpu_input)?;
         }
         let mut wait_ms = if self.fresh || self.flush > 0 || screen.is_plain_gdi() || assist.is_some() {
             0
@@ -152,14 +152,16 @@ impl Stream {
             if !changed && !self.fresh && self.picture.has_picture {
                 return Ok(self.refine());
             }
-            if pq {
-                if screen.scrgb.is_empty() {
-                    return Ok(Sample::LostHdr);
-                }
+            if !self.picture.convert_on_device(screen, direct_gpu_input)? {
                 let pointer = screen.pointer();
-                self.picture.convert_main10(&mut screen.frame, &screen.scrgb, size, pointer.as_ref());
-            } else {
-                self.picture.convert(screen, direct_gpu_input)?;
+                if pq {
+                    if screen.scrgb.is_empty() {
+                        return Ok(Sample::LostHdr);
+                    }
+                    self.picture.convert_main10(&mut screen.frame, &screen.scrgb, size, pointer.as_ref());
+                } else {
+                    self.picture.convert_pixels(&mut screen.frame, size, pointer.as_ref());
+                }
             }
         }
         stats.convert.record(start.elapsed());

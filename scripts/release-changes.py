@@ -157,6 +157,7 @@ IGNORED_EXACT_FILES = frozenset({
     "scripts/check-android-localization.py",
     "scripts/analyze-performance.py",
     "scripts/locate-windows-panic.py",
+    "scripts/run-media-path-lab.sh",
     "scripts/check-cargo-lock-age.py",
     "scripts/export-ci-cert.sh",
     "scripts/setup-cert.sh",
@@ -199,6 +200,9 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     # Shared across all targets
     if normalized in ALL_TARGET_EXACT_FILES:
         return ALL_TARGETS, "shared release metadata/license"
+    if normalized == "scripts/ci-signing.sh":
+        # Keep the existing full preflight for changes to shared signing.
+        return ALL_TARGETS, "shared CI signing preflight"
 
     # Shared across all clients
     if normalized.startswith("account/"):

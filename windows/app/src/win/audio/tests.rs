@@ -2,6 +2,63 @@ use super::*;
 use std::f64::consts::TAU;
 use std::thread;
 
+#[test]
+fn output_hotplug_retries_only_a_live_render_stream_and_marks_stale_buffers() {
+    let (_tx, pause) = watch::channel(AudioRunState { paused: false, revision: 1 });
+    for code in [ERROR_NOT_FOUND.to_hresult(), AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED] {
+        let mut attempts = 0;
+        let recovered = open_endpoint(eRender, true, &pause, || {
+            attempts += 1;
+            if attempts < 3 { Err(WinError::from_hresult(code)) } else { Ok("reconnected") }
+        });
+        assert_eq!(recovered.unwrap(), Some(("reconnected", true)));
+        assert_eq!(attempts, 3);
+    }
+    assert_eq!(open_endpoint(eRender, true, &pause, || Ok(7)).unwrap(), Some((7, false)));
+    for (flow, running, code) in [
+        (eCapture, true, AUDCLNT_E_DEVICE_INVALIDATED),
+        (eRender, false, ERROR_NOT_FOUND.to_hresult()),
+        (eRender, true, AUDCLNT_E_UNSUPPORTED_FORMAT),
+        (eRender, true, windows::Win32::Foundation::E_ACCESSDENIED),
+    ] {
+        let mut attempts = 0;
+        let result = open_endpoint::<()>(flow, running, &pause, || {
+            attempts += 1;
+            Err(WinError::from_hresult(code))
+        });
+        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(attempts, 1);
+    }
+}
+
+#[test]
+fn output_hotplug_cancels_on_pause_revision_or_disconnect_and_bounds_retries() {
+    for disconnect in [false, true] {
+        let (tx, pause) = watch::channel(AudioRunState { paused: false, revision: 1 });
+        let mut sender = Some(tx);
+        let mut attempts = 0;
+        let result = open_endpoint::<()>(eRender, true, &pause, || {
+            attempts += 1;
+            if disconnect {
+                drop(sender.take());
+            } else {
+                sender.as_ref().unwrap().send_replace(AudioRunState { paused: true, revision: 2 });
+            }
+            Err(WinError::from_hresult(ERROR_NOT_FOUND.to_hresult()))
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(attempts, 1);
+    }
+    let (_tx, pause) = watch::channel(AudioRunState { paused: false, revision: 1 });
+    let mut attempts = 0;
+    let result = open_endpoint::<()>(eRender, true, &pause, || {
+        attempts += 1;
+        Err(WinError::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED))
+    });
+    assert_eq!(result.unwrap_err().code(), AUDCLNT_E_DEVICE_INVALIDATED);
+    assert_eq!(attempts, 51);
+}
+
 fn tone_packet(encoder: &mut AudioEncoder, start: usize, hz: &[f64]) -> AudioPacket {
     let mut frame = vec![0.0; FRAMES_PER_PACKET * hz.len()];
     for (i, stereo) in frame.chunks_exact_mut(hz.len()).enumerate() {

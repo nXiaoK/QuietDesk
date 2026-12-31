@@ -88,6 +88,12 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 事件、指标和单位以 [PerformanceDiagnostics.swift](../Sources/QuietDeskCore/PerformanceDiagnostics.swift)、[DiagnosticLog.swift](../Sources/QuietDesk/DiagnosticLog.swift) 和脚本为准。日志使用枚举事件、数值、可选的已校验构建标识与匿名连接/帧标识。性能窗口不记录画面内容、原始输入、剪贴板载荷或配对码。诊断启用会产生计时和写盘开销。
 
+## Windows 声音输出切换
+
+USB、蓝牙或已有的虚拟输出切换时，[查询默认设备](https://learn.microsoft.com/en-us/windows/win32/api/mmdeviceapi/nf-mmdeviceapi-immdeviceenumerator-getdefaultaudioendpoint)可能暂时没有结果，正在使用的 [WASAPI 客户端也可能失效](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error)。已经启动的回环与播放线程会重新打开当前默认输出。仅在设备暂时缺失或失效时每 20 ms 重试一次，最多 50 次。恢复时丢弃等待期间的旧声音，暂停和断开会取消重试。首次启动、权限错误、格式不支持及麦克风采集保留原处理。
+
+在 Windows 上进入 `windows/`，执行 `cargo test --locked -p quietdesk-app --lib output_hotplug` 检查失败、取消和恢复。真实设备还需测试输出移除、另一默认设备接管、环绕声降级与会话结束，确认没有回放旧声音。验证不要求安装驱动。
+
 ## 跨端键鼠路径复测
 
 在 Mac 上运行 `bash scripts/run-windows-interop-checks.sh --input-paths`。Swift 与 Rust 测试端互换主控和被控，使用合成画面及隔离的输入接收器。分别测试直连、控制连接经代理而 UDP 不加延迟、全 TCP 代理。两组代理都只在客户端到服务端的 TCP 方向加入 25 ms 延迟。

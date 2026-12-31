@@ -5,7 +5,7 @@ use quietdesk_core::error::{DeskError, Result};
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
-use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, RPC_E_CHANGED_MODE, WAIT_FAILED};
+use windows::Win32::Foundation::{CloseHandle, E_POINTER, ERROR_NOT_FOUND, HANDLE, RPC_E_CHANGED_MODE, WAIT_FAILED};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
@@ -265,6 +265,36 @@ fn device_error(error: WinError) -> DeskError {
     DeskError::platform(format!("系统声音设备不可用（0x{:08X}）", error.code().0))
 }
 
+fn render_device_transition(error: &WinError) -> bool {
+    error.code() == ERROR_NOT_FOUND.to_hresult() || matches!(error.code(), AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED)
+}
+
+/// Switching outputs can briefly leave no default between the old and new
+/// render endpoints. Retry only on an already-running dedicated audio worker.
+/// Never acquire a microphone or extend its lifetime as part of recovery.
+fn open_endpoint<T>(
+    flow: EDataFlow,
+    ready: bool,
+    state: &watch::Receiver<AudioRunState>,
+    mut open: impl FnMut() -> WinResult<T>,
+) -> WinResult<Option<(T, bool)>> {
+    const RETRIES: usize = 50;
+    let mut retries = 0;
+    loop {
+        if !matches!(state.has_changed(), Ok(false)) {
+            return Ok(None);
+        }
+        match open() {
+            Ok(stream) => return Ok(Some((stream, retries != 0))),
+            Err(error) if ready && flow == eRender && retries < RETRIES && render_device_transition(&error) => {
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn run<P: Pump>(
     pump: &mut P,
     mut paused: watch::Receiver<AudioRunState>,
@@ -287,25 +317,37 @@ fn run<P: Pump>(
         }
         let state = *paused.borrow_and_update();
         if !ready || !state.paused {
-            let device = default().map_err(device_error)?;
-            let open = |layout| -> WinResult<Stream<P::Service>> {
-                let stream = Stream::open(&device, flags, state.revision, layout)?;
-                if !state.paused {
-                    unsafe { stream.client.Start()? };
+            let opened = open_endpoint(flow, ready, &paused, || {
+                let device = default()?;
+                let open = |layout| -> WinResult<Stream<P::Service>> {
+                    let stream = Stream::open(&device, flags, state.revision, layout)?;
+                    if !state.paused {
+                        unsafe { stream.client.Start()? };
+                    }
+                    Ok(stream)
+                };
+                match open(layout) {
+                    Err(_) if !ready && initial_stereo_fallback && layout != AudioLayout::Stereo => {
+                        layout = AudioLayout::Stereo;
+                        open(layout)
+                    }
+                    result => result,
                 }
-                Ok(stream)
-            };
-            let stream = match open(layout) {
-                Err(_) if !ready && initial_stereo_fallback && layout != AudioLayout::Stereo => {
-                    layout = AudioLayout::Stereo;
-                    open(layout)
+            });
+            let stream = match opened {
+                Ok(Some((stream, delayed))) => {
+                    // Drop packets and partial PCM accumulated during the gap.
+                    if delayed {
+                        pump.clear()?;
+                    }
+                    stream
                 }
+                Ok(None) => continue,
                 Err(error) if layout != AudioLayout::Stereo && error.code() == AUDCLNT_E_UNSUPPORTED_FORMAT => {
                     return pump.unsupported_layout(error);
                 }
-                result => result,
-            }
-            .map_err(device_error)?;
+                Err(error) => return Err(device_error(error)),
+            };
             if !ready {
                 if !pump.ready(stream.layout)? {
                     return Ok(());
@@ -316,8 +358,11 @@ fn run<P: Pump>(
                 let mut check_default = Instant::now() + Duration::from_secs(1);
                 while matches!(paused.has_changed(), Ok(false)) {
                     if Instant::now() >= check_default {
-                        if device_id(&default().map_err(device_error)?).map_err(device_error)? != stream.id {
-                            break;
+                        match default().and_then(|device| device_id(&device)) {
+                            Ok(id) if id != stream.id => break,
+                            Ok(_) => {}
+                            Err(error) if flow == eRender && render_device_transition(&error) => break,
+                            Err(error) => return Err(device_error(error)),
                         }
                         check_default = Instant::now() + Duration::from_secs(1);
                     }

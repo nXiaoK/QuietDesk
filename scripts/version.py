@@ -16,6 +16,10 @@ VERSION_PATTERN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)
 # Keep these immutable lower bounds separate from local version.json metadata.
 PUBLISHED_VERSION = "0.8.4"
 PUBLISHED_BUILD = 272
+# Local packages through 0.8.8/276 were distributed without Git tags. Keep
+# older inventories readable, but never allocate these versions again.
+RESERVED_VERSION = "0.8.8"
+RESERVED_BUILD = 276
 
 
 def parse_version(value):
@@ -92,13 +96,13 @@ def next_version(base, tags, increment="auto"):
     return f"{major}.{minor}.{patch}"
 
 
-def plan_release(root, increment, run_id, run_number, version_floor=PUBLISHED_VERSION, build_floor=PUBLISHED_BUILD):
+def plan_release(root, increment, run_id, run_number, version_floor=RESERVED_VERSION, build_floor=RESERVED_BUILD):
     if not re.fullmatch(r"[0-9]+", run_id):
         raise ValueError("Missing or invalid GitHub run ID")
     config = configuration(root)
     run_number = build_number(run_number)
-    version_floor = max((PUBLISHED_VERSION, version_floor), key=parse_version)
-    build_floor = max(PUBLISHED_BUILD, build_number(build_floor))
+    version_floor = max((RESERVED_VERSION, version_floor), key=parse_version)
+    build_floor = max(RESERVED_BUILD, build_number(build_floor))
 
     # All semantic tags reserve numbers, including prereleases and drafts. A
     # missing repository or failed listing must not look like an empty history.
@@ -130,7 +134,7 @@ def plan_release(root, increment, run_id, run_number, version_floor=PUBLISHED_VE
         return retry
 
     version = next_version(config["version"], tags, increment)
-    build = max(max(config["build"], PUBLISHED_BUILD) + run_number, previous_build + 1)
+    build = max(max(config["build"], RESERVED_BUILD) + run_number, previous_build + 1)
     return {"version": version, "build": build, "tag": "v" + version, "reused": False, "latest": True}
 
 
@@ -140,8 +144,8 @@ def main():
     commands.add_parser("current")
     release = commands.add_parser("next")
     release.add_argument("--increment", choices=["auto", "patch", "minor", "major"], default="auto")
-    release.add_argument("--version-floor", default=PUBLISHED_VERSION, help="Highest already used version, without v")
-    release.add_argument("--build-floor", default=PUBLISHED_BUILD, help="Highest already used build number")
+    release.add_argument("--version-floor", default=RESERVED_VERSION, help="Highest already used version, without v")
+    release.add_argument("--build-floor", default=RESERVED_BUILD, help="Highest already used build number")
     release.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
     try:

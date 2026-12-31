@@ -160,7 +160,7 @@ python3 scripts/check-update-tool.py \
 
 发布以[本机签名、核验和直接上传 GitHub Releases](local-release.md)为主。下面是保留的手动备用工作流。请勿与本地发布同时运行。
 
-仅在 main 显式启动 [Build verified public candidate](../.github/workflows/release.yml)。首次选 all，以后 auto 按各端上次稳定附件对应提交选端。版本基值保留 0.8.0 和 25，分配下限为 0.8.4 和 272。包含草稿和预发布的全部三段数字标签占号。失败后仅原运行可重用其尚未公开的标签，保留标签供追溯。正式构建沿用已有签名，macOS 保持 Universal，自签名身份与更新验签公钥独立。
+仅在 main 显式启动 [Build verified public candidate](../.github/workflows/release.yml)。首次选 all，以后 auto 按各端上次稳定附件对应提交选端。版本基值保留 0.8.0 和 25，分配下限为已在本地使用的 0.8.8 和 276。包含草稿和预发布的全部三段数字标签占号。失败后仅原运行可重用其尚未公开的标签，保留标签供追溯。正式构建沿用已有签名，macOS 保持 Universal，自签名身份与更新验签公钥独立。
 
 候选仅生成预发布草稿。核对运行摘要中的 QuietDesk-candidate.json 摘要、源码、安装包、更新清单和中继离线镜像。沿用清单指向原稳定附件，不复制旧包。完整历史和手工归档的公开边界检查需要非浅克隆的干净检出。中继构建只使用 relay 目录，离线镜像逐架构加载并核对二进制版本。评审前不得把草稿直接转为 latest。
 

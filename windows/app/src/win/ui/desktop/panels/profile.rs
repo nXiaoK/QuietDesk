@@ -240,13 +240,19 @@ fn telemetry(state: &Snapshot) -> Vec<rpc::TelemetrySetting> {
 
 #[test]
 fn blur_also_discards_an_enrollment_that_returns_late() {
+    let field = |bytes: &[u8]| quietdesk_core::relay::base64_encode(bytes).trim_end_matches('=').replace('+', "-").replace('/', "_");
+    let link = format!("quietdesk://enroll?s={}&t={}", field(checked::OFFICIAL_ORIGIN.as_bytes()), field(&[0u8; 32]));
+    let expiry = unix_time() + 60;
+    assert!(checked::official_link(&link));
     let mut profile = Profile { reveal: true, ..Profile::default() };
     profile.hide_enrollment();
-    profile.accept(ReplyData::Enrollment("fixture".into(), 123));
+    profile.accept(ReplyData::Enrollment(link.clone(), expiry));
     assert!(profile.enrollment.is_none());
     profile.reveal = true;
-    profile.accept(ReplyData::Enrollment("fixture".into(), 123));
-    assert!(profile.enrollment.is_some());
+    profile.accept(ReplyData::Enrollment("fixture".into(), expiry));
+    assert!(profile.enrollment.is_none());
+    profile.accept(ReplyData::Enrollment(link.clone(), expiry));
+    assert!(profile.enrollment.as_ref().is_some_and(|(actual, until, _)| actual == &link && *until == expiry));
     profile.hide_enrollment();
     assert!(profile.enrollment.is_none());
 }

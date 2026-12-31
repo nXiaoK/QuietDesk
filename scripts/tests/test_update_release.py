@@ -327,18 +327,29 @@ esac
 
     def test_export_and_trust_scripts_enforce_repo_and_private_key_guards(self):
         export_script = ROOT / "scripts/export-ci-cert.sh"
-        inside_repo = ROOT / "dist/forbidden-secrets"
-        res = subprocess.run(["bash", str(export_script), "--out-dir", str(inside_repo)], capture_output=True, text=True)
+        # A source archive has no .git directory. Always supply our own
+        # repository boundary and stub security even if the guard regresses.
+        repo = self.root / "fixture-repo"
+        (repo / ".git").mkdir(parents=True)
+        inside_repo = repo / "dist/forbidden-secrets"
+        environment = {**self.environment, "HOME": str(self.root),
+                       "QUIETDESK_LOGIN_KEYCHAIN": str(self.root / "missing.keychain-db")}
+        res = subprocess.run(["bash", str(export_script), "--out-dir", str(inside_repo)],
+                             env=environment, capture_output=True, text=True)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("Git 仓库", res.stderr)
+        self.assertFalse(inside_repo.exists())
+        self.assertEqual(self.calls.read_text(), "")
 
         _, crt, key, _ = self.make_p12()
         combined = self.root / "combined-with-key.pem"
         combined.write_text(crt.read_text() + "\n" + key.read_text())
         trust_script = ROOT / "scripts/trust-cert.sh"
-        trust_res = subprocess.run(["bash", str(trust_script), str(combined)], capture_output=True, text=True)
+        trust_res = subprocess.run(["bash", str(trust_script), str(combined)],
+                                   env=environment, capture_output=True, text=True)
         self.assertNotEqual(trust_res.returncode, 0)
         self.assertIn("私钥", trust_res.stderr)
+        self.assertEqual(self.calls.read_text(), "")
 
 
 if __name__ == "__main__":

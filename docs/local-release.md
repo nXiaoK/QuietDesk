@@ -55,6 +55,12 @@ python3 scripts/local_release.py verify "$DIR" --tag "$TAG" --digest "$DIGEST"
 
 1. `python3 scripts/local_release.py draft "$DIR" --tag "$TAG" --digest "$DIGEST"` 创建并推送带构建号和审核摘要的注释标签，再创建预发布草稿并上传已核对附件。标签会公开且占用版本号。中途中断时，核实同一候选后重新执行只补齐缺失文件。遇到已改动的同名附件会停止，保留原始标签和草稿。
 2. 复核 GitHub 草稿的版本说明、提交和附件后，`python3 scripts/local_release.py publish "$DIR" --tag "$TAG" --digest "$DIGEST"` 只将草稿公开为预发布，保留原来的 Latest。
-3. 仅在完成[全量策略验收](update-rollout.md)且获单独授权后，`python3 scripts/local_release.py stable "$DIR" --tag "$TAG" --digest "$DIGEST" --policies "$POLICIES" --confirm-latest` 才会把公示的预发布转为 Latest。`POLICIES` 指向已签名的五端稳定策略目录。此步骤不重建或替换包，也不修改后台策略、官网、服务部署或镜像仓库。
+3. 仅在完成[全量策略验收](update-rollout.md)且获单独授权后，`python3 scripts/local_release.py stable "$DIR" --tag "$TAG" --digest "$DIGEST" --policies "$POLICIES" --confirm-latest` 才会把公示的预发布转为 Latest。`POLICIES` 指向已签名的五端稳定策略目录。此步骤保留已核验的安装包、后台策略、官网和服务部署。正式发布会触发中继镜像同步。
 
 每次远端写入前核实 GitHub 登录身份和授权。上传后按附件名、数量与服务端摘要逐项核对。若网络异常，先确认 GitHub 上实际的标签和 Release 状态，避免重复操作。
+
+## 中继镜像同步
+
+[Publish stable relay image](../.github/workflows/relay-image.yml) 在正式发布后自动运行。首次迁移时，请在已有的 [quietdesk-relay 包](https://github.com/users/nXiaoK/packages/container/package/quietdesk-relay) 设置中确认公开读取，并在 Manage Actions access 中给新仓库 nXiaoK/QuietDesk 授予 Write 权限。保留原包即可。工作流使用临时的 GITHUB_TOKEN。
+
+工作流读取当前 Latest 的中继版本指针和签名清单，从清单指定的正式版本取回 linux/amd64、linux/arm64 两份离线镜像，核对大小、摘要和平台。两种架构都推送成功，且多架构清单与两份摘要一致后，才更新 `ghcr.io/nxiaok/quietdesk-relay:main` 和 `:latest`。版本标签使用三段数字。若发布仅更新客户端，沿用原中继版本。同步失败时可从 main 手动重试该工作流，无需重建或重新发布。草稿和预发布不更新镜像。

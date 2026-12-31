@@ -39,6 +39,7 @@ class PathClassificationTests(unittest.TestCase):
             ("relay/Dockerfile", {"relay"}),
             ("relay/README.md", {"relay"}),
             ("scripts/build-relay.sh", {"relay"}),
+            ("scripts/publish_relay_image.py", {"relay"}),
             (".github/workflows/relay-image.yml", {"relay"}),
         ]
         for path, expected in cases:

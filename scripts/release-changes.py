@@ -125,6 +125,7 @@ ANDROID_EXACT_FILES = frozenset({
 RELAY_ONLY_EXACT_FILES = frozenset({
     "scripts/build-relay.sh",
     "scripts/package-relay.py",
+    "scripts/publish_relay_image.py",
     "scripts/relay-release/main.go",
     "scripts/check-relay-docker.py",
     ".github/workflows/relay-docker.yml",

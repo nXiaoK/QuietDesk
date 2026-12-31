@@ -153,7 +153,8 @@ def images(output, env):
         platform = "linux/" + arch
         raw = output / f"quietdesk-relay-image-linux-{arch}.tar"
         run(["docker", "buildx", "build", "--platform", platform, "--provenance=false",
-             "--build-arg", "RELAY_VERSION=" + env["QUIETDESK_VERSION"], "--tag", tag,
+             "--build-arg", "RELAY_VERSION=" + env["QUIETDESK_VERSION"],
+             "--label", "org.opencontainers.image.revision=" + git(ROOT, "rev-parse", "HEAD"), "--tag", tag,
              "--output", f"type=docker,dest={raw}", "relay"], env)
         run(["docker", "load", "--input", raw], env)
         try:

@@ -63,7 +63,7 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 candidate.match_release(release, record, "index", True)
 
-    def test_manual_dispatch_only(self):
+    def test_only_stable_relay_publishing_runs_automatically(self):
         root = Path(__file__).resolve().parents[2] / ".github/workflows"
         files = [p for p in root.iterdir() if p.suffix in {".yml", ".yaml"}]
         self.assertTrue(files)
@@ -75,7 +75,15 @@ class CandidateTests(unittest.TestCase):
                 events = {line.strip() for line in header[0].splitlines()
                           if line.startswith("  ") and not line.startswith("   ") and line.strip()}
                 self.assertTrue(events)
-                self.assertLessEqual(events, {"workflow_call:", "workflow_dispatch:"})
+                if path.name == "relay-image.yml":
+                    self.assertEqual(events, {"release:", "workflow_dispatch:"})
+                    for guard in ("types: [published, released]", "!github.event.release.draft",
+                                  "!github.event.release.prerelease", "github.ref == 'refs/heads/main'",
+                                  "github.repository == 'nXiaoK/QuietDesk'", "ref: main",
+                                  "scripts/publish_relay_image.py", "packages: write"):
+                        self.assertIn(guard, source)
+                else:
+                    self.assertLessEqual(events, {"workflow_call:", "workflow_dispatch:"})
                 for upload in source.split("uses: actions/upload-artifact@")[1:]:
                     self.assertRegex(upload, r"^[^\n]*\n +with:\n(?: +[^\n]+\n)*? +retention-days: 1\n")
                 if path.name != "select-macos-runners.yml":
@@ -104,7 +112,8 @@ class CandidateTests(unittest.TestCase):
             source = workflow.read_text()
             if workflow.name not in {"release.yml", "promote.yml"}:
                 self.assertNotIn("contents: write", source)
-                self.assertNotIn("packages: write", source)
+                if workflow.name != "relay-image.yml":
+                    self.assertNotIn("packages: write", source)
                 self.assertNotIn("gh release create", source)
 
     def test_promotion_requires_same_stable_base_and_inventory(self):

@@ -1591,14 +1591,30 @@ public struct MediaQualityPolicy: Sendable {
         }
     }
 
+    private static let deliveryShortfall = 0.65
+    private static let deliveryLoss = 0.12
+    private static let deliveryDelay = 75.0
+
+    // Use only when repairs are outstanding on the same UDP stream. Waiting for
+    // settlement cannot help a full-rate sample or one that already proves a collapse.
+    package static func mayAwaitFragmentLoss(duration: TimeInterval, settings: StreamSettings, frames: Int,
+                                             bytes: Int, queueMilliseconds: Double, deliveryMilliseconds: Double?,
+                                             loss: Double?) -> Bool {
+        let deadline = 1.4
+        return (1..<deadline).contains(duration) && settings.relayVideoKbpsV1 == nil
+            && frames >= 6 && Double(frames) < Double(settings.framesPerSecond) * deadline * deliveryShortfall
+            && bytes > 0 && Double(bytes) * 8 < settings.videoMegabits * 1_000_000 * duration * deliveryShortfall
+            && queueMilliseconds >= 20 && (deliveryMilliseconds ?? 0) < deliveryDelay && (loss ?? 0) < deliveryLoss
+    }
+
     private func constrainedDelivery(_ sample: MediaPathSample, elapsed: TimeInterval, now: TimeInterval) -> StreamSettings? {
         guard elapsed >= 0.45, sample.duration <= 1.5, sample.decodedFrames >= 6,
               now - lastChangeAt >= 0.5, effective.relayVideoKbpsV1 == nil, effective == withinCeiling(effective),
-              Double(sample.decodedFrames) < Double(effective.framesPerSecond) * sample.duration * 0.65,
+              Double(sample.decodedFrames) < Double(effective.framesPerSecond) * sample.duration * Self.deliveryShortfall,
               (sample.computeMilliseconds ?? 0) < sample.frameBudgetMilliseconds * MediaPathSample.computeMargin,
-              let received = sample.receivedMegabits, received > 0, received < effective.videoMegabits * 0.65,
-              (sample.deliveryMilliseconds ?? 0) >= 75
-               || ((sample.measuredLoss ?? 0) >= 0.12 && (sample.queueMilliseconds ?? 0) >= 20)
+              let received = sample.receivedMegabits, received > 0, received < effective.videoMegabits * Self.deliveryShortfall,
+              (sample.deliveryMilliseconds ?? 0) >= Self.deliveryDelay
+               || ((sample.measuredLoss ?? 0) >= Self.deliveryLoss && (sample.queueMilliseconds ?? 0) >= 20)
                || (sample.sustainedDatagramPressure && sample.networkSamples >= 8
                    && (sample.queueMilliseconds ?? 0) >= 25 && (sample.roundTripMilliseconds ?? 0) >= 100)
         else { return nil }

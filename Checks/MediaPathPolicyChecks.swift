@@ -2092,6 +2092,26 @@ func runMediaPathPolicyChecks() {
         try check(window.limit == nil, "An idle period or a steady high RTT kept the old baseline")
     }
 
+    run("A queued prediction gets a bounded loss settlement window without delaying conclusive samples") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        func awaiting(_ duration: Double, frames: Int = 36, bytes: Int = 300_000, queue: Double = 47,
+                      delivery: Double? = nil, loss: Double? = nil) -> Bool {
+            MediaQualityPolicy.mayAwaitFragmentLoss(duration: duration, settings: start, frames: frames,
+                bytes: bytes, queueMilliseconds: queue, deliveryMilliseconds: delivery, loss: loss)
+        }
+        try check(awaiting(1) && awaiting(1.39, loss: 0.02), "Split the queue measurement from pending repairs")
+        try check(!awaiting(0.5) && !awaiting(1.4) && !awaiting(5), "Changed the early trigger or exceeded the deadline")
+        try check(!awaiting(1, frames: 3) && !awaiting(1, frames: 60) && !awaiting(1, bytes: 1_200_000)
+                  && !awaiting(1, queue: 15), "A quiet, full-rate or unqueued sample waited for repairs")
+        try check(!awaiting(1, loss: 0.12) && !awaiting(1, delivery: 75), "A proven bottleneck waited for more evidence")
+        var policy = try MediaQualityPolicy(hostDefault: start, bitRates: StreamSettings.adaptiveBitRates,
+                                            appliedSize: (1920, 1200), now: 0)
+        let combined = sample(duration: 1.24, frames: 36, loss: 0.35, queue: 47, received: 2.7)
+        let lowered = policy.observe(combined, now: 1.24)
+        try check(lowered == StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 3),
+                  "Settled congestion did not reduce the bitrate in place")
+    }
+
     run("Delivery collapse needs active frames, low throughput and independent congestion evidence") {
         let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
         func make() throws -> MediaQualityPolicy {

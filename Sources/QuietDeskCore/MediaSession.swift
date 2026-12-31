@@ -2778,6 +2778,28 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
+    private var settledSampleLoss: Double? {
+        guard sampleSettledFragments >= MediaLossWindow.minimumFragments else { return nil }
+        return Double(sampleLostFragments) / Double(sampleSettledFragments)
+    }
+
+    // An unfinished prediction settles its lost fragments on repair or retirement.
+    // Don't split a growing queue and that loss across adjacent one-second samples.
+    // This only moves the statistics boundary. Repair, input and route timers keep ticking.
+    private func shouldCloseViewerSample(at now: TimeInterval, sustained: Bool) -> Bool {
+        let duration = now - sampleStartedAt
+        guard sustained || duration >= 1 else { return false }
+        collectLoss()
+        guard !sustained, timedFragments, udpVerified, active?.path == .udp,
+              transaction == nil, reportedLocalNetwork == false,
+              !sampleDirectReduction, !schedulingClock.hasRecentGap, decoding.isEmpty,
+              let receiver, receiver.stream == active?.stream,
+              receiver.pendingFrameCount > 1 || receiver.hasIncompleteRepair else { return true }
+        return !MediaQualityPolicy.mayAwaitFragmentLoss(duration: duration, settings: settings, frames: sampleFrames,
+            bytes: sampleBytes, queueMilliseconds: sampleWaitMilliseconds, deliveryMilliseconds: sampleDeliveryMilliseconds,
+            loss: settledSampleLoss)
+    }
+
     private func tick() {
         guard !stopped else { return }
         observeLocalScheduling()
@@ -2881,8 +2903,7 @@ public final class MediaSession: @unchecked Sendable {
             handleReceiveEvents(receiver?.poll() ?? [])
             sendReliableDecodeReceipt(now: now)
             let sustained = datagramTrend.poll(now: now) && udpVerified && active?.path == .udp && transaction == nil
-            if now - sampleStartedAt >= 1 || sustained {
-                collectLoss()
+            if shouldCloseViewerSample(at: now, sustained: sustained) {
                 let duration = min(5, now - sampleStartedAt)
                 let localNetwork = reportLocalNetwork()
                 // Control heartbeats arrive every five seconds; each counts only in the window it arrived in, so
@@ -2896,8 +2917,7 @@ public final class MediaSession: @unchecked Sendable {
                 let windowJitter = udpJitter.takeWindowMilliseconds()
                 let sample = MediaPathSample(duration: duration,
                     mediaActive: now - lastVideoAt < 1, networkSamples: samplePackets, decodedFrames: sampleFrames,
-                    lossFraction: sampleSettledFragments >= MediaLossWindow.minimumFragments
-                        ? Double(sampleLostFragments) / Double(sampleSettledFragments) : nil,
+                    lossFraction: settledSampleLoss,
                     jitterMilliseconds: isActiveUDP && samplePackets > 0 ? windowJitter : nil,
                     queueMilliseconds: samplePackets > 0 ? sampleWaitMilliseconds : nil,
                     encodeMilliseconds: sampleEncode.mean, decodeMilliseconds: sampleDecode.mean,

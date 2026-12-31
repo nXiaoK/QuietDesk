@@ -337,6 +337,7 @@ private struct Scenario {
 private struct Outcome {
     var decoded = 0
     var decodedBytes = 0
+    var largestPrediction = 0
     var submitted = 0
     // Fixture frame sizes submitted but never decoded.
     var undecodedFrameBytes: [Int] = []
@@ -593,7 +594,10 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                     if producing, let last = lastDecodedAt { outcome.update { $0.longestGap = max($0.longestGap, now - last) } }
                     lastDecodedAt = now
                 }
-                outcome.update { $0.decoded += 1; $0.decodedBytes += frame.packet.avcc.count; $0.latencies.append(now - expected.at) }
+                outcome.update {
+                    $0.decoded += 1; $0.decodedBytes += frame.packet.avcc.count; $0.latencies.append(now - expected.at)
+                    if !expected.idr { $0.largestPrediction = max($0.largestPrediction, frame.packet.avcc.count) }
+                }
                 if expected.idr { trace("viewer decoded keyframe sequence \(frame.packet.sequence)") }
                 complete(true)
             }
@@ -663,6 +667,23 @@ private struct MediaImpairmentChecks {
                 failures += 1
                 print("FAIL \(scenario.name): \(error)")
             }
+        }
+
+        // Vary the start of motion relative to the first quality sample. In a
+        // short run the repair can settle just after the one-second boundary.
+        if CommandLine.arguments.contains("--startup-matrix") {
+            for delay in [5, 15, 35, 60] {
+                for warm in stride(from: 7, through: 40, by: 3) {
+                    var test = bottleneck(delay: Double(delay) / 1_000, warm: warm)
+                    test.name = "startup delay \(delay)ms warm \(warm)"
+                    test.seconds = 3.2
+                    run(test) { outcome in
+                        try expect(outcome.largestPrediction > 1_024 && outcome.returnedCredits > 0,
+                                   "Motion never reached the viewer or returned capture credits")
+                    }
+                }
+            }
+            exit(failures > 0 ? 1 : 0)
         }
 
         // `--matrix` prints the measurements of a wider set of links without asserting on them, for
@@ -756,17 +777,7 @@ private struct MediaImpairmentChecks {
             try expect(!outcome.usedTCP && outcome.decoded >= 250, "The host stall broke sustained UDP playback")
         }
 
-        var narrow = Scenario(name: "A bottleneck a third of the stream still lowers the bitrate to what it carries")
-        let bottleneckRate = 500_000.0
-        narrow.seconds = 12
-        // A new path needs some low-queue frames to measure its baseline before full-motion video.
-        narrow.restartFramePatternAfterKeyframe = true
-        narrow.frameBytes = { settings, index in
-            index < 12 ? 256 : settings.megabits * 125_000 / settings.framesPerSecond
-        }
-        narrow.downlink = Impairment(delay: 0.015, bytesPerSecond: bottleneckRate)
-        narrow.uplink = Impairment(delay: 0.015)
-        narrow.limitTCPDownlink = true
+        let narrow = bottleneck(delay: 0.015, warm: 12)
         run(narrow) { outcome in
             try expect(outcome.finalSettings.megabits <= 6, "Real congestion did not lower the bitrate")
             try expect(outcome.decoded >= 150, "Video stopped flowing through the bottleneck")
@@ -862,6 +873,22 @@ private struct MediaImpairmentChecks {
         }
 
         if failures > 0 { exit(1) }
+    }
+
+    private static let bottleneckRate = 500_000.0
+
+    private static func bottleneck(delay: TimeInterval, warm: Int) -> Scenario {
+        var test = Scenario(name: "A bottleneck a third of the stream still lowers the bitrate to what it carries")
+        test.seconds = 12
+        // A new path needs some low-queue frames to measure its baseline before full-motion video.
+        test.restartFramePatternAfterKeyframe = true
+        test.frameBytes = { settings, index in
+            index < warm ? 256 : settings.megabits * 125_000 / settings.framesPerSecond
+        }
+        test.downlink = Impairment(delay: delay, bytesPerSecond: bottleneckRate)
+        test.uplink = Impairment(delay: delay)
+        test.limitTCPDownlink = true
+        return test
     }
 
     static func matrix() -> [Scenario] {

@@ -88,6 +88,12 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 事件、指标和单位以 [PerformanceDiagnostics.swift](../Sources/QuietDeskCore/PerformanceDiagnostics.swift)、[DiagnosticLog.swift](../Sources/QuietDesk/DiagnosticLog.swift) 和脚本为准。日志使用枚举事件、数值、可选的已校验构建标识与匿名连接/帧标识。性能窗口不记录画面内容、原始输入、剪贴板载荷或配对码。诊断启用会产生计时和写盘开销。
 
+## 窄带启动和恢复
+
+运行 `bash scripts/run-media-impairment-checks.sh --startup-matrix`。本机回环把 12 Mbps 的合成视频送入 4 Mbps 的限速队列。每个场景持续 3.2 秒，按单向延迟 5、15、35、60 毫秒和 12 种开始运动的时刻组合。加 `--only 'startup delay 15ms warm 31' --trace` 可单独观察一组。用同样顺序反复对照，记录首个降档时刻、恢复次数、交付 P95、最长间隔和成功核对的帧数。每次恢复都会重新播放小帧序列。通过表示会话无错误、收到运动帧并归还额度，时延仍需单独比较。
+
+已协商分片时间信息的非局域网 UDP 会话中，排队可能先于丢片结算出现。Swift 观看端仅在多帧待组装或仍有修复请求、实际吞吐偏低且缺少明确降档依据时，将同一统计窗口从 1 秒延至最多约 1.4 秒。已确认的拥塞和持续压力信号仍立即送交策略。发包、重传、切线和键鼠计时独立运行。传输测试中的“解码”是逐帧核对模拟编码数据，未包含实际编解码、屏幕刷新或物理输入回显。
+
 ## Windows 物理与虚拟显示器切换
 
 显示器热插拔后，Windows 可能沿用相同的桌面位置和分辨率。被控端在校验画面映射时同时核对[系统提供的监视器接口名](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumdisplaydevicesw)。设备或模式通知会令缓存失效，未收到通知时最多复用 250 ms。输入仍每次检查位置及当前方向和缩放。接口不同的输出不能沿用旧共享纹理。系统始终未提供接口名的输出仍沿用原有桌面标识和几何检查。

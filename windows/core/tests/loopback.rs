@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 struct HostLog {
     hold_display: Option<oneshot::Receiver<()>>,
     gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
+    gamepad_opens: u32,
     audio_input: Option<(std::num::NonZeroU32, CaptureWorker)>,
     supports_sound: bool,
     surround_supported: bool,
@@ -92,7 +93,9 @@ impl HostGamepads for SyntheticGamepads {
 
 impl HostPlatform for FakeHost {
     fn open_gamepads(&mut self) -> Option<Box<dyn HostGamepads>> {
-        self.log.lock().unwrap().gamepad_bindings.clone().map(|log| Box::new(SyntheticGamepads(log)) as Box<dyn HostGamepads>)
+        let mut log = self.log.lock().unwrap();
+        log.gamepad_opens += 1;
+        log.gamepad_bindings.clone().map(|log| Box::new(SyntheticGamepads(log)) as Box<dyn HostGamepads>)
     }
 
     fn session_capabilities(&self) -> &[Cap] {
@@ -1004,6 +1007,7 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
     let (host_end, viewer_end, fixture) = run_sessions(quality, None, |fixture| async move {
         // The viewer's first request arrives inside the host's grace period, so the stream starts once, as asked.
         until("the first stream commits", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
+        assert_eq!(fixture.host_log.lock().unwrap().gamepad_opens, 0, "legacy session acquired a controller provider");
         assert_eq!(fixture.host_log.lock().unwrap().configured, [quality]);
         assert_eq!(fixture.stream_events(), [(quality, (1920, 1080), None)]);
         {
@@ -2838,6 +2842,7 @@ async fn rwp46_gamepad_snapshots_follow_focus_permission_and_device_lifetimes_ov
                 .flatten()
         };
         until("negotiated gamepad input and committed picture", || access().is_some() && fixture.packet_count() != 0).await;
+        assert_eq!(fixture.host_log.lock().unwrap().gamepad_opens, 1);
         let revision = std::cell::Cell::new(access().unwrap());
         let mut local = ViewerDevices::default();
         let mut motors = Vec::new();

@@ -873,9 +873,8 @@ async fn run_session<P: HostPlatform>(
     let input_only = relative_mouse && platform.supports_input_only();
     let trackpad_gestures = assist.is_none() && platform.supports_trackpad_gestures();
     let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
-    let gamepads = if assist.is_none() && !connections.deny_control { platform.open_gamepads().map(HostDevices::new) } else { None };
     let mut session = HostSession {
-        gamepads,
+        gamepads: None,
         assist,
         deny_control: connections.deny_control,
         tools: if assist.is_none() {
@@ -1245,7 +1244,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        let mut local = if self.assist.is_some() {
+        let local = if self.assist.is_some() {
             let mut local = vec![SessionCapability::SessionPermissions];
             if self.platform.session_capabilities().contains(&SessionCapability::InputBlockNotice) {
                 local.push(SessionCapability::InputBlockNotice);
@@ -1254,9 +1253,6 @@ impl<P: HostPlatform> HostSession<'_, P> {
         } else {
             self.platform.session_capabilities().iter().copied().filter(|capability| *capability != SessionCapability::Gamepad).collect()
         };
-        if self.gamepads.is_some() && self.tools.is_some() && local.contains(&SessionCapability::SessionPermissions) {
-            local.push(SessionCapability::Gamepad);
-        }
         self.capabilities = SessionCapabilities::host(advertised, &local);
         self.peer.send(&hello)?;
         self.report.connected(initial, width.into(), height.into(), None);
@@ -2623,7 +2619,15 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.platform.session_microphone(self.peer, Some(&message.payload));
             }
             MessageKind::CapabilityOffer => {
-                if let Some(reply) = self.capabilities.receive(&message.payload)? {
+                let device = (self.assist.is_none() && !self.deny_control && self.tools.is_some()).then_some(SessionCapability::Gamepad);
+                let reply = self.capabilities.receive_with_optional_device(&message.payload, device, || {
+                    if !self.platform.session_authorized() {
+                        return false;
+                    }
+                    self.gamepads = self.platform.open_gamepads().map(HostDevices::new);
+                    self.gamepads.is_some()
+                })?;
+                if let Some(reply) = reply {
                     self.peer.send(&reply)?;
                 }
                 if crate::collaboration::negotiated(&self.capabilities) {

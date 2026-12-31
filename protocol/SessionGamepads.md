@@ -2,7 +2,9 @@
 
 Capability 15 is negotiated over the authenticated control connection with
 capability 2 (session permissions). The desktop host offers it only after a
-gamepad provider has opened successfully for that session. The viewer also
+gamepad provider has opened successfully for that session. Opening is deferred
+until a valid first offer requests both gamepads and session permissions.
+An unavailable provider leaves the rest of the negotiation intact. The viewer also
 requires the current view and input grants and a running, unpaused session.
 Legacy peers omit capability 15 and receive no gamepad traffic. Gamepad traffic travels exclusively on the control connection.
 

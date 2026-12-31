@@ -1,4 +1,4 @@
-"""Copy the signed stable relay archives into GHCR without rebuilding them."""
+"""Publish signed stable archives or the owner-requested initial build to GHCR."""
 import base64
 import json
 import os
@@ -56,9 +56,35 @@ def verified_images(folder, latest):
     return version, archives
 
 
-def publish(folder):
-    latest = stable("latest")
-    version, archives = verified_images(folder, latest)
+def check_initial_source(sha):
+    if (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main"
+            or os.environ["GITHUB_ACTOR"] != REPO.split("/")[0]
+            or os.environ["GITHUB_TRIGGERING_ACTOR"] != os.environ["GITHUB_ACTOR"]
+            or not re.fullmatch(r"[0-9a-f]{40}", sha) or run("git", "rev-parse", "HEAD") != sha
+            or run("gh", "api", f"repos/{REPO}/commits/main", "--jq", ".sha") != sha
+            or json.loads(run("gh", "api", f"repos/{REPO}/releases?per_page=1")) != []):
+        raise ValueError("Initial publication requires the owner's current main and an empty release history")
+
+
+def initial_images(folder, version, sha):
+    check_initial_source(sha)
+    run("gh", "run", "download", os.environ["GITHUB_RUN_ID"], "--repo", REPO,
+        "--name", "QuietDesk-Relay-Images-" + version, "--dir", folder)
+    images = {arch: folder / f"quietdesk-relay-image-linux-{arch}.tar.gz" for arch in ARCHES}
+    expected = "".join(f"{digest(path)[7:]}  {path.name}\n" for path in images.values())
+    if (folder / "SHA256SUMS-images.txt").read_text() != expected:
+        raise ValueError("Initial relay archive checksum mismatch")
+    return images
+
+
+def publish(folder, initial=""):
+    if initial:
+        sha = os.environ["GITHUB_SHA"]
+        version = "sha-" + sha
+        archives = initial_images(folder, initial, sha)
+    else:
+        latest = stable("latest")
+        version, archives = verified_images(folder, latest)
     refs = []
     for arch, archive in archives.items():
         with tarfile.open(archive, "r:gz") as tar:
@@ -69,6 +95,11 @@ def publish(folder):
         run("docker", "load", "--quiet", "--input", archive)
         if run("docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", local) != "linux/" + arch:
             raise ValueError(f"Unexpected platform for {local}")
+        if initial:
+            labels = json.loads(run("docker", "image", "inspect", "--format", "{{json .Config.Labels}}", local))
+            if (labels.get("org.opencontainers.image.revision") != sha
+                    or labels.get("org.opencontainers.image.version") != initial):
+                raise ValueError("Wrong source revision or version in initial relay")
         target = f"{IMAGE}:{version}-{arch}"
         run("docker", "tag", local, target)
         pushed = run("docker", "push", target)
@@ -85,6 +116,11 @@ def publish(folder):
               for item in index["manifests"]]
     if sorted(actual) != sorted(("linux", arch, ref) for arch, ref in zip(ARCHES, refs)):
         raise ValueError("Incomplete or changed relay image index")
+    if initial:
+        check_initial_source(sha)
+        run(*tools, "create", "--tag", IMAGE + ":latest", *refs)
+        print(f"Published initial {tagged} as latest for linux/amd64 and linux/arm64")
+        return
     if stable("latest") != latest:
         raise ValueError("Stable release changed during publication")
     run(*tools, "create", "--tag", IMAGE + ":main", "--tag", IMAGE + ":latest", *refs)
@@ -95,4 +131,4 @@ if __name__ == "__main__":
     if os.environ.get("GITHUB_REPOSITORY") != REPO:
         raise SystemExit("Expected the official repository")
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as directory:
-        publish(Path(directory))
+        publish(Path(directory), os.environ.get("INITIAL_RELAY", ""))

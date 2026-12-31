@@ -64,3 +64,5 @@ python3 scripts/local_release.py verify "$DIR" --tag "$TAG" --digest "$DIGEST"
 [Publish stable relay image](../.github/workflows/relay-image.yml) 在正式发布后自动运行。首次迁移时，请在已有的 [quietdesk-relay 包](https://github.com/users/nXiaoK/packages/container/package/quietdesk-relay) 设置中确认公开读取，并在 Manage Actions access 中给新仓库 nXiaoK/QuietDesk 授予 Write 权限。保留原包即可。工作流使用临时的 GITHUB_TOKEN。
 
 工作流读取当前 Latest 的中继版本指针和签名清单，从清单指定的正式版本取回 linux/amd64、linux/arm64 两份离线镜像，核对大小、摘要和平台。两种架构都推送成功，且多架构清单与两份摘要一致后，才更新 `ghcr.io/nxiaok/quietdesk-relay:main` 和 `:latest`。版本标签使用三段数字。若发布仅更新客户端，沿用原中继版本。同步失败时可从 main 手动重试该工作流，无需重建或重新发布。草稿和预发布不更新镜像。
+
+首次迁移时，仓库所有者可在 main 手动勾选 `bootstrap`。仅在仓库还没有任何 Release 时可用。该选项从当前提交构建 0.8.7 的双架构中继，检查容器、版本、来源和摘要后发布提交标签及 `latest`，保留原 `main` 标签。常规发布和重试请保持该选项关闭，继续使用签名附件。

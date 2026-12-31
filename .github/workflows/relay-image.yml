@@ -4,6 +4,11 @@ on:
   release:
     types: [published, released]
   workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Build the initial 0.8.7 relay from main before the first release (owner only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,8 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  bootstrap-build:
     if: >-
+      github.repository == 'nXiaoK/QuietDesk' && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && inputs.bootstrap &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    uses: ./.github/workflows/relay-docker.yml
+    with:
+      version: '0.8.7'
+
+  publish:
+    needs: bootstrap-build
+    if: >-
+      always() && !cancelled() &&
+      ((inputs.bootstrap && needs.bootstrap-build.result == 'success') ||
+       (!inputs.bootstrap && needs.bootstrap-build.result == 'skipped')) &&
       github.repository == 'nXiaoK/QuietDesk' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease))
@@ -23,6 +41,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -32,9 +51,10 @@ jobs:
         with:
           go-version-file: relay/go.mod
           cache-dependency-path: relay/go.sum
-      - name: Verify signed offline images and publish the stable multi-platform index
+      - name: Verify relay archives and publish the multi-platform index
         env:
           GH_TOKEN: ${{ github.token }}
+          INITIAL_RELAY: ${{ inputs.bootstrap && '0.8.7' || '' }}
         shell: bash
         run: |
           # Use the hosted runner's Docker CLI and Buildx under the repository's Actions allowlist.

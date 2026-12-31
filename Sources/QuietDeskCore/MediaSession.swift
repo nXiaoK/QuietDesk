@@ -520,7 +520,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self, packet] in
             guard let self, !self.stopped else { return }
             if !self.paused, !self.configurationSuspended, self.datagramInteractiveNegotiated,
-               self.udpVerified, let peer = self.udpPeer {
+               self.udpVerified, self.inputCanOvertakeControl(binding), let peer = self.udpPeer {
                 _ = self.sendDatagram(packet, using: peer)
                 return
             }
@@ -542,8 +542,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             let now = SessionClock.now
             let recentLoss = self.sampleLostFragments > 0 || (self.lossWindow.fraction(at: now) ?? 0) > 0
-            let available = self.reliableInputDatagramsAvailable &&
-                (!self.streamInputNegotiated || input.inputStreamV1?.stream == self.active?.stream)
+            let available = self.reliableInputDatagramsAvailable && self.inputCanOvertakeControl(input.inputStreamV1)
             guard let outputs = try? self.reliableInputSender.send(input, now: now,
                                                                    datagramsAvailable: available,
                                                                    recentLoss: recentLoss) else { return }
@@ -571,6 +570,15 @@ public final class MediaSession: @unchecked Sendable {
 
     private var reliableInputDatagramsAvailable: Bool {
         reliableInputNegotiated && interactiveDatagramLock.withLock { interactiveDatagramAvailable }
+    }
+
+    /// The viewer's commit still has to reach the host, possibly over a
+    /// longer relay route. Keep scoped input behind that TLS message until
+    /// the host has resumed this stream. A motion sample has no retry.
+    private func inputCanOvertakeControl(_ binding: CursorStreamBinding?) -> Bool {
+        guard streamInputNegotiated else { return true }
+        guard let binding, transaction == nil, let receiver else { return false }
+        return binding.stream == active?.stream && receiver.stream == binding.stream && receiver.hasPostCommitFrame
     }
 
     private func perform(_ outputs: [ReliableInputSender.Output]) {

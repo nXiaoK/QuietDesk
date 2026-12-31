@@ -15,6 +15,7 @@ final class RelayOpaqueProxy: @unchecked Sendable {
     private var abortFirstHandshake: Bool
     // Benchmark fixtures serialize server-to-client TLS records from all connections on one link.
     private let downlinkBytesPerSecond: Double?
+    private let uplinkDelay: TimeInterval
     private var downlinkFreeAt: DispatchTime = .now()
     var port: UInt16? { listener.port?.rawValue }
     var droppedRecords: Int { lock.withLock { dropped } }
@@ -23,10 +24,11 @@ final class RelayOpaqueProxy: @unchecked Sendable {
     var onReady: (() -> Void)?
 
     init(target: UInt16, abortFirstHandshake: Bool = false, downlinkBytesPerSecond: Double? = nil,
-         listenPort: NWEndpoint.Port = .any) throws {
+         listenPort: NWEndpoint.Port = .any, uplinkDelay: TimeInterval = 0) throws {
         self.target = NWEndpoint.Port(rawValue: target)!
         self.abortFirstHandshake = abortFirstHandshake
         self.downlinkBytesPerSecond = downlinkBytesPerSecond
+        self.uplinkDelay = uplinkDelay
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: listenPort)
         listener = try NWListener(using: parameters)
@@ -39,6 +41,7 @@ final class RelayOpaqueProxy: @unchecked Sendable {
             let id = UUID()
             self.lock.withLock { self.accepted += 1 }
             let pipe = Pipe(incoming: connection, target: self.target, queue: self.queue)
+            pipe.uplinkDelay = self.uplinkDelay
             if let rate = self.downlinkBytesPerSecond {
                 pipe.scheduleDownlink = { [weak self] bytes, send in
                     guard let self else { return }
@@ -78,6 +81,8 @@ final class RelayOpaqueProxy: @unchecked Sendable {
         var shouldDrop: (() -> Bool)?
         var onClose: (() -> Void)?
         var scheduleDownlink: ((Int, @escaping @Sendable () -> Void) -> Void)?
+        var uplinkDelay: TimeInterval = 0
+        private var pendingUplink = 0
         var ready = 0
         var closed = false
         var video = false
@@ -125,6 +130,22 @@ final class RelayOpaqueProxy: @unchecked Sendable {
                     var record = header; record.append(payload)
                     let destination = client ? self.upstream : self.incoming
                     let wireRecord = record
+                    if client && self.uplinkDelay > 0 {
+                        // Delay each record once. Continue reading while it is in
+                        // flight so a burst does not pay a full RTT per record.
+                        self.pendingUplink += 1
+                        self.queue.asyncAfter(deadline: .now() + self.uplinkDelay) { [weak self] in
+                            guard let self, !self.closed else { return }
+                            destination.send(content: wireRecord, completion: .contentProcessed { [weak self] error in
+                                guard let self, !self.closed else { return }
+                                if error != nil { self.close(); return }
+                                self.pendingUplink -= 1
+                                if self.pendingUplink == 31 { self.read(client: true) }
+                            })
+                        }
+                        if self.pendingUplink < 32 { self.read(client: true) }
+                        return
+                    }
                     let send: @Sendable () -> Void = { [weak self] in
                         guard let self, !self.closed else { return }
                         destination.send(content: wireRecord, completion: .contentProcessed { [weak self] error in

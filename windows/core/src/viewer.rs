@@ -2306,6 +2306,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         // Only the session owns stream identity and sequence numbers. In
         // particular, never reuse metadata carried by a previous UI session.
         let ready = !flush && self.interactive_ready();
+        let datagrams = ready && self.media.as_ref().is_some_and(ViewerMedia::input_can_overtake_control);
         let reliable = !flush
             && !matches!(input.kind, crate::messages::InputKind::SwitchInputSource | crate::messages::InputKind::Move | crate::messages::InputKind::Drag)
             && self.media.as_ref().is_some_and(ViewerMedia::reliable_inputs);
@@ -2318,10 +2319,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         };
         let message = Message::json(MessageKind::Input, &event)?;
         if reliable {
-            let outputs = self.reliable_inputs.send(message.payload, ready, Instant::now())?;
+            let outputs = self.reliable_inputs.send(message.payload, datagrams, Instant::now())?;
             return self.send_reliable_outputs(outputs);
         }
-        if ready
+        if datagrams
             && motion
             && message.payload.len() < crate::datagram_transport::MAX_DATAGRAM
             && (self.datagrams.send_payload(7, &message.payload) || self.datagrams.authenticated())

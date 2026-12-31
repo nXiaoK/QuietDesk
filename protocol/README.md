@@ -41,8 +41,10 @@ A host requiring stream-scoped input advertises `streamInputV1` only after the
 viewer requests all three flags. Every input datagram then carries
 `inputStreamV1` with `sessionID`, `transportEpoch` and `codecEpoch`. The host
 checks the committed stream and current capture binding. Uncommitted packets
-cannot advance acknowledgements. Preserve this binding when handing a packet
-to TLS. Unextended viewers use ordered TLS for such hosts. Temporary assistance
+cannot advance acknowledgements. Keep scoped input on TLS behind the viewer's
+commit until a subsequent frame proves that the host resumed the same stream.
+Preserve the binding when handing a packet to TLS. Unextended viewers use
+ordered TLS for such hosts. Temporary assistance
 keeps its existing permission-scoped input path.
 
 ### Capability negotiation version 1

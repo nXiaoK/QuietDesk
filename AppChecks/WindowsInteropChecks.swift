@@ -39,6 +39,7 @@ private func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0)
 
 /// The probe as a child process: commands go in and events come out as one JSON object per line.
 private final class Probe {
+    let inputSink = Shared<InputReceiptSink?>(nil)
     private let process = Process()
     private let input = Pipe()
     private let events = Shared<[[String: Any]]>([])
@@ -50,7 +51,7 @@ private final class Probe {
         process.standardInput = input
         let output = Pipe()
         process.standardOutput = output
-        let events = events
+        let events = events, inputSink = inputSink
         let reader = Thread {
             var pending = Data()
             while true {
@@ -61,6 +62,8 @@ private final class Probe {
                     let line = pending[pending.startIndex..<end]
                     pending = Data(pending[(end + 1)...])
                     if let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] {
+                        if object["event"] as? String == "inject", let sink = inputSink.get(),
+                           let op = (object["operations"] as? [String])?.last { sink.rust(op) }
                         events.update { $0.append(object) }
                     }
                 }
@@ -116,6 +119,141 @@ private enum CheckFEC: String, CaseIterable {
     case legacy, xor, block
 }
 
+/// Synthetic receipts only. Measure one input boundary at a time and use the
+/// actual callback timestamp, independent of polling or test wake-up latency.
+private final class InputReceiptSink: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private let events = Shared<[(RemoteInput.Kind, Double)]>([])
+
+    func received(_ kind: RemoteInput.Kind) {
+        let timestamp = SessionClock.uptime
+        events.update { $0.append((kind, timestamp)) }
+        done.signal()
+    }
+
+    func rust(_ op: String) {
+        if op.hasPrefix("Move ") { received(.move) }
+        else if op.hasPrefix("Button ") { received(op.contains("down: true") ? .down : .up) }
+        else if op.hasPrefix("Key ") { received(op.contains("down: true") ? .keyDown : .keyUp) }
+        else if op.hasPrefix("Wheel ") { received(.scroll) }
+        else { received(.flags) }
+    }
+
+    func measure(_ direction: String, _ route: String, send: (RemoteInput.Kind, Int) throws -> Void) throws {
+        let kinds: [RemoteInput.Kind] = [.move, .down, .up, .keyDown, .keyUp, .scroll]
+        var samples = [String: [Double]]()
+        for i in 0..<32 {
+            for kind in kinds {
+                let before = SessionClock.uptime
+                try send(kind, i)
+                try require(done.wait(timeout: .now() + 2) == .success, "\(direction)/\(route) lost \(kind) in iteration \(i)")
+                let received = events.update { value -> (RemoteInput.Kind, Double)? in
+                    guard value.count == 1 else { return nil }
+                    return value.removeFirst()
+                }
+                guard let (actual, when) = received, actual == kind, when >= before else {
+                    throw Failure("\(direction)/\(route) duplicated or reordered \(kind)")
+                }
+                if i >= 2 { samples[kind.rawValue, default: []].append((when - before) * 1000) }
+            }
+        }
+        try require(done.wait(timeout: .now() + 0.1) == .timedOut, "Duplicate input after last receipt")
+        for kind in kinds {
+            let times = samples[kind.rawValue, default: []].sorted()
+            try require(times.count == 30, "Incomplete input measurements")
+            print(String(format: "INPUT %@ %@ %@ n=%d p50=%.3fms p95=%.3fms max=%.3fms",
+                         direction, route, kind.rawValue, times.count, times[14], times[28], times[29]))
+        }
+    }
+}
+
+private enum InputPathCheck {
+    static func run(probe path: String, work: String) throws {
+        let size = (width: 640, height: 360)
+        let packets = try encodeFrames(width: size.width, height: size.height, count: 24)
+        let file = work + "/inputs.h264"
+        _ = try writeRecording(packets, to: file)
+        for route in ["direct", "proxy-tls-direct-udp", "proxy-tls"] {
+            let udp = route != "proxy-tls"
+            let transport = udp ? "udp" : "tcp"
+            let key = try PairingKey.generate()
+            func viaProxy(_ destination: UInt16) throws -> InteropMediaRoute? {
+                if route == "direct" { return nil }
+                return try InteropMediaRoute(target: destination, forwardUDP: udp, uplinkDelay: 0.025)
+            }
+            do {
+                let probe = try Probe(path, ["host", "--code", key.code, "--recording", file, "--size", "640x360",
+                                             "--synthetic-stream-canvas"] + (udp ? [] : ["--no-udp"]))
+                defer { probe.stop() }
+                guard let port = try probe.next("listening")["port"] as? Int else { throw Failure("No synthetic host") }
+                let proxy = try viaProxy(UInt16(port))
+                defer { proxy?.stop() }
+                let viewer = MacViewer(port: proxy?.port ?? UInt16(port), key: key,
+                                       preferred: StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8),
+                                       useMedia: true, udp: udp)
+                defer { viewer.stop() }
+                try until("Rust host video commit") { viewer.state.get().commitPaths.last == transport }
+                guard let media = viewer.state.get().media else { throw Failure("No media") }
+                let sink = InputReceiptSink()
+                probe.inputSink.update { $0 = sink }
+                var sequence: UInt64 = 0
+                try sink.measure("swift-rust", route) { kind, i in
+                    var input = RemoteInput(kind: kind)
+                    if kind == .keyDown || kind == .keyUp { input.keyCode = 0 }
+                    else {
+                        sequence += 1
+                        input.pointerSequence = sequence
+                        input.x = i.isMultiple(of: 2) ? 0.25 : 0.75
+                        input.y = 0.25
+                        if kind == .scroll { input.deltaY = -36; input.lineDeltaY = -3; input.lineDeltaX = 0 }
+                    }
+                    if udp {
+                        try require(kind == .move ? media.sendInteractiveInput(input) : media.sendReliableInput(input),
+                                    "Negotiated datagrams unavailable")
+                    } else {
+                        try require(!media.sendInteractiveInput(input) && !media.sendReliableInput(input), "Unexpected UDP")
+                        try viewer.send(input)
+                    }
+                }
+                let state = viewer.state.get()
+                try require(state.commitPaths.last == transport && state.failures.isEmpty, "Rust host changed transport")
+            }
+            do {
+                let host = try MacHost(key: key, packets: packets, size: size, advertiseMedia: true,
+                                       cursorImage: nil, reliableInput: true)
+                defer { host.stop() }
+                let proxy = try viaProxy(host.port)
+                defer { proxy?.stop() }
+                let probe = try Probe(path, ["viewer", "--code", key.code, "--port", "\(proxy?.port ?? host.port)",
+                                             "--quality", "1920,30,8"] + (udp ? [] : ["--no-udp"]))
+                defer { probe.stop() }
+                try until("Swift host video commit") { host.state.get().commits.last?.path == transport && !probe.all("frame").isEmpty }
+                let sink = InputReceiptSink()
+                host.state.update { $0.inputSink = sink }
+                try sink.measure("rust-swift", route) { kind, i in
+                    let x = i.isMultiple(of: 2) ? 0.25 : 0.75
+                    switch kind {
+                    case .move: try probe.send(["command": "move", "x": x, "y": 0.25])
+                    case .keyDown, .keyUp: try probe.send(["command": "key", "scanCode": 0x1e, "down": kind == .keyDown])
+                    case .down, .up:
+                        try probe.send(["command": "button", "button": 0, "down": kind == .down, "x": x, "y": 0.25,
+                                        "atMilliseconds": 1000 * i + (kind == .down ? 100 : 150), "pixel": [30, 50]])
+                    case .scroll: try probe.send(["command": "wheel", "vertical": 1, "horizontal": 0, "x": x, "y": 0.25])
+                    default: throw Failure("Unexpected input kind")
+                    }
+                }
+                let state = host.state.get()
+                try require(state.commits.last?.path == transport && state.failures.isEmpty, "Swift host changed transport")
+                try require(udp ? (state.datagramInputs.count == 32 && state.reliableInputs.count == 160 &&
+                                   state.fallbackInputs == 0 && state.inputs.isEmpty) :
+                                  (state.datagramInputs.isEmpty && state.reliableInputs.isEmpty && state.inputs.count == 192),
+                            "Unexpected input path")
+            }
+        }
+        print("PASS input paths, paired edges, callback order and exact receipt counts")
+    }
+}
+
 /// Forwards loopback ciphertext. Halting only its UDP half leaves the bound TCP roles available.
 private final class InteropMediaRoute: @unchecked Sendable {
     enum FragmentLoss {
@@ -138,12 +276,12 @@ private final class InteropMediaRoute: @unchecked Sendable {
     private var heldProbes: [(NWConnection, Data)] = []
     private var peers: [NWConnection] = []
 
-    init(target: UInt16, forwardUDP: Bool, pongDelay: Double = 0) throws {
+    init(target: UInt16, forwardUDP: Bool, pongDelay: Double = 0, uplinkDelay: Double = 0) throws {
         self.pongDelay = pongDelay
         forwarding = forwardUDP
         guard let upstream = NWEndpoint.Port(rawValue: target) else { throw Failure("Invalid fixture port") }
         let (proxy, port, reservation) = try MediaFixturePort.open {
-            let proxy = try RelayOpaqueProxy(target: target)
+            let proxy = try RelayOpaqueProxy(target: target, uplinkDelay: uplinkDelay)
             let ready = DispatchSemaphore(value: 0)
             proxy.onReady = { ready.signal() }
             proxy.start()
@@ -1263,6 +1401,7 @@ private final class MacHost: @unchecked Sendable {
         var datagramInputs: [RemoteInput] = []
         var reliableInputs: [RemoteInput] = []
         var fallbackInputs = 0
+        var inputSink: InputReceiptSink?
         var inputs: [RemoteInput] = []
         var pointer = CGPoint(x: -1, y: -1)
         var released = 0
@@ -1408,9 +1547,9 @@ private final class MacHost: @unchecked Sendable {
                     }
                 }
                 media.onReceiveFrameWindow = { [state = self.state] limit in state.update { $0.receiverLimit = limit } }
-                media.onInteractiveInput = { [state = self.state] input in state.update { $0.datagramInputs.append(input) } }
+                media.onInteractiveInput = { [state = self.state] input in state.update { $0.datagramInputs.append(input); $0.inputSink?.received(input.kind) } }
                 if self.reliableInput {
-                    media.onReliableInput = { [state = self.state] input in state.update { $0.reliableInputs.append(input) } }
+                    media.onReliableInput = { [state = self.state] input in state.update { $0.reliableInputs.append(input); $0.inputSink?.received(input.kind) } }
                 }
                 media.onProduceRecoveryFrame = { [weak self] in self?.produceFrame(recovery: true) }
                 media.onResumeFrames = { [state = self.state] in state.update { $0.prepared = false } }
@@ -1677,7 +1816,7 @@ private final class MacHost: @unchecked Sendable {
                 media.reliableInputReceiver.accept(input) { media.onReliableInput?($0) }
                 return
             }
-            state.update { $0.inputs.append(input) }
+            state.update { $0.inputs.append(input); $0.inputSink?.received(input.kind) }
             if let feedback = try await injector.receive(input) {
                 peer.send(try Wire.json(.inputStatus, feedback))
             }
@@ -2496,6 +2635,13 @@ private struct WindowsInteropChecks {
     }
 
     static func main() async {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[3] == "--input-paths" {
+            await Task.detached {
+                do { try InputPathCheck.run(probe: CommandLine.arguments[1], work: CommandLine.arguments[2]) }
+                catch { print("FAIL input paths: \(error)"); exit(1) }
+            }.value
+            return
+        }
         let vectors = URL(fileURLWithPath: "protocol/fixtures/rwp-01", isDirectory: true)
         if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--write-wire-fixtures" {
             do {

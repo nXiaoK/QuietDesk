@@ -88,6 +88,12 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 事件、指标和单位以 [PerformanceDiagnostics.swift](../Sources/QuietDeskCore/PerformanceDiagnostics.swift)、[DiagnosticLog.swift](../Sources/QuietDesk/DiagnosticLog.swift) 和脚本为准。日志使用枚举事件、数值、可选的已校验构建标识与匿名连接/帧标识。性能窗口不记录画面内容、原始输入、剪贴板载荷或配对码。诊断启用会产生计时和写盘开销。
 
+## 跨端键鼠路径复测
+
+在 Mac 上运行 `bash scripts/run-windows-interop-checks.sh --input-paths`。Swift 与 Rust 测试端互换主控和被控，使用合成画面及隔离的输入接收器。分别测试直连、控制连接经代理而 UDP 不加延迟、全 TCP 代理。两组代理都只在客户端到服务端的 TCP 方向加入 25 ms 延迟。
+
+每组在首帧提交后立即移动，检查从第一轮开始的事件顺序与次数。先进行两轮预热，再按移动、按下、松开、键盘按下、键盘松开和滚轮各记录 30 个样本。结果从提交合成指令计到测试接收回调，包含探针与测试程序之间的本机通信。真实点击到画面响应的时间仍需用同一相机记录。
+
 ## Windows 主控回显
 
 Mac 实屏已经响应、Windows 窗口稍后才更新时，先看 Windows「会话与工具 → 统计与诊断 → 预览 → 导出 JSON…」。在持续滚动或拖动时复现，结束后先导出再重新连接。`drawP50P95Ms` 是最近完成的一组绘制统计。要看连续变化，在本机 `%LOCALAPPDATA%\QuietDesk\logs` 查 `viewer draw stats` 的 `p50_p95_ms`，无需发送完整日志。以下字段不是 macOS JSONL 脚本的输入。

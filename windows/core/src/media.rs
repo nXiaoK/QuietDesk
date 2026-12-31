@@ -1358,6 +1358,12 @@ impl ViewerMedia {
         self.active().filter(|_| self.stream_inputs)
     }
 
+    /// A second frame proves the host received our commit. Until then a
+    /// direct datagram could beat the TLS commit through a slower relay.
+    pub(crate) fn input_can_overtake_control(&self) -> bool {
+        !self.stream_inputs || (self.transaction.is_none() && self.receiving.as_ref().is_some_and(|rx| Some(rx.stream) == self.active() && rx.next_frame > 2))
+    }
+
     pub(crate) fn interactive_datagrams(&self) -> bool {
         self.datagram_interactive
             && (!self.stream_inputs || (self.transaction.is_none() && self.active.is_some()))
@@ -2251,7 +2257,14 @@ mod tests {
             && MediaControl::read(ready).unwrap().operation == MediaOperation::DecodedReady));
         pair.viewer_events(decoded);
         assert_eq!((pair.host.gate(), pair.settled), (Gate::Open, 1));
+        assert!(pair.viewer.input_can_overtake_control(), "legacy lane changed");
+        pair.viewer.stream_inputs = true;
+        assert_eq!(pair.viewer.input_binding(), Some(header.stream));
+        assert!(!pair.viewer.input_can_overtake_control(), "first motion could race the commit");
         assert_eq!(pair.encode(2, dependent_frame()), "udp");
+        assert!(pair.viewer.input_can_overtake_control());
+        pair.viewer.receiving = Some(ReceivingStream::new(stream(99)));
+        assert!(!pair.viewer.input_can_overtake_control(), "stale stream retained permission to overtake control");
     }
 
     #[test]

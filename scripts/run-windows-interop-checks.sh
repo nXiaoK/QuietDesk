@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 case "${1:-}" in
-    ""|--capabilities-only|--account-only|--peers-only|--rust-only) ;;
+    ""|--capabilities-only|--account-only|--peers-only|--rust-only|--input-paths) ;;
     *) echo "Unsupported interop check mode" >&2; exit 2 ;;
 esac
 python3 scripts/check-wire-registry.py
@@ -21,7 +21,7 @@ mkdir -p "$CLANG_MODULE_CACHE_PATH" "$CARGO_TARGET_DIR"
 if [[ "${1:-}" == "--capabilities-only" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core --test wire_registry)
     (cd windows && cargo test --locked -p quietdesk-core --test loopback an_unknown_capability)
-elif [[ "${1:-}" != "--account-only" && "${1:-}" != "--peers-only" ]]; then
+elif [[ "${1:-}" != "--account-only" && "${1:-}" != "--peers-only" && "${1:-}" != "--input-paths" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core -p quietdesk-probe)
 fi
 if [[ "${1:-}" != "--peers-only" ]]; then (cd windows && cargo build --locked -p quietdesk-probe); fi
@@ -57,6 +57,10 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
 fixture_directory="$(mktemp -d "$check_root/fixture.XXXXXX")"
 trap 'rm -rf "$fixture_directory"' EXIT
 fixture_args=("$CARGO_TARGET_DIR/debug/quietdesk-probe" "$fixture_directory")
+if [[ "${1:-}" == "--input-paths" ]]; then
+    "$build_directory/WindowsInteropChecks" "${fixture_args[@]}" --input-paths
+    exit 0
+fi
 if [[ "${1:-}" != "--account-only" ]]; then
     capability_args=("${fixture_args[@]}" --capabilities-only)
     if [[ -n "${QUIETDESK_BASELINE_PROBE:-}" ]]; then capability_args+=("$QUIETDESK_BASELINE_PROBE"); fi

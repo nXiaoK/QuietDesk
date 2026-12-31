@@ -36,6 +36,8 @@ public final class MediaFrameReassembler {
     public private(set) var requiresRecovery = false
     public private(set) var bufferedBytes = 0
     public var pendingFrameCount: Int { assemblies.count }
+    /// Only the opening IDR can arrive while the host awaits the stream commit.
+    var hasPostCommitFrame: Bool { !requiresRecovery && expectedFrameID > 2 }
     package var recoveryProgress: (received: Int, total: Int)? {
         guard let first = assemblies[1], first.header.isIDR else { return nil }
         return (first.receivedCount, first.fragmentCount)

@@ -425,6 +425,14 @@ final class SystemMouseCursorAssociator: MouseCursorAssociating {
 @MainActor
 final class RemoteCanvas: NSView {
     private let videoLayer: AVSampleBufferDisplayLayer
+    private var metalRenderer: MetalVideoRenderer?
+    private struct ConvertedFrame {
+        let image: CVPixelBuffer
+        let codec: VideoCodec?
+        let submitted: @Sendable () -> Void
+    }
+    private var convertedFrame: ConvertedFrame?
+    private(set) var usingMetalConversion = false
     private var displayLink: CADisplayLink?
     private var lastPresentedAt: TimeInterval = 0
     // The mailbox remains the sole owner of the pending sample until the
@@ -855,14 +863,16 @@ final class RemoteCanvas: NSView {
     }
 
     override convenience init(frame frameRect: NSRect) {
-        self.init(frame: frameRect, videoLayer: AVSampleBufferDisplayLayer())
+        self.init(frame: frameRect, videoLayer: AVSampleBufferDisplayLayer(),
+                  metalEnabled: ProcessInfo.processInfo.environment["QUIETDESK_METAL_VIEWER"] == "1")
     }
 
-    convenience init(frame frameRect: NSRect, videoLayer: AVSampleBufferDisplayLayer) {
+    convenience init(frame frameRect: NSRect, videoLayer: AVSampleBufferDisplayLayer, metalEnabled: Bool = false) {
         self.init(
             frame: frameRect,
             videoLayer: videoLayer,
             mouseAssociator: SystemMouseCursorAssociator(),
+            metalRenderer: metalEnabled ? MetalVideoRenderer() : nil,
             isApplicationActive: { NSApp?.isActive == true }
         )
     }
@@ -871,9 +881,11 @@ final class RemoteCanvas: NSView {
         frame frameRect: NSRect,
         videoLayer: AVSampleBufferDisplayLayer,
         mouseAssociator: MouseCursorAssociating,
+        metalRenderer: MetalVideoRenderer? = nil,
         isApplicationActive: @escaping @MainActor () -> Bool = { MainActor.assumeIsolated { NSApp?.isActive == true } }
     ) {
         self.videoLayer = videoLayer
+        self.metalRenderer = metalRenderer
         self.mouseAssociator = mouseAssociator
         self.isApplicationActive = isApplicationActive
         super.init(frame: frameRect)
@@ -1321,6 +1333,7 @@ final class RemoteCanvas: NSView {
                            makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> (VideoPacket, @escaping () -> Void) -> Void {
         mediaReceiverID = nil
         displayStream = nil
+        retireMetal()
         screenshotCandidates.removeAll()
         annotationDisplayCandidates.removeAll()
         provedAnnotationGeometry = nil
@@ -1378,7 +1391,9 @@ final class RemoteCanvas: NSView {
             self.screenshotCandidates.removeAll()
             self.annotationDisplayCandidates.removeAll()
             self.provedAnnotationGeometry = nil
-            if self.requiresDisplayWindowBinding || clearRetainedImage() { self.videoLayer.flushAndRemoveImage() }
+            let clear = self.requiresDisplayWindowBinding || clearRetainedImage()
+            self.retireMetal()
+            if clear { self.videoLayer.flushAndRemoveImage() }
             self.updateDisplayWindowCover()
             self.collaboration?.setCanvas(0)
         }, onAV1Failure: onAV1Failure, onHDRFailure: onHDRFailure) { [weak self] inbox in
@@ -1473,7 +1488,19 @@ final class RemoteCanvas: NSView {
         videoLayer.stopRequestingMediaData()
     }
 
+    private func retireMetal() {
+        metalRenderer?.retire()
+        convertedFrame = nil
+        usingMetalConversion = false
+    }
+
     private func showLatestFrame() {
+        // The mailbox coalesces further decodes while the GPU owns a draw.
+        // Its completion wakes us even when this is the last frame.
+        if metalRenderer?.busy == true {
+            displayLink?.isPaused = !waitingForAnnotationPresentation
+            return
+        }
         if videoLayer.status == .failed { videoLayer.flush() }
         guard videoLayer.isReadyForMoreMediaData else {
             if displayReadinessRequest == nil {
@@ -1491,6 +1518,19 @@ final class RemoteCanvas: NSView {
         cancelDisplayReadiness()
         awaitingDisplayTick = false
         displayLink?.isPaused = !waitingForAnnotationPresentation
+        if let ready = convertedFrame {
+            convertedFrame = nil
+            if let sample = formatCache.sampleBuffer(for: ready.image) {
+                usingMetalConversion = true
+                commitPresentedCursor()
+                videoLayer.enqueue(sample)
+                ready.submitted()
+                recordDisplayedFrame(ready.image, codec: ready.codec, hdr: false, useHDR: false)
+                if mailbox.hasPendingFrame { requestFramePresentation() }
+                return
+            }
+            metalRenderer = nil
+        }
         // An offer racing this take either wins this tick or schedules
         // exactly one new notification. Never hold an older frame aside.
         guard let received = mailbox.takeSampleWithTiming() else { return }
@@ -1506,6 +1546,34 @@ final class RemoteCanvas: NSView {
             videoLayer.flushAndRemoveImage()
             displayUsesHDR = useHDR
         }
+        let submitted: @Sendable () -> Void = { [diagnostics, decodedAt = received.decodedAt, sequence = received.sequence] in
+            // Preserve the same diagnostics endpoint for both renderers.
+            diagnostics?.record(.decodeToDisplay, since: decodedAt, kind: .video, identifier: sequence.map(UInt64.init))
+            diagnostics?.record(.displayEnqueue, since: enqueueStarted, kind: .video, identifier: sequence.map(UInt64.init))
+        }
+        if !hdr, let renderer = metalRenderer, window?.isVisible == true,
+           window?.isMiniaturized == false, !isHiddenOrHasHiddenAncestor, let format = MetalVideoFormat(image) {
+            renderer.convert(image, format: format) { [weak self, weak renderer, codec = received.codec] output in
+                guard let self, let renderer, self.metalRenderer === renderer else { return }
+                if let output {
+                    self.convertedFrame = ConvertedFrame(image: output, codec: codec, submitted: submitted)
+                } else {
+                    // The retained decoder sample is still valid. Retry it
+                    // through the system renderer without a decoder reset.
+                    self.metalRenderer = nil
+                }
+                self.showLatestFrame()
+            }
+            return
+        }
+        usingMetalConversion = false
+        commitPresentedCursor()
+        videoLayer.enqueue(sample)
+        submitted()
+        recordDisplayedFrame(image, codec: received.codec, hdr: hdr, useHDR: useHDR)
+    }
+
+    private func commitPresentedCursor() {
         // Keep the old cursor mode while the layer is busy or sample creation fails.
         // Clear its retained image before changing modes so a burned-in old cursor
         // cannot remain visible underneath the immediate local cursor.
@@ -1514,9 +1582,11 @@ final class RemoteCanvas: NSView {
             if cursorState.enabled != previousCursorMode { videoLayer.flushAndRemoveImage() }
             refreshCursorImage(forcePublish: true)
         }
-        videoLayer.enqueue(sample)
+    }
+
+    private func recordDisplayedFrame(_ image: CVPixelBuffer, codec: VideoCodec?, hdr: Bool, useHDR: Bool) {
         screenshotCandidates.append(image, at: SessionClock.uptime)
-        if let codec = received.codec { onDecodedFormat?(hdr ? (useHDR ? .pq : .toneMappedPQ) : .sdr, codec) }
+        if let codec { onDecodedFormat?(hdr ? (useHDR ? .pq : .toneMappedPQ) : .sdr, codec) }
         let firstEnqueueInStream = displayedFrame == nil
         displayedFrame = image
         if firstEnqueueInStream, let displayStream { onMediaFrameEnqueued?(displayStream) }
@@ -1538,9 +1608,6 @@ final class RemoteCanvas: NSView {
             if waitingForAnnotationPresentation { ensureDisplayLink()?.isPaused = false }
         }
         lastPresentedAt = SessionClock.uptime
-        // Enqueue completion does not confirm that the frame has reached the screen.
-        diagnostics?.record(.decodeToDisplay, since: received.decodedAt, kind: .video, identifier: received.sequence.map(UInt64.init))
-        diagnostics?.record(.displayEnqueue, since: enqueueStarted, kind: .video, identifier: received.sequence.map(UInt64.init))
     }
 
     func reset() {
@@ -1593,6 +1660,7 @@ final class RemoteCanvas: NSView {
         mailbox = LatestFrameMailbox()
         diagnostics = nil
         cancelDisplayReadiness()
+        retireMetal()
         videoLayer.flushAndRemoveImage()
         if #available(macOS 26, *) { videoLayer.preferredDynamicRange = .standard }
         else { videoLayer.wantsExtendedDynamicRangeContent = false }

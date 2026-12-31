@@ -77,6 +77,14 @@ private func canvasPixel() throws -> CVPixelBuffer {
     return pixel
 }
 
+private func sdrVideoPixel(width: Int, height: Int, luma: UInt8) throws -> CVPixelBuffer {
+    let frame = try decoderLikePixel(width: width, height: height, luma: luma)
+    CVBufferSetAttachment(frame, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(frame, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+    CVBufferSetAttachment(frame, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+    return frame
+}
+
 private func decoderLikePixel(width: Int, height: Int, luma: UInt8) throws -> CVPixelBuffer {
     var pixel: CVPixelBuffer?
     let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
@@ -407,10 +415,13 @@ private struct RemoteCanvasChecks {
     static func main() {
         _ = NSApplication.shared
         let activationOnly = CommandLine.arguments.contains("--activation-only")
+        let metal = CommandLine.arguments.contains("--metal-video")
         if !activationOnly { NSApp.setActivationPolicy(.accessory) }
         var passed = 0, failed = 0
         func run(_ name: String, _ body: () throws -> Void) {
             if activationOnly && !name.hasPrefix("Activation click ") { return }
+            if metal && !name.hasPrefix("Metal video") && !name.hasPrefix("Synthetic annotation rendering") { return }
+            if !metal && name.hasPrefix("Metal video") { return }
             if CommandLine.arguments.contains("--session-chrome")
                 && !["Network popover", "Dragging the status", "Status text", "Capsule status", "The full-screen toolbar",
                      "Pinned toolbar", "Full-screen toolbar docks", "Hidden-titlebar", "Session route", "Session link metrics"].contains(where: name.hasPrefix) { return }
@@ -1567,13 +1578,151 @@ private struct RemoteCanvasChecks {
         }
 
         if #available(macOS 14.4, *) {
+            if metal, CommandLine.arguments.contains("--compare-renderers") {
+                run("Metal video and system renderer comparison with the same source surfaces") {
+                    let panel = NSPanel(contentRect: NSRect(x: 60, y: 80, width: 480, height: 270),
+                                        styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+                    panel.title = "QuietDesk Renderer Comparison (Synthetic State)"
+                    panel.isReleasedWhenClosed = false
+                    panel.orderFrontRegardless()
+                    defer { panel.close() }
+                    @MainActor func measure(_ images: [CVPixelBuffer], gpu: Bool, round: Int) throws {
+                        let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: AVSampleBufferDisplayLayer(),
+                                                  metalEnabled: gpu)
+                        let size = (CVPixelBufferGetWidth(images[0]), CVPixelBufferGetHeight(images[0]))
+                        canvas.remoteSize = CGSize(width: size.0, height: size.1)
+                        panel.contentView = canvas
+                        defer { canvas.reset() }
+                        prepareCanvasWindows(panel)
+                        let probe = CanvasDecoderProbe()
+                        let receive = canvas.makeVideoReceiver(makeDecoder: { _ in probe })
+                        let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+                        var durations: [Double] = []
+                        for i in 1...27 {
+                            let packet = try mediaFrame(stream: stream, id: UInt64(i), keyFrame: i == 1).packet
+                            receive(packet) {}
+                            let prior = canvas.displayedFrame
+                            let start = SessionClock.uptime
+                            probe.finish(UInt32(i), .success(images[i % images.count]))
+                            while true {
+                                if let frame = canvas.displayedFrame, frame !== prior,
+                                   let visible = canvas.confirmedPreviewFrame(),
+                                   PresentedScreenshotFrames.matchesSurface(frame, visible) { break }
+                                try require(SessionClock.uptime - start < 2, "Presentation confirmation timed out")
+                                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.001))
+                            }
+                            try require(canvas.usingMetalConversion == gpu, "Comparison silently changed renderer")
+                            if i > 3 { durations.append((SessionClock.uptime - start) * 1000) }
+                        }
+                        durations.sort()
+                        print(String(format: "DISPLAY %@ %dx%d round=%d n=24 P50=%.2fms P95=%.2fms",
+                                     gpu ? "Metal" : "AV", size.0, size.1, round, durations[11], durations[22]))
+                    }
+                    for (width, height) in [(1920, 1080), (3840, 2160)] {
+                        let images = try [40, 130, 95, 180, 55, 210].map {
+                            try sdrVideoPixel(width: width, height: height, luma: UInt8($0))
+                        }
+                        for round in 1...3 {
+                            for gpu in (round.isMultiple(of: 2) ? [true, false] : [false, true]) {
+                                try measure(images, gpu: gpu, round: round)
+                            }
+                        }
+                    }
+                }
+            }
+
+            run("Metal video confirms actual presentation, rejects stale snapshots and returns to the system layer for P3") {
+                let bounds = NSRect(x: 70, y: 90, width: 320, height: 200)
+                let panel = NSPanel(contentRect: bounds, styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.title = "QuietDesk Metal Checks (Synthetic State)"
+                panel.isReleasedWhenClosed = false
+                let system = AVSampleBufferDisplayLayer()
+                let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: system, metalEnabled: true)
+                canvas.remoteSize = bounds.size
+                panel.contentView = canvas
+                panel.orderFrontRegardless()
+                defer { canvas.reset(); panel.close() }
+                prepareCanvasWindows(panel)
+                let probe = CanvasDecoderProbe()
+                let receive = canvas.makeVideoReceiver(makeDecoder: { _ in probe })
+                let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+                @MainActor func offer(_ frame: CVPixelBuffer, _ id: UInt64) throws {
+                    receive(try mediaFrame(stream: stream, id: id, keyFrame: id == 1).packet) {}
+                    probe.finish(UInt32(id), .success(frame))
+                }
+                let first = try sdrVideoPixel(width: 320, height: 200, luma: 40)
+                try offer(first, 1)
+                try require(canvas.confirmedPreviewFrame() == nil, "A decoded frame became a screenshot before presentation")
+                for _ in 0..<60 where canvas.confirmedPreviewFrame() == nil { drainCanvasDisplay() }
+                @MainActor func confirmedLuma(_ expected: Double) -> Bool {
+                    guard let current = canvas.confirmedPreviewFrame(),
+                          CVPixelBufferGetPixelFormatType(current) == kCVPixelFormatType_32BGRA,
+                          CVPixelBufferLockBaseAddress(current, .readOnly) == kCVReturnSuccess else { return false }
+                    defer { CVPixelBufferUnlockBaseAddress(current, .readOnly) }
+                    guard let bytes = CVPixelBufferGetBaseAddress(current)?.assumingMemoryBound(to: UInt8.self) else { return false }
+                    let code = (expected - 16.0) * 255.0 / 219.0
+                    return (0..<3).allSatisfy { abs(Double(bytes[$0]) - code) < 2.0 }
+                }
+                try require(canvas.usingMetalConversion && confirmedLuma(40), "No confirmed GPU-converted IOSurface")
+                let middle = try sdrVideoPixel(width: 320, height: 200, luma: 80)
+                let newest = try sdrVideoPixel(width: 320, height: 200, luma: 200)
+                try offer(middle, 2)
+                canvas.presentPendingFrame()
+                try offer(newest, 3)
+                try require(confirmedLuma(40), "Pending GPU work replaced screenshot proof")
+                for _ in 0..<60 where !confirmedLuma(200) { drainCanvasDisplay() }
+                try require(canvas.usingMetalConversion && confirmedLuma(200), "Newest sample stranded while GPU was busy")
+                let wide = try sdrVideoPixel(width: 320, height: 200, luma: 70)
+                CVBufferSetAttachment(wide, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
+                try offer(wide, 4)
+                for _ in 0..<60 where !PresentedScreenshotFrames.matchesSurface(wide, canvas.confirmedPreviewFrame() ?? first) { drainCanvasDisplay() }
+                try require(!canvas.usingMetalConversion && PresentedScreenshotFrames.matchesSurface(wide, canvas.confirmedPreviewFrame() ?? first),
+                            "P3 did not present through AVFoundation")
+                try offer(newest, 5)
+                canvas.presentPendingFrame()
+                canvas.reset()
+                drainCanvasDisplay()
+                try require(canvas.displayedFrame == nil && canvas.confirmedPreviewFrame() == nil, "Retired GPU work restored a cleared surface")
+            }
+
+            run("Metal video retries the same sample when the last output surface is still in use") {
+                let bounds = NSRect(x: 60, y: 100, width: 160, height: 100)
+                let panel = NSPanel(contentRect: bounds, styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+                panel.title = "QuietDesk Metal Fallback (Synthetic State)"
+                panel.isReleasedWhenClosed = false
+                let system = CanvasDisplayLayerProbe()
+                let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: system, mouseAssociator: SystemMouseCursorAssociator(),
+                                          metalRenderer: MetalVideoRenderer(maximumBuffers: 1))
+                panel.contentView = canvas
+                panel.orderFrontRegardless()
+                defer { canvas.reset(); panel.close() }
+                prepareCanvasWindows(panel)
+                let probe = CanvasDecoderProbe()
+                let receive = canvas.makeVideoReceiver(makeDecoder: { _ in probe })
+                let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+                let first = try sdrVideoPixel(width: 160, height: 100, luma: 100)
+                receive(try mediaFrame(stream: stream, id: 1, keyFrame: true).packet) {}
+                probe.finish(1, .success(first))
+                canvas.presentPendingFrame()
+                drainCanvasDisplay()
+                for _ in 0..<60 where system.displayedImage == nil { drainCanvasDisplay() }
+                try require(canvas.usingMetalConversion && system.displayedFormats.count == 1, "GPU did not consume the only surface")
+                let second = try sdrVideoPixel(width: 160, height: 100, luma: 140)
+                receive(try mediaFrame(stream: stream, id: 2, keyFrame: false).packet) {}
+                probe.finish(2, .success(second))
+                canvas.presentPendingFrame()
+                for _ in 0..<60 where system.displayedImage !== second { drainCanvasDisplay() }
+                try require(!canvas.usingMetalConversion && system.displayedImage === second && system.displayedFormats.count == 2,
+                            "Same-sample fallback lost or duplicated a frame")
+            }
+
             run("Synthetic annotation rendering waits for pixels from the exact stream after a same-size rebind") {
                 let panel = NSPanel(contentRect: NSRect(x: 30, y: 100, width: 160, height: 100),
                                     styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
                 panel.title = "QuietDesk Canvas Checks (Synthetic State)"
                 panel.isReleasedWhenClosed = false
                 let display = AVSampleBufferDisplayLayer()
-                let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: display)
+                let canvas = RemoteCanvas(frame: panel.contentView!.bounds, videoLayer: display, metalEnabled: metal)
                 canvas.remoteSize = CGSize(width: 160, height: 100)
                 panel.contentView = canvas
                 panel.orderFrontRegardless()
@@ -1608,11 +1757,13 @@ private struct RemoteCanvasChecks {
                 }
                 @MainActor func show(_ stream: MediaStreamID, index: Int, luma: UInt8) throws {
                     receiver.receive(try mediaFrame(stream: stream, id: 1, keyFrame: true)) { _ in }
-                    probes.read()[index].finish(1, .success(try decoderLikePixel(width: 160, height: 100, luma: luma)))
+                    let pixel = try (metal ? sdrVideoPixel : decoderLikePixel)(160, 100, luma)
+                    probes.read()[index].finish(1, .success(pixel))
                     try require(receiver.commit(stream: stream), "Synthetic media could not commit")
                 }
                 @MainActor func waitForDrawing() throws {
                     for _ in 0..<50 where !collaboration.drawable { drainCanvasDisplay() }
+                    if metal { try require(canvas.usingMetalConversion, "Annotation exercise bypassed Metal") }
                     try require(collaboration.drawable,
                         "The renderer did not present pixels from the bound stream: visible=\(panel.isVisible)/\(panel.occlusionState.contains(.visible)), ready=\(display.isReadyForDisplay), status=\(display.status.rawValue), retained=\(canvas.displayedFrame != nil), rendered=\(display.sampleBufferRenderer.displayedPixelBuffer() != nil), negotiated=\(collaboration.annotationAvailable)")
                 }

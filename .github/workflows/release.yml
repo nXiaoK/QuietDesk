@@ -17,6 +17,13 @@ on:
         description: Keep packages as Actions artifacts only, without a tag or release draft
         type: boolean
         default: false
+      use_signing_mac:
+        description: Use the dedicated quietdesk-release-signing Mac with preinstalled keys (owner only)
+        type: boolean
+        default: false
+
+env:
+  USE_SIGNING_MAC: ${{ inputs.use_signing_mac }}
 
 permissions:
   contents: read
@@ -27,7 +34,9 @@ concurrency:
 
 jobs:
   release-version:
-    if: github.ref == 'refs/heads/main' && github.repository == 'nXiaoK/QuietDesk'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && github.repository == 'nXiaoK/QuietDesk' && github.repository_id == '1517643881'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -44,6 +53,11 @@ jobs:
       previous_tag: ${{ steps.changes.outputs.previous_tag }}
       built_targets: ${{ steps.changes.outputs.built_targets }}
     steps:
+      - name: Confirm the owner requested the dedicated signing Mac
+        if: inputs.use_signing_mac
+        env:
+          TRUSTED: ${{ github.ref_protected && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+        run: test "$TRUSTED" = true
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
@@ -94,6 +108,24 @@ jobs:
             --targets "$INPUT_TARGETS" --stable-tag "$STABLE_TAG" \
             --releases-json "$RUNNER_TEMP/quietdesk-releases.json" \
             --current-tag "$CURRENT_TAG" --github-output --summary-file "$GITHUB_STEP_SUMMARY" "${args[@]}"
+      - name: Check signing prerequisites before scheduling builds
+        if: ${{ !inputs.use_signing_mac && steps.changes.outputs.any_release == 'true' }}
+        env:
+          MISSING_UPDATE: ${{ !inputs.package_only && secrets.QUIETDESK_UPDATE_SIGNING_KEY == '' }}
+          MISSING_MAC: >-
+            ${{ steps.changes.outputs.macos == 'true' &&
+                ((secrets.QUIETDESK_SIGNING_LEAF_SHA1 == '' && vars.QUIETDESK_SIGNING_LEAF_SHA1 == '') ||
+                 (secrets.QUIETDESK_CODESIGN_P12_BASE64 == '' && secrets.QUIETDESK_RUNNER_READ_TOKEN == '') ||
+                 (secrets.QUIETDESK_CODESIGN_P12_BASE64 != '' && secrets.QUIETDESK_CODESIGN_P12_PASSWORD == '')) }}
+          MISSING_ANDROID: >-
+            ${{ steps.changes.outputs.android == 'true' &&
+                (secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64 == '' || secrets.QUIETDESK_ANDROID_KEYSTORE_PASS == ''
+                 || vars.QUIETDESK_ANDROID_SIGNING_CERT_SHA256 == '') }}
+        run: |
+          if [[ "$MISSING_MAC" == true || "$MISSING_ANDROID" == true || "$MISSING_UPDATE" == true ]]; then
+            echo "::error::Missing signing configuration (macOS=$MISSING_MAC, Android=$MISSING_ANDROID, updates=$MISSING_UPDATE). See docs/actions-release.md for the dedicated signing Mac."
+            exit 1
+          fi
 
   select-macos:
     needs: release-version
@@ -385,7 +417,10 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.android == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'ubuntu-24.04' }}
+      && (!inputs.use_signing_mac || github.triggering_actor == github.repository_owner)
+    runs-on: >-
+      ${{ (inputs.use_signing_mac && fromJSON('["self-hosted","macOS","ARM64","quietdesk-release-signing"]'))
+          || fromJSON(needs.select-macos.outputs.routes || '{}').android-package || 'ubuntu-24.04' }}
     timeout-minutes: 35
     env:
       QUIETDESK_ANDROID_PLATFORM: android-37.0
@@ -409,7 +444,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt
           rustup target add --toolchain "$channel" aarch64-linux-android x86_64-linux-android
       - name: Cache pinned Android NDK
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.use_signing_mac
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -417,6 +452,7 @@ jobs:
             !work/toolchains/android-ndk-r*.zip*
           key: android-ndk-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/android-toolchain.sh') }}
       - name: Cache Rust dependencies for Android
+        if: ${{ !inputs.use_signing_mac }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: windows -> ../work/android-build/target
@@ -430,6 +466,8 @@ jobs:
             export PATH="$JAVA_HOME/bin:$PATH"
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
               "platforms;$QUIETDESK_ANDROID_PLATFORM" "build-tools;$QUIETDESK_ANDROID_BUILD_TOOLS" 'ndk;27.2.12479018'
+          elif [[ -x /opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin/java ]]; then
+            JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
           else
             JAVA_HOME="$(/usr/libexec/java_home -v 21 -F)"
           fi
@@ -439,21 +477,22 @@ jobs:
         env:
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
           QUIETDESK_BUILD_NUMBER: ${{ needs.release-version.outputs.build }}
-          QUIETDESK_ANDROID_KEYSTORE_BASE64: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64 }}
-          QUIETDESK_ANDROID_KEYSTORE_PASS: ${{ secrets.QUIETDESK_ANDROID_KEYSTORE_PASS }}
+          QUIETDESK_ANDROID_KEYSTORE_BASE64: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64 || '' }}
+          QUIETDESK_ANDROID_KEYSTORE_PASS: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_ANDROID_KEYSTORE_PASS || '' }}
           QUIETDESK_ANDROID_KEY_ALIAS: ${{ vars.QUIETDESK_ANDROID_KEY_ALIAS || 'quietdesk' }}
           QUIETDESK_ANDROID_SIGNING_CERT_SHA256: ${{ vars.QUIETDESK_ANDROID_SIGNING_CERT_SHA256 }}
         run: |
-          test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"
-          if [[ -z "$QUIETDESK_ANDROID_KEYSTORE_BASE64" || -z "$QUIETDESK_ANDROID_KEYSTORE_PASS" ]]; then
-            echo '::error::Set the QuietDesk Android release keystore and password in Actions Secrets.'
-            exit 1
+          if [[ "$USE_SIGNING_MAC" == true ]]; then
+            source scripts/ci-signing.sh android
+          else
+            test -n "$QUIETDESK_ANDROID_KEYSTORE_BASE64" && test -n "$QUIETDESK_ANDROID_KEYSTORE_PASS" || exit 1
+            signing_dir="$(mktemp -d "$RUNNER_TEMP/quietdesk-android-signing.XXXXXX")"
+            trap 'rm -rf "$signing_dir"' EXIT
+            export QUIETDESK_ANDROID_KEYSTORE="$signing_dir/release.p12"
+            (umask 077; printf '%s' "$QUIETDESK_ANDROID_KEYSTORE_BASE64" | base64 -d > "$QUIETDESK_ANDROID_KEYSTORE")
+            unset QUIETDESK_ANDROID_KEYSTORE_BASE64
           fi
-          signing_dir="$(mktemp -d "$RUNNER_TEMP/quietdesk-android-signing.XXXXXX")"
-          trap 'rm -rf "$signing_dir"' EXIT
-          export QUIETDESK_ANDROID_KEYSTORE="$signing_dir/release.p12"
-          (umask 077; printf '%s' "$QUIETDESK_ANDROID_KEYSTORE_BASE64" | base64 -d > "$QUIETDESK_ANDROID_KEYSTORE")
-          unset QUIETDESK_ANDROID_KEYSTORE_BASE64
+          test -n "$QUIETDESK_ANDROID_SIGNING_CERT_SHA256"
           # Ignore the runner's default NDK and let the build script select r27c.
           env -u ANDROID_NDK_HOME -u ANDROID_NDK_ROOT ./scripts/build-android.sh all
       - name: Upload Android packages
@@ -474,10 +513,12 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
+      && (!inputs.use_signing_mac || github.triggering_actor == github.repository_owner)
     # Prefer hosted ARM64 for the Universal build when iOS isn't using that pool.
     # Keep concurrent hosted builds on separate pools and swap them on retry.
     runs-on: >-
-      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package
+      ${{ (inputs.use_signing_mac && fromJSON('["self-hosted","macOS","ARM64","quietdesk-release-signing"]'))
+          || fromJSON(needs.select-macos.outputs.routes || '{}').macos-package
           || ((needs.release-version.outputs.ios != 'true' || fromJSON(needs.select-macos.outputs.routes || '{}').ios-package)
               && (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel'))
           || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
@@ -514,16 +555,20 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
       - name: Verify pinned self-signed macOS identity
         env:
-          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
-          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
-          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 || vars.QUIETDESK_SIGNING_LEAF_SHA1 }}
-        run: ./scripts/import-ci-cert.sh --preflight
+          QUIETDESK_CODESIGN_P12_BASE64: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_CODESIGN_P12_BASE64 || '' }}
+          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_CODESIGN_P12_PASSWORD || '' }}
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ !inputs.use_signing_mac && (secrets.QUIETDESK_SIGNING_LEAF_SHA1 || vars.QUIETDESK_SIGNING_LEAF_SHA1) || '' }}
+        run: |
+          source scripts/ci-signing.sh macos
+          ./scripts/import-ci-cert.sh --preflight
       - name: Select the verified signing identity
         env:
-          QUIETDESK_CODESIGN_P12_BASE64: ${{ secrets.QUIETDESK_CODESIGN_P12_BASE64 }}
-          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ secrets.QUIETDESK_CODESIGN_P12_PASSWORD }}
-          QUIETDESK_SIGNING_LEAF_SHA1: ${{ secrets.QUIETDESK_SIGNING_LEAF_SHA1 || vars.QUIETDESK_SIGNING_LEAF_SHA1 }}
-        run: ./scripts/import-ci-cert.sh
+          QUIETDESK_CODESIGN_P12_BASE64: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_CODESIGN_P12_BASE64 || '' }}
+          QUIETDESK_CODESIGN_P12_PASSWORD: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_CODESIGN_P12_PASSWORD || '' }}
+          QUIETDESK_SIGNING_LEAF_SHA1: ${{ !inputs.use_signing_mac && (secrets.QUIETDESK_SIGNING_LEAF_SHA1 || vars.QUIETDESK_SIGNING_LEAF_SHA1) || '' }}
+        run: |
+          source scripts/ci-signing.sh macos
+          ./scripts/import-ci-cert.sh
       - name: Build Universal application
         env:
           QUIETDESK_VERSION: ${{ needs.release-version.outputs.version }}
@@ -611,6 +656,7 @@ jobs:
     needs: [release-version, relay-docker, linux-packages, linux-client, windows-installer, macos-package, ios-package, android-package]
     if: >-
       always() && !cancelled() && !inputs.package_only
+      && (!inputs.use_signing_mac || github.triggering_actor == github.repository_owner)
       && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success'
       && needs.release-version.outputs.any_release == 'true'
@@ -621,7 +667,9 @@ jobs:
       && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
       && (needs.ios-package.result == 'success' || (needs.release-version.outputs.ios != 'true' && needs.ios-package.result == 'skipped'))
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
-    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
+    runs-on: >-
+      ${{ (inputs.use_signing_mac && fromJSON('["self-hosted","macOS","ARM64","quietdesk-release-signing"]'))
+          || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
     timeout-minutes: 45
     permissions:
       contents: write
@@ -646,7 +694,7 @@ jobs:
       - name: Preflight update signing
         id: update-signing
         env:
-          QUIETDESK_UPDATE_SIGNING_KEY: ${{ secrets.QUIETDESK_UPDATE_SIGNING_KEY }}
+          QUIETDESK_UPDATE_SIGNING_KEY: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_UPDATE_SIGNING_KEY || '' }}
         run: |
           enabled="$(python3 -c 'import json; print(str(bool(json.load(open("Resources/update-feed.json"))["publicKeys"])).lower())')"
           echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
@@ -654,6 +702,7 @@ jobs:
             echo '::error::Cannot build an unsigned release.'
             exit 1
           fi
+          source scripts/ci-signing.sh update
           if [[ -z "$QUIETDESK_UPDATE_SIGNING_KEY" ]]; then
             echo '::error::请设置 QUIETDESK_UPDATE_SIGNING_KEY 后重跑。'
             exit 1
@@ -915,7 +964,7 @@ jobs:
         env:
           BUILD_LINUX: ${{ needs.release-version.outputs.linux }}
           GH_TOKEN: ${{ github.token }}
-          QUIETDESK_UPDATE_SIGNING_KEY: ${{ secrets.QUIETDESK_UPDATE_SIGNING_KEY }}
+          QUIETDESK_UPDATE_SIGNING_KEY: ${{ !inputs.use_signing_mac && secrets.QUIETDESK_UPDATE_SIGNING_KEY || '' }}
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
           RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
@@ -932,6 +981,7 @@ jobs:
           mv "$RUNNER_TEMP/with-notice.txt" "$RUNNER_TEMP/quietdesk-release-notes.txt"
           revision="$(git rev-parse HEAD)"
           tool="$(swift build --show-bin-path)/QuietDeskUpdateTool"
+          source scripts/ci-signing.sh update
           if [[ "$BUILD_MACOS" == true ]]; then
             delta=()
             base=()
@@ -995,11 +1045,12 @@ jobs:
           BUILD_RELAY: ${{ needs.release-version.outputs.relay }}
           RELAY_VERSION: ${{ needs.release-version.outputs.version }}
           PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
-          QUIETDESK_UPDATE_SIGNING_KEY: ${{ needs.release-version.outputs.relay == 'true' && secrets.QUIETDESK_UPDATE_SIGNING_KEY || '' }}
+          QUIETDESK_UPDATE_SIGNING_KEY: ${{ !inputs.use_signing_mac && needs.release-version.outputs.relay == 'true' && secrets.QUIETDESK_UPDATE_SIGNING_KEY || '' }}
         run: |
           mkdir -p dist
           feed=QuietDesk-relay-update.json
           if [[ "$BUILD_RELAY" == true ]]; then
+            source scripts/ci-signing.sh update
             go -C relay run ../scripts/relay-release/main.go sign "$RELAY_VERSION" "$GITHUB_WORKSPACE/outputs/relay" "$GITHUB_WORKSPACE/dist/$feed"
           elif [[ -n "$PREVIOUS_TAG" ]]; then
             available="$(gh release view "$PREVIOUS_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | index("QuietDesk-relay-update.json") != null')"

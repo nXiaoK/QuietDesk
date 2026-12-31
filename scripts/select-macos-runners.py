@@ -19,6 +19,9 @@ def allocate(candidates, runners):
             continue
         name = runner["name"].lower()
         labels = {label["name"].lower() for label in runner["labels"]}
+        # Dedicated signing machines must never be assigned ordinary CI jobs.
+        if "quietdesk-release-signing" in labels:
+            continue
         if name.startswith("quietdesk-mac-") and {*MACOS_LABELS, name} <= labels:
             available[name] = labels
 

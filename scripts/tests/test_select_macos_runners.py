@@ -49,6 +49,10 @@ class MacOSRunnerTests(unittest.TestCase):
         self.assertEqual(routes["check"][-2:], ["quietdesk-mac-desktop", "quietdesk-gui"])
         self.assertEqual(routes["windows-cross"][-1], "quietdesk-mac-standard")
 
+    def test_dedicated_signing_machine_never_runs_generic_jobs(self):
+        machine = runner("private", "quietdesk-release-signing", "quietdesk-macos-signing")
+        self.assertEqual(scheduler.allocate(["check", "macos-package:quietdesk-macos-signing"], [machine]), {})
+
     def test_busy_or_missing_capability_uses_hosted(self):
         inventory = [{"runners": [runner("standard"), runner("android", "quietdesk-android", busy=True)]}]
         with patch.dict(os.environ, {"GH_TOKEN": "test-token"}), patch.object(

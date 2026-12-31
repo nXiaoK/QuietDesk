@@ -340,6 +340,7 @@ public final class MediaSession: @unchecked Sendable {
     private var videoBacklogLimited = false
     private var udpJitter = MediaJitterEstimator()
     private var deliveryEstimator = MediaDeliveryEstimator()
+    private var deliveryWindow = MediaDeliveryWindow()
     private var deliveryPath: Path?
     // Hand-off time, media clock, pacing and prior backlog, so feedback measures path RTT without queueing.
     private var deliverySentAt: [MediaFrameHeader: (at: TimeInterval, mediaAt: TimeInterval, paced: TimeInterval, queued: TimeInterval)] = [:]
@@ -624,7 +625,10 @@ public final class MediaSession: @unchecked Sendable {
             let changed = self.settings != value
             let oldRate = self.bytesPerSecond
             if value.videoKbps != self.settings.videoKbps { self.lowRatePacing = LowRateUDPPacing() }
-            if value.framesPerSecond != self.settings.framesPerSecond { self.decodeWindow = MediaDecodeWindow() }
+            if value.framesPerSecond != self.settings.framesPerSecond {
+                self.decodeWindow = MediaDecodeWindow()
+                self.deliveryWindow = MediaDeliveryWindow()
+            }
             self.settings = value
             if !restartsStream { self.accountForSlowerPacing(from: oldRate) }
             if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
@@ -748,6 +752,7 @@ public final class MediaSession: @unchecked Sendable {
         policy.resetRecoveryEvidence(now: mediaTime)
         observedDeliveryRoundTrip = nil
         deliveryEstimator.reset()
+        deliveryWindow = MediaDeliveryWindow()
         deliverySentAt.removeAll()
         udpJitter.reset()
         datagramTrend = MediaDatagramTrend()
@@ -1895,7 +1900,7 @@ public final class MediaSession: @unchecked Sendable {
         if decodeWindowEnabled && !canLimitDecodeWindow { decodeWindow = MediaDecodeWindow() }
         pacingWindowLimited = needsPacingLimit
         let window = decodeWindow.limited ? MediaBufferLimits.legacyFrameWindow : effectiveHostReceiveWindow
-        let target = pacingWindowLimited ? 1 : window
+        let target = pacingWindowLimited ? 1 : window.map { min($0, deliveryWindow.limit ?? $0) }
         if forceNotify || target != lastReportedReceiveWindow {
             lastReportedReceiveWindow = target
             onReceiveFrameWindow?(target)
@@ -2030,6 +2035,9 @@ public final class MediaSession: @unchecked Sendable {
                 deliveryEstimator.reset()
                 deliverySentAt.removeAll()
                 observedDeliveryRoundTrip = nil
+                let held = deliveryWindow.limit != nil
+                deliveryWindow = MediaDeliveryWindow()
+                if held { refreshHostFrameWindow() }
             }
             if !isIDR, deliverySentAt.count < 16 {
                 let pacedSpan = target.1 == .udp ? paced : Double(bytes) / VideoSendPacing(settings: settings).bytesPerSecond
@@ -2254,7 +2262,15 @@ public final class MediaSession: @unchecked Sendable {
         }
         if !(viaControl && udp), feedback.kind == .reassembled || feedback.kind == .decoded,
            let sent = deliverySentAt.removeValue(forKey: feedback.header) {
-            deliveryEstimator.add(max(0, SessionClock.now - sent.at - sent.paced), at: SessionClock.now)
+            let now = SessionClock.now
+            let elapsed = max(0, now - sent.at - sent.paced)
+            deliveryEstimator.add(elapsed, at: now)
+            if dynamicFrameWindowNegotiated, feedback.kind == .reassembled,
+               !schedulingClock.hasRecentGap, !configurationSuspended, !paused, transaction == nil {
+                let previous = deliveryWindow.limit
+                deliveryWindow.observe(elapsed, at: now, fps: settings.framesPerSecond)
+                if deliveryWindow.limit != previous { refreshHostFrameWindow() }
+            }
             if udp, feedback.kind == .reassembled, sent.mediaAt >= schedulingClock.lastGapAt {
                 let observed = min(1.0, max(0, mediaTime - sent.mediaAt - sent.paced - sent.queued))
                 if observed > udpDeliveryRoundTrip {
@@ -2654,7 +2670,9 @@ public final class MediaSession: @unchecked Sendable {
         pendingDatagrams.removeAll(); datagramOffset = 0; pendingDatagramBytes = 0
         pacingCredit = 0; pacingUpdatedAt = SessionClock.now
         originalSubmittedCounts.removeAll()
-        if (decodeWindowEnabled || pacingWindowLimited) && !stopped {
+        let deliveryLimited = deliveryWindow.limit != nil
+        deliveryWindow = MediaDeliveryWindow()
+        if (decodeWindowEnabled || pacingWindowLimited || deliveryLimited) && !stopped {
             decodeWindow = MediaDecodeWindow()
             refreshHostFrameWindow()
         }
@@ -2862,6 +2880,7 @@ public final class MediaSession: @unchecked Sendable {
                 sampleDirectReduction = false
             }
         } else {
+            if deliveryWindow.expire(at: now) { refreshHostFrameWindow() }
             if decodeWindowEnabled, decodeWindow.expire(at: mediaTime, outstanding: cache?.pendingFrameCount ?? 0)
                 || (decodeWindow.limited && !canLimitDecodeWindow) {
                 refreshHostFrameWindow()

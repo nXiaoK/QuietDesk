@@ -568,8 +568,14 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                 }
             }
             media.onSample = { sample in
-                trace(String(format: "viewer sample %.2fs: %d decoded, %.2f Mbps received",
-                             sample.duration, sample.decodedFrames, sample.receivedMegabits ?? 0))
+                if tracing {
+                    func ms(_ value: Double?) -> String { value.map { String(format: "%.0f", $0) } ?? "-" }
+                    trace(String(format: "viewer sample %.2fs: %d decoded, %.2f Mbps received",
+                                 sample.duration, sample.decodedFrames, sample.receivedMegabits ?? 0)
+                          + " delivery=\(ms(sample.deliveryMilliseconds)) queue=\(ms(sample.queueMilliseconds))"
+                          + " rtt=\(ms(sample.roundTripMilliseconds)) loss%=\(ms(sample.lossFraction.map { $0 * 100 }))"
+                          + " sustained=\(sample.sustainedDatagramPressure)")
+                }
                 work.async { if let next = quality.observe(sample, now: SessionClock.now) { apply(next) } }
             }
             media.onVideo = { frame, complete in

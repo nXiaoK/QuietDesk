@@ -2079,6 +2079,47 @@ func runMediaPathPolicyChecks() {
         }
     }
 
+    run("Delivery growth limits new capture credits without mistaking high baseline RTT or one spike for a queue") {
+        var window = MediaDeliveryWindow()
+        for (tick, ms) in [(0, 32), (16, 140), (32, 33), (48, 120), (64, 150)] {
+            window.observe(Double(ms) / 1_000, at: Double(tick) / 1_000, fps: 60)
+        }
+        try check(window.limit == nil, "One spike or two slow predictions cut the window")
+        window.observe(0.16, at: 0.080, fps: 60)
+        try check(window.limit == 4 && !window.expire(at: 0.8), "Capture followed the inflated RTT")
+        try check(window.expire(at: 1.1) && window.limit == nil, "Silent path retained a stale cap")
+        for i in 0..<6 { window.observe(0.18, at: 1.15 + Double(i) * 0.016, fps: 60) }
+        try check(window.limit == nil, "An idle period or a steady high RTT kept the old baseline")
+    }
+
+    run("Delivery collapse needs active frames, low throughput and independent congestion evidence") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        func make() throws -> MediaQualityPolicy {
+            try MediaQualityPolicy(hostDefault: start, bitRates: StreamSettings.adaptiveBitRates,
+                                   appliedSize: (1920, 1200), now: 0)
+        }
+        for window in [sample(frames: 3, delivery: 100, received: 4),
+                       sample(frames: 20, encode: 30, delivery: 100, received: 4),
+                       sample(frames: 20, delivery: 100, received: 9),
+                       sample(frames: 50, delivery: 100, received: 4),
+                       sample(frames: 20, delivery: 10, received: 4),
+                       sample(frames: 20, delivery: 100, received: 4, local: true)] {
+            var policy = try make()
+            try check(policy.observe(window, now: 1) == nil, "One ambiguous window reduced quality")
+        }
+        for window in [MediaPathSample(duration: 0.5, mediaActive: true, networkSamples: 150, decodedFrames: 12,
+                                       queueMilliseconds: 31, receivedMegabits: 4.1, roundTripMilliseconds: 150,
+                                       sustainedDatagramPressure: true),
+                       sample(count: 0, frames: 20, loss: nil, delivery: 100, received: 4),
+                       sample(frames: 17, loss: 0.3, queue: 45, received: 3.2)] {
+            var policy = try make()
+            let down = policy.observe(window, now: 1)
+            try check(down == StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 3)
+                      && policy.effective == start, "Bottleneck cut was late, restarted video or changed unconfirmed settings")
+            try check(policy.observe(window, now: 2) == nil, "Repeated a pending recommendation")
+        }
+    }
+
     run("Network adaptation trims bitrate on congestion, halves it on a severe queue and keeps text readable") {
         let ceiling = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
         var quality = try MediaQualityPolicy(hostDefault: ceiling, preferred: ceiling, bitRates: StreamSettings.adaptiveBitRates,

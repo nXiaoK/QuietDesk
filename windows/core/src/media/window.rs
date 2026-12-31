@@ -8,6 +8,46 @@ pub const STATIC_FRAMES: usize = 6;
 pub const MAX_DYNAMIC_FRAMES: usize = 24;
 pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
+/// Cap new capture credits from the uncongested delivery time. Using the
+/// inflated RTT to grant more credits would feed a growing network queue.
+#[derive(Default)]
+pub(crate) struct DeliveryWindow {
+    baseline: Option<(Duration, Instant)>,
+    last: Option<Instant>,
+    delayed: u8,
+    held: Option<(Duration, Instant)>,
+}
+
+impl DeliveryWindow {
+    pub fn observe(&mut self, elapsed: Duration, now: Instant) {
+        if elapsed >= Duration::from_secs(5) || self.last.is_some_and(|last| now < last) {
+            return;
+        }
+        if self.last.is_some_and(|last| now - last > Duration::from_millis(500)) {
+            *self = Self::default();
+        }
+        self.last = Some(now);
+        if let Some((floor, since)) = self.baseline
+            && now - since <= Duration::from_secs(15)
+            && elapsed > floor
+        {
+            self.delayed = if elapsed - floor >= Duration::from_millis(50) { self.delayed.saturating_add(1) } else { 0 };
+            if self.delayed >= 3 {
+                self.held = Some((floor, now + Duration::from_secs(1)));
+            }
+        } else {
+            self.baseline = Some((elapsed, now));
+            self.delayed = 0;
+        }
+    }
+
+    pub fn cap(&self, credits: usize, fps: i64, now: Instant) -> usize {
+        let Some((baseline, _)) = self.held.filter(|(_, until)| *until > now) else { return credits };
+        let allowance = (baseline.as_secs_f64() * fps.clamp(1, 240) as f64).ceil() as usize + 2;
+        credits.min(allowance.max(LEGACY_FRAMES))
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CaptureLimits {
     pub dynamic: bool,
@@ -66,6 +106,25 @@ impl RoundTrips {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_delivery_growth_limits_only_new_credits_and_expires_after_silence() {
+        let mut window = DeliveryWindow::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (t, ms) in [(0, 32), (16, 140), (32, 33), (48, 120), (64, 150)] {
+            window.observe(Duration::from_millis(ms), at(t));
+        }
+        assert_eq!(window.cap(20, 60, at(65)), 20);
+        window.observe(Duration::from_millis(160), at(80));
+        assert_eq!(window.cap(20, 60, at(81)), 4);
+        assert_eq!(window.cap(2, 60, at(82)), 2);
+        assert_eq!(window.cap(20, 60, at(1100)), 20);
+        for i in 0..6 {
+            window.observe(Duration::from_millis(180), at(1150 + i * 16));
+        }
+        assert_eq!(window.cap(20, 60, at(1300)), 20);
+    }
 
     #[test]
     fn capture_credits_follow_the_first_request_and_measured_round_trip() {

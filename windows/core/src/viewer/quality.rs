@@ -235,6 +235,24 @@ impl BitratePolicy {
         let current = applied.megabits as f64;
         let delivery = sample.delivery_ms.unwrap_or(0.0);
         let rtt_growth = sample.rtt_growth_ms.unwrap_or(0.0);
+        let encode_budget_ms = 1_000.0 / applied.frames_per_second as f64;
+        // Require delivery growth and a sustained shortfall in both bytes and
+        // received pictures. A static screen or a slow encoder alone is normal.
+        if now - self.last_change >= SAMPLE_WINDOW / 2
+            && (SAMPLE_WINDOW / 2..=SAMPLE_WINDOW * 3 / 2).contains(&sample.duration)
+            && sample.frames >= 6
+            && f64::from(sample.frames) < applied.frames_per_second as f64 * sample.duration.as_secs_f64() * 0.65
+            && sample.encode_ms.is_none_or(|ms| ms < encode_budget_ms * 1.1)
+            && delivery >= 75.0
+            && sample.megabits > 0.0
+            && sample.megabits < current * 0.65
+        {
+            self.reset_evidence();
+            let floor = current / 4.0;
+            let target = (sample.megabits * 0.90).max(floor);
+            let mut choices = StreamSettings::BIT_RATES.into_iter().filter(|&rate| rate < applied.megabits && rate as f64 >= floor);
+            return choices.clone().rfind(|&rate| rate as f64 <= target).or_else(|| choices.next());
+        }
         let saturated = sample.megabits <= current * 0.9;
         let congested = delivery >= 150.0 || rtt_growth >= 90.0 && (delivery >= 80.0 || sample.repair && saturated);
         if congested {
@@ -251,7 +269,6 @@ impl BitratePolicy {
         }
 
         self.congested = Duration::ZERO;
-        let encode_budget_ms = 1_000.0 / applied.frames_per_second as f64;
         let healthy = (sample.delivery_ms.is_some() || sample.rtt_growth_ms.is_some())
             && delivery < 70.0
             && rtt_growth < 50.0
@@ -447,6 +464,19 @@ mod tests {
             let want = case.settings.zip(case.codec).map(|(settings, codec)| Selection { settings, codec, main10_pq: false });
             assert_eq!(case.viewer.select(&hello, case.user, true, None), want, "{}", case.name);
         }
+    }
+
+    #[test]
+    fn delivery_collapse_trims_in_place_only_with_corroborating_evidence() {
+        let start = Instant::now();
+        let settings = StreamSettings::new(1920, 60, 12);
+        let mut policy = BitratePolicy::new(12, start);
+        let sample = |ms, frames, mbps, encode| Sample { frames, encode_ms: Some(encode), ..traffic(Some(ms), mbps) };
+        for observation in [sample(100.0, 3, 4.0, 1.0), sample(100.0, 20, 4.0, 30.0), sample(100.0, 20, 9.0, 1.0), sample(10.0, 20, 4.0, 1.0)] {
+            assert_eq!(policy.suggest(settings, observation, start + SAMPLE_WINDOW), None);
+        }
+        assert_eq!(policy.suggest(settings, sample(100.0, 20, 4.0, 2.0), start + SAMPLE_WINDOW), Some(3));
+        assert_eq!(policy.ceiling, 12);
     }
 
     #[test]

@@ -1497,6 +1497,16 @@ public struct MediaQualityPolicy: Sendable {
             return reduceLoad(for: cause, computeMilliseconds: sample.computeMilliseconds, now: now)
         }
         computeDuration = 0; lastBottleneck = nil
+        // A saturated link can deliver a fraction of the requested cadence for
+        // seconds before the ordinary two-window downgrade. Require *both*
+        // frame and byte shortfalls plus independent evidence of queue growth.
+        // Quiet desktops, slow codecs and uncorrelated loss are not capacity probes.
+        if let next = constrainedDelivery(sample, elapsed: elapsed, now: now) {
+            // A capacity collapse needs a longer clean run than a single
+            // dropped bitrate step, especially while the old queue drains.
+            bitrateHold = max(bitrateHold, Self.initialUpgradeHold)
+            return recommendReduction(next, adjustment: .network, now: now)
+        }
         let loss = sample.measuredLoss, priorLoss = smoothedLoss
         if let loss { smoothedLoss = smoothedLoss.map { $0 + (loss - $0) * 0.3 } ?? loss }
         var condition = sample.networkCondition
@@ -1579,6 +1589,28 @@ public struct MediaQualityPolicy: Sendable {
             congestedDuration = 0; lossEvidence = LossEvidence()
             return nil
         }
+    }
+
+    private func constrainedDelivery(_ sample: MediaPathSample, elapsed: TimeInterval, now: TimeInterval) -> StreamSettings? {
+        guard elapsed >= 0.45, sample.duration <= 1.5, sample.decodedFrames >= 6,
+              now - lastChangeAt >= 0.5, effective.relayVideoKbpsV1 == nil, effective == withinCeiling(effective),
+              Double(sample.decodedFrames) < Double(effective.framesPerSecond) * sample.duration * 0.65,
+              (sample.computeMilliseconds ?? 0) < sample.frameBudgetMilliseconds * MediaPathSample.computeMargin,
+              let received = sample.receivedMegabits, received > 0, received < effective.videoMegabits * 0.65,
+              (sample.deliveryMilliseconds ?? 0) >= 75
+               || ((sample.measuredLoss ?? 0) >= 0.12 && (sample.queueMilliseconds ?? 0) >= 20)
+               || (sample.sustainedDatagramPressure && sample.networkSamples >= 8
+                   && (sample.queueMilliseconds ?? 0) >= 25 && (sample.roundTripMilliseconds ?? 0) >= 100)
+        else { return nil }
+        // Leave room for feedback and repairs. Keep the first response in
+        // place: a short observation must never force a resolution/FPS restart.
+        let minimum = max(effective.videoMegabits / 4, megabits(Self.minimumBitsPerPixel, for: effective))
+        let target = max(minimum, received * 0.90)
+        guard let lower = bitRates.last(where: { Double($0) <= target && Double($0) >= minimum })
+                ?? bitRates.first(where: { Double($0) >= minimum }), lower < effective.megabits else { return nil }
+        var next = effective
+        next.megabits = lower
+        return next
     }
 
     private enum LossVerdict { case tolerated, unproven, change(StreamSettings) }

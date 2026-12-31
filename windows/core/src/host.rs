@@ -75,6 +75,7 @@ struct DeliveryProbe {
 #[derive(Default)]
 struct DeliverySamples {
     stream: Option<MediaStreamId>,
+    admission: window::DeliveryWindow,
     pending: VecDeque<DeliveryProbe>,
     timings: Timing,
     floors: VecDeque<(Instant, Duration)>,
@@ -98,7 +99,11 @@ impl DeliverySamples {
             let probe = self.pending.remove(index).expect("matched a delivery probe");
             if pristine {
                 let elapsed = now.saturating_duration_since(probe.started);
-                self.timings.record(elapsed.saturating_sub(probe.serialization));
+                let delivery = elapsed.saturating_sub(probe.serialization);
+                self.timings.record(delivery);
+                if feedback.kind == FeedbackKind::Reassembled {
+                    self.admission.observe(delivery, now);
+                }
             }
         }
         if feedback.kind == FeedbackKind::Decoded {
@@ -1439,6 +1444,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let fps = self.state.map_or(self.options.preferred, |state| state.settings).frames_per_second;
         let mut window = self.window.lock().unwrap();
         window.limit = self.media.capture_limits.credits(fps, rtt);
+        if self.media.capture_limits.dynamic && self.capture_gate() == Gate::Open {
+            window.limit = self.delivery.admission.cap(window.limit, fps, Instant::now());
+        }
         window.set_gate(self.capture_gate());
     }
 

@@ -103,6 +103,44 @@ package struct MediaBufferClock {
     }
 }
 
+// Round trips through a growing queue should not themselves increase the
+// number of frames admitted to it. Only gate future capture; the cache keeps
+// every credit already issued, including those of the old, larger window.
+package struct MediaDeliveryWindow {
+    private var baseline: (seconds: TimeInterval, at: TimeInterval)?
+    private var lastAt: TimeInterval?
+    private var delayed = 0
+    private var heldUntil: TimeInterval = -.infinity
+    package private(set) var limit: Int?
+
+    package init() {}
+
+    package mutating func observe(_ seconds: TimeInterval, at now: TimeInterval, fps: Int) {
+        guard now.isFinite, seconds.isFinite, (0..<5).contains(seconds), fps > 0,
+              lastAt.map({ now >= $0 }) ?? true else { return }
+        if let lastAt, now - lastAt > 0.5 { self = Self() }
+        lastAt = now
+        if let floor = baseline, now - floor.at <= 15, seconds > floor.seconds {
+            delayed = seconds - floor.seconds >= 0.050 ? min(delayed + 1, 3) : 0
+            if delayed >= 3 {
+                let credits = Int(ceil(floor.seconds * Double(min(fps, 240)))) + 2
+                limit = min(MediaBufferLimits.maximumDynamicFrameWindow, max(MediaBufferLimits.legacyFrameWindow, credits))
+                heldUntil = now + 1
+            }
+        } else {
+            baseline = (seconds, now)
+            delayed = 0
+        }
+        _ = expire(at: now)
+    }
+
+    package mutating func expire(at now: TimeInterval) -> Bool {
+        guard limit != nil, now >= heldUntil else { return false }
+        limit = nil
+        return true
+    }
+}
+
 package struct MediaDecodeWindow {
     private static let progressTimeout: TimeInterval = 0.15
     private var lastDecodeAt: TimeInterval?

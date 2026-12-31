@@ -15,15 +15,31 @@ P12_B64="${QUIETDESK_CODESIGN_P12_BASE64:-}"
 P12_PASS="${QUIETDESK_CODESIGN_P12_PASSWORD:-}"
 PINNED_SHA1="${QUIETDESK_SIGNING_LEAF_SHA1:-}"
 REQUESTED_IDENTITY="${QUIETDESK_SIGNING_IDENTITY:-${SIGNING_IDENTITY:-}}"
+REQUIRE_SELF_SIGNED="${QUIETDESK_REQUIRE_SELF_SIGNED:-0}"
+EXPECTED="$(printf '%s' "$PINNED_SHA1" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
 
-if [[ -z "${P12_B64//[[:space:]]/}" ]]; then
-    if [[ "$PREFLIGHT" == "1" ]]; then
-        echo "::warning::未配置 QUIETDESK_CODESIGN_P12_BASE64，本次构建使用临时签名（ad-hoc）；覆盖安装后需重新授予录屏与辅助功能权限。"
+if [[ "$REQUIRE_SELF_SIGNED" == 1 ]]; then
+    if [[ ! "$EXPECTED" =~ ^[A-F0-9]{40}$ || "$DEVELOPER_ID" == 1 || "${QUIETDESK_ADHOC_SIGNING:-0}" == 1 ]]; then
+        echo "::error::macOS 候选必须使用固定的自签代码签名证书，请检查 QUIETDESK_SIGNING_LEAF_SHA1。" >&2
+        exit 1
     fi
-    exit 0
 fi
 
-if [[ -z "$P12_PASS" ]]; then
+PREINSTALLED=0
+if [[ -z "${P12_B64//[[:space:]]/}" ]]; then
+    if [[ "$REQUIRE_SELF_SIGNED" == 1 ]]; then
+        if [[ "${RUNNER_ENVIRONMENT:-}" != self-hosted || -n "$P12_PASS" ]]; then
+            echo "::error::缺少 PKCS#12。只有自托管 Mac 可直接使用预装的固定签名身份。" >&2
+            exit 1
+        fi
+        PREINSTALLED=1
+    elif [[ "$PREFLIGHT" == "1" ]]; then
+        echo "::warning::未配置 QUIETDESK_CODESIGN_P12_BASE64，本次构建使用临时签名（ad-hoc）；覆盖安装后需重新授予录屏与辅助功能权限。"
+    fi
+    if [[ "$PREINSTALLED" == 0 ]]; then exit 0; fi
+fi
+
+if [[ "$PREINSTALLED" == 0 && -z "$P12_PASS" ]]; then
     echo "::error::已配置 QUIETDESK_CODESIGN_P12_BASE64，但缺少 QUIETDESK_CODESIGN_P12_PASSWORD。" >&2
     exit 1
 fi
@@ -51,6 +67,45 @@ cleanup_on_failure() {
     fi
 }
 trap cleanup_on_failure EXIT INT TERM
+
+verify_self_signed() {
+    # macOS LibreSSL rejects non-CA trust anchors. Use OpenSSL 3 as for the release manifests.
+    local openssl_bin=openssl candidate usage
+    for candidate in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+        if [[ -x "$candidate" ]]; then openssl_bin="$candidate"; break; fi
+    done
+    usage="$("$openssl_bin" x509 -in "$CERT_PEM" -noout -ext keyUsage,extendedKeyUsage,basicConstraints)"
+    if [[ "$(grep -c 'BEGIN CERTIFICATE' "$CERT_PEM")" != 1 ||
+          "$usage" != *"Digital Signature"* || "$usage" != *"Code Signing"* || "$usage" != *"CA:FALSE"* ]] ||
+        ! "$openssl_bin" verify -check_ss_sig -trusted "$CERT_PEM" "$CERT_PEM" >/dev/null 2>&1; then
+        echo "::error::必须使用有效的自签代码签名证书，不能使用 CA 签发的证书。" >&2
+        exit 1
+    fi
+}
+
+if [[ "$PREINSTALLED" == 1 ]]; then
+    # A preconfigured runner must already trust the pinned identity and hold its private key.
+    if ! security find-identity -v -p codesigning | awk -v pin="$EXPECTED" '$2 == pin { found=1 } END { exit !found }'; then
+        echo "::error::自托管 Mac 未找到与固定指纹匹配的有效代码签名身份。" >&2
+        exit 1
+    fi
+    security find-certificate -a -p | python3 -c '
+import hashlib, re, ssl, sys
+for pem in re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", sys.stdin.read(), re.S):
+    if hashlib.sha1(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper() == sys.argv[1]:
+        print(pem)
+        break
+else:
+    sys.exit("Pinned certificate unavailable")
+' "$EXPECTED" > "$CERT_PEM"
+    verify_self_signed
+    rm -rf "$STATE_DIR"
+    if [[ "$PREFLIGHT" == 0 ]]; then
+        printf 'SIGNING_IDENTITY=%s\nQUIETDESK_SIGNING_LEAF_SHA1=%s\n' "$EXPECTED" "$EXPECTED" >> "$GITHUB_ENV"
+    fi
+    echo "==> 已验证自托管 Mac 预装的固定自签身份。"
+    exit 0
+fi
 
 python3 - "$P12_FILE" <<'PY'
 import base64
@@ -101,9 +156,19 @@ LEAF_SHA1="$(/usr/bin/openssl x509 -in "$CERT_PEM" -noout -fingerprint -sha1 | a
 END_DATE="$(/usr/bin/openssl x509 -in "$CERT_PEM" -noout -enddate | sed 's/^notAfter=//')"
 
 if [[ -n "$PINNED_SHA1" ]]; then
-    EXPECTED="$(printf '%s' "$PINNED_SHA1" | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
     if [[ "$LEAF_SHA1" != "$EXPECTED" ]]; then
         echo "::error::导入证书的 SHA-1 ($LEAF_SHA1) 与 QUIETDESK_SIGNING_LEAF_SHA1 ($EXPECTED) 不一致。" >&2
+        exit 1
+    fi
+fi
+
+if [[ "$REQUIRE_SELF_SIGNED" == 1 ]]; then
+    verify_self_signed
+    # Only the public key reaches the shell. Do not persist an unencrypted private key.
+    public_key="$(/usr/bin/openssl pkcs12 -in "$P12_FILE" -passin env:QUIETDESK_CODESIGN_P12_PASSWORD -nocerts -nodes |
+                  /usr/bin/openssl pkey -pubout)"
+    if [[ "$SUBJECT" != "$ISSUER" || "$public_key" != "$(/usr/bin/openssl x509 -in "$CERT_PEM" -noout -pubkey)" ]]; then
+        echo "::error::签名证书必须自签且与 PKCS#12 中的私钥匹配。" >&2
         exit 1
     fi
 fi
@@ -163,6 +228,8 @@ VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" 2>
 SELECTED_IDENTITY=""
 if [[ "$DEVELOPER_ID" == "1" ]]; then
     SELECTED_IDENTITY="$(awk -v leaf="$LEAF_SHA1" '$2 == leaf && index($0, "\"Developer ID Application: ") { print $2; exit }' <<< "$VALID_IDENTITIES")"
+elif [[ "$REQUIRE_SELF_SIGNED" == 1 ]]; then
+    SELECTED_IDENTITY="$(awk -v leaf="$LEAF_SHA1" '$2 == leaf { print $2; exit }' <<< "$VALID_IDENTITIES")"
 elif [[ -n "$REQUESTED_IDENTITY" ]]; then
     SELECTED_IDENTITY="$REQUESTED_IDENTITY"
 elif printf '%s\n' "$VALID_IDENTITIES" | grep -qi "$LEAF_SHA1"; then

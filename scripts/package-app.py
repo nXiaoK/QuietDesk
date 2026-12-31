@@ -216,6 +216,11 @@ def main():
         subprocess.run(["ditto", str(app), str(volume / app.name)], check=True)
         (volume / "Applications").symlink_to("/Applications", target_is_directory=True)
         self_signed_cert = extract_self_signed_certificate(app / "Contents/MacOS" / info["CFBundleExecutable"])
+        require_self_signed = os.environ.get("QUIETDESK_REQUIRE_SELF_SIGNED") == "1"
+        if require_self_signed:
+            if self_signed_cert is None or architecture != "universal":
+                raise ValueError("macOS candidates require a self-signed Universal application")
+            subprocess.run([ROOT / "scripts/check-cert-pin.sh", volume / app.name], check=True)
         if self_signed_cert is not None:
             helper = volume / FIRST_INSTALL_HELPER_NAME
             helper.write_text(render_first_install_helper(self_signed_cert), encoding="utf-8")
@@ -223,6 +228,10 @@ def main():
         subprocess.run(["hdiutil", "create", "-volname", "QuietDesk", "-srcfolder", str(volume), "-format", "UDZO", "-ov", str(staging / names[0])], check=True)
         subprocess.run(["hdiutil", "verify", str(staging / names[0])], check=True)
         subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(staging / names[1])], check=True)
+        if require_self_signed:
+            restored = staging / "restored"
+            subprocess.run(["ditto", "-x", "-k", staging / names[1], restored], check=True)
+            subprocess.run([ROOT / "scripts/check-cert-pin.sh", restored / app.name], check=True)
         for name in names[1:]:
             with zipfile.ZipFile(staging / name) as archive:
                 if archive.testzip() is not None:

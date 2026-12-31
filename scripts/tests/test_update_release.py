@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import ssl
 import subprocess
 import tempfile
 import unittest
@@ -107,12 +108,12 @@ esac
     def tearDown(self):
         self.temporary.cleanup()
 
-    def make_p12(self, password="synthetic-pass-secret", include_key=True):
+    def make_p12(self, password="synthetic-pass-secret", include_key=True, purpose="codeSigning"):
         conf = self.root / "cert.conf"
         conf.write_text(
             "[req]\ndefault_bits=2048\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
             "[dn]\nCN=QuietDesk Test Code Signing\n"
-            "[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\nbasicConstraints=critical,CA:FALSE\n"
+            f"[ext]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,{purpose}\nbasicConstraints=critical,CA:FALSE\n"
         )
         key = self.root / "test.key"
         crt = self.root / "test.crt"
@@ -133,6 +134,88 @@ esac
             cmd.append("-nokeys")
         subprocess.run(cmd, check=True, capture_output=True)
         return base64.b64encode(p12.read_bytes()).decode(), crt, key, fp
+
+    def test_candidate_preflight_requires_pinned_self_signed_code_signing_identity(self):
+        script = ROOT / "scripts/import-ci-cert.sh"
+        environment = {**self.environment, "RUNNER_ENVIRONMENT": "github-hosted",
+                       "QUIETDESK_REQUIRE_SELF_SIGNED": "1", "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture"}
+        def check(**changes):
+            return subprocess.run(["bash", script, "--preflight"], env={**environment, **changes},
+                                  capture_output=True, text=True)
+        for purpose in ("serverAuth", "codeSigning"):
+            b64, _, _, pin = self.make_p12(password="fixture", purpose=purpose)
+            environment.update(QUIETDESK_CODESIGN_P12_BASE64=b64, QUIETDESK_SIGNING_LEAF_SHA1=pin)
+            result = check()
+            self.assertEqual(result.returncode == 0, purpose == "codeSigning", result.stderr)
+        for change in (dict(QUIETDESK_CODESIGN_P12_BASE64="", QUIETDESK_CODESIGN_P12_PASSWORD=""),
+                       dict(QUIETDESK_SIGNING_LEAF_SHA1=""), dict(QUIETDESK_SIGNING_LEAF_SHA1="0"*40),
+                       dict(QUIETDESK_ADHOC_SIGNING="1")):
+            with self.subTest(change=change):
+                self.assertNotEqual(check(**change).returncode, 0)
+        self.assertEqual(self.calls.read_text(), "")
+        self.assertEqual(list(self.root.glob("quietdesk-ci-signing.*")), [])
+
+    def test_candidate_preinstalled_identity_is_read_only_and_requires_valid_self_signature(self):
+        import hashlib
+        _, cert, _, pin = self.make_p12()
+        script = ROOT / "scripts/import-ci-cert.sh"
+        env_file = self.root / "github-env"
+        security = self.root / "security"
+        security.write_text("""#!/bin/bash
+echo "$1" >> "$RUNNER_TEMP/keychain-calls"
+case "$1" in
+    find-identity) printf '  1) %s "Fixture identity"\\n' "$QUIETDESK_SIGNING_LEAF_SHA1" ;;
+    find-certificate) cat "$RUNNER_TEMP/test.crt" ;;
+    *) exit 17 ;;
+esac
+""")
+        env = {**self.environment, "QUIETDESK_REQUIRE_SELF_SIGNED": "1", "GITHUB_ENV": str(env_file),
+               "QUIETDESK_CODESIGN_P12_BASE64": "", "QUIETDESK_CODESIGN_P12_PASSWORD": "",
+               "QUIETDESK_SIGNING_LEAF_SHA1": pin}
+        def run(*args):
+            return subprocess.run(["bash", script, *args], env=env, capture_output=True, text=True)
+        self.assertEqual(run("--preflight").returncode, 0)
+        self.assertFalse(env_file.exists())
+        self.assertEqual(run().returncode, 0)
+        self.assertIn(f"SIGNING_IDENTITY={pin}", env_file.read_text())
+        der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+        corrupted = der[:-1] + bytes([der[-1] ^ 1])
+        cert.write_text(ssl.DER_cert_to_PEM_cert(corrupted))
+        self.assertNotEqual(run("--preflight").returncode, 0)
+        env["QUIETDESK_SIGNING_LEAF_SHA1"] = hashlib.sha1(corrupted).hexdigest().upper()
+        self.assertNotEqual(run("--preflight").returncode, 0)
+        # A pinned, usable code-signing leaf signed by another issuer is ineligible.
+        issuer_key, issuer = self.root / "issuer.key", self.root / "issuer.crt"
+        request = self.root / "leaf.csr"
+        for args in (
+            ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", issuer_key,
+             "-out", issuer, "-days", "2", "-subj", "/CN=Fixture issuer"],
+            ["req", "-new", "-key", self.root / "test.key", "-out", request, "-subj", "/CN=Fixture leaf"],
+            ["x509", "-req", "-in", request, "-CA", issuer, "-CAkey", issuer_key, "-CAcreateserial",
+             "-out", cert, "-days", "2", "-extfile", self.root / "cert.conf", "-extensions", "ext"],
+        ):
+            subprocess.run(["/usr/bin/openssl", *args], capture_output=True, check=True)
+        env["QUIETDESK_SIGNING_LEAF_SHA1"] = hashlib.sha1(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest().upper()
+        self.assertNotEqual(run("--preflight").returncode, 0)
+        self.assertEqual(set(self.calls.read_text().splitlines()), {"find-identity", "find-certificate"})
+        self.assertEqual(list(self.root.glob("quietdesk-ci-signing.*")), [])
+
+    def test_check_pin_covers_candidate_and_both_helpers_on_all_architectures(self):
+        tool = self.root / "codesign"
+        tool.write_text('#!/bin/bash\necho "$*" >> "$RUNNER_TEMP/keychain-calls"\n')
+        tool.chmod(0o700)
+        env = {**self.environment, "QUIETDESK_REQUIRE_SELF_SIGNED": "1", "QUIETDESK_SIGNING_LEAF_SHA1": ""}
+        cmd = ["bash", ROOT / "scripts/check-cert-pin.sh", "Test.app"]
+        self.assertNotEqual(subprocess.run(cmd, env=env, capture_output=True).returncode, 0)
+        self.assertEqual(self.calls.read_text(), "")
+        env["QUIETDESK_SIGNING_LEAF_SHA1"] = "A"*40
+        subprocess.run(cmd, env=env, check=True, capture_output=True)
+        verified = [line for line in self.calls.read_text().splitlines() if line.startswith("--verify")]
+        self.assertEqual({line.split()[-1] for line in verified}, {
+            "Test.app", "Test.app/Contents/Helpers/QuietDeskAccountHelper", "Test.app/Contents/Helpers/QuietDeskWorkspace"})
+        for line in verified:
+            self.assertIn('--all-architectures', line)
+            self.assertIn('certificate leaf = H"' + 'a'*40 + '"', line)
 
     def test_preflight_allows_missing_secret_and_validates_configured_p12(self):
         script = ROOT / "scripts/import-ci-cert.sh"
@@ -232,6 +315,8 @@ esac
             "QUIETDESK_CODESIGN_P12_BASE64": b64,
             "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture-password",
             "QUIETDESK_SIGNING_LEAF_SHA1": sha1,
+            "QUIETDESK_REQUIRE_SELF_SIGNED": "1",
+            "QUIETDESK_SIGNING_IDENTITY": "must-not-override-pinned-identity",
             "GITHUB_ACTIONS": "true",
             "GITHUB_ENV": str(self.root / "github-env"),
             "RUNNER_ENVIRONMENT": "self-hosted",

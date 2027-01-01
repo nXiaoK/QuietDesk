@@ -86,12 +86,25 @@ class PackageTests(unittest.TestCase):
         exe.write_bytes(macho_header + lc_codesig + superblob)
         return exe
 
-    def test_extracts_only_self_signed_certificate_and_renders_valid_helper(self):
+    def test_first_launch_uses_only_non_executable_install_notes(self):
+        volume = self.root / "volume"
+        volume.mkdir()
+        package_module.write_install_notes(volume)
+        notes = volume / "安装说明.txt"
+        self.assertEqual(list(volume.iterdir()), [notes])
+        self.assertFalse(notes.stat().st_mode & 0o111)
+        text = notes.read_text(encoding="utf-8")
+        for required in ("应用程序", "跳过", "签名证书", "Signing Certificate", "support.apple.com"):
+            self.assertIn(required, text)
+        for forbidden in ("sudo", "xattr", "add-trusted-cert", "BEGIN CERTIFICATE", "PRIVATE KEY", ".command"):
+            self.assertNotIn(forbidden, text)
+
+    def test_extracts_only_self_signed_certificate(self):
         # 1. Ad-hoc (empty CMS signature slot) -> None
         adhoc_exe = self._build_synthetic_macho_with_cms(b"")
         self.assertIsNone(package_module.extract_self_signed_certificate(adhoc_exe))
 
-        # 2. Self-signed certificate -> returns PEM and renders valid bash helper
+        # 2. Self-signed certificate -> recognized for packaging preflight.
         key = self.root / "self.key"
         crt = self.root / "self.crt"
         cms = self.root / "self.der"
@@ -112,15 +125,6 @@ class PackageTests(unittest.TestCase):
         self.assertIsNotNone(extracted)
         self.assertIn("-----BEGIN CERTIFICATE-----", extracted)
         self.assertNotIn("PRIVATE KEY", extracted)
-
-        helper_text = package_module.render_first_install_helper(extracted)
-        helper_path = self.root / package_module.FIRST_INSTALL_HELPER_NAME
-        helper_path.write_text(helper_text, encoding="utf-8")
-        syntax = subprocess.run(["bash", "-n", str(helper_path)], capture_output=True, text=True)
-        self.assertEqual(syntax.returncode, 0, syntax.stderr)
-
-        with self.assertRaisesRegex(ValueError, "Invalid public certificate"):
-            package_module.render_first_install_helper(extracted + "\n-----BEGIN PRIVATE KEY-----\n")
 
         # 3. CA-issued leaf certificate (subject != issuer) -> None (e.g. Developer ID)
         ca_key = self.root / "ca.key"

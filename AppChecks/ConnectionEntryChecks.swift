@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import QuietDeskCore
 @testable import QuietDesk
 
@@ -43,6 +44,36 @@ private struct ConnectionEntryChecks {
             try require(!launch.present(ready: true, visible: true, minimized: false, blocked: false), "Steals focus on subsequent activation")
             var login = DesktopWorkspace.InitialWindow()
             try require(!login.present(ready: true, visible: true, minimized: true, blocked: false) && !login.pending, "Foregrounded a login launch")
+        }
+        run("First-launch signing guidance is optional, per certificate and suppressed in the background") {
+            let pin = SigningCertificate.fingerprint
+            let check = SigningCertificateGuide.shouldCheck
+            try require(check(true, false, false, nil), "First foreground run missed")
+            try require(!check(true, true, false, nil), "Background login or update interrupted")
+            try require(!check(true, false, true, nil), "Guide repeated in the same launch")
+            try require(!check(true, false, false, pin), "Skip was ignored")
+            try require(check(true, false, false, "previous"), "A different certificate inherited the decision")
+            try require(check(false, true, true, pin), "Manual reopening disabled")
+            try require(SigningCertificate.inspect().status == .notApplicable, "Non-production process may edit trust")
+            for status in [SigningCertificate.Status.notApplicable, .unavailable, .denied, .trusted, .needsReview] {
+                try require(SigningCertificateGuide.shouldPresent(status, automatic: true) == (status == .needsReview),
+                            "Unexpected automatic trust prompt")
+                try require(SigningCertificateGuide.shouldPresent(status, automatic: false), "Manual status missing")
+                try require(SigningCertificate.Inspection(status).makePanelTrust() == nil, "Opened without a certificate")
+            }
+        }
+        run("Only an untrusted anchor permits a signing certificate review") {
+            for error in [errSecNotTrusted, errSecCreateChainFailed] {
+                try require(SigningCertificate.failure(.recoverableTrustFailure, errorCode: Int(error)) == .needsReview,
+                            "Missing review for a valid self-signed certificate")
+            }
+            for error in [errSecCertificateExpired, errSecCertificateNotValidYet, errSecCertificateRevoked, errSecParam] {
+                try require(SigningCertificate.failure(.recoverableTrustFailure, errorCode: Int(error)) == .unavailable,
+                            "Unexpected trust action for an invalid certificate")
+            }
+            try require(SigningCertificate.failure(.deny, errorCode: Int(errSecNotTrusted)) == .denied, "Explicit denial ignored")
+            try require(SigningCertificate.failure(.fatalTrustFailure, errorCode: Int(errSecNotTrusted)) == .unavailable, "Fatal error ignored")
+            try require(SigningCertificate.failure(.recoverableTrustFailure, errorCode: nil) == .unavailable, "Missing error ignored")
         }
         run("ID handoff is bound to the controller, credential, session and selected relay") {
             let device = UUID()

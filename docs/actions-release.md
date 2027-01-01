@@ -31,6 +31,8 @@
 
 Mac 构建验证证书有效期、自签名、代码签名用途和固定指纹，校验 Universal 主程序与两个辅助程序，生成 DMG、应用 ZIP、源码 ZIP 和校验表。自签包未经 Apple 公证。缺少身份或不匹配时任务会失败，禁止回退到 ad hoc。日常 CI 中的临时测试签名仅用于检查。
 
+自签 DMG 随附纯文本安装说明。DMG 和 ZIP 中的应用共用[首次启动向导](usage.md#mac-首次打开与签名证书)。向导只接受 `SigningCertificate.swift` 中审核过的公开叶证书 SHA-256 指纹。轮换代码签名证书时，同时复核向导指纹和构建端的证书配置，在未信任该证书的测试 Mac 上验证首次打开、跳过以及系统确认后的状态。不要将证书或签名私钥放进仓库。
+
 未勾选专用 Mac 时，工作流兼容已有的受控配置。Mac 使用 `QUIETDESK_SIGNING_LEAF_SHA1` 与预装的对应身份，或既有的 `QUIETDESK_CODESIGN_P12_BASE64`、`QUIETDESK_CODESIGN_P12_PASSWORD`。Android 使用既有的 `QUIETDESK_ANDROID_KEYSTORE_BASE64`、`QUIETDESK_ANDROID_KEYSTORE_PASS` 和变量 `QUIETDESK_ANDROID_SIGNING_CERT_SHA256`。创建草稿还需要 `QUIETDESK_UPDATE_SIGNING_KEY`。缺少配置时请使用已准备好的专用签名 Mac。
 
 ## 从草稿发布

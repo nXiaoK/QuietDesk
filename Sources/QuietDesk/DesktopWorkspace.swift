@@ -32,6 +32,8 @@ final class DesktopWorkspace {
     private var navigationTimeout: Task<Void,Never>?
     private weak var models: DeskModels?
     let panels = WorkspacePanels()
+    let signingGuide = SigningCertificateGuide()
+    var skipAutomaticCertificateGuide = false
     private weak var updates: UpdateController?
     private let events = WorkspaceEvents()
     private var feed = WorkspaceFeed()
@@ -99,6 +101,24 @@ final class DesktopWorkspace {
         requested = false
         visible = false
         connection?.send(["window": "hide"])
+    }
+
+    func showSigningCertificate(automatic: Bool = false) {
+        guard !LoginWindowHost.active, let models, let window = models.mainWindow, NSApp.modalWindow == nil else { return }
+        if window.attachedSheet != nil {
+            if !automatic { show() }
+            return
+        }
+        signingGuide.present(on: window, automatic: automatic, background: skipAutomaticCertificateGuide,
+                             english: panels.english, foreground: { [weak self, weak models] in
+            guard let self, let models else { return false }
+            return visible && focused && !NSApp.isHidden && !skipAutomaticCertificateGuide
+                && !models.updatePromptBlocked && updates?.interfacePromptVisible != true && updates?.busy != true
+        }, sessionActive: { [weak models] in
+            guard let models else { return true }
+            return models.host.hasIncomingControlConnection || models.hasActiveViewerSession
+                || models.hasConnectedViewerSession || models.anyViewerFullScreen
+        })
     }
 
     /// An external menu may arrive while the workspace owns unsaved fields
@@ -212,6 +232,7 @@ final class DesktopWorkspace {
         }
         if active {
             activation = Task { await DeskModel.refreshPermissionsAfterActivation(for: models) }
+            showSigningCertificate(automatic: true)
         }
         updates?.tick()
     }

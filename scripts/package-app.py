@@ -14,7 +14,7 @@ import zipfile
 
 from version import ROOT, build_number, parse_version
 
-FIRST_INSTALL_HELPER_NAME = "首次安装信任证书.command"
+INSTALL_NOTES_NAME = "安装说明.txt"
 
 
 def require_clean_tree(root):
@@ -106,72 +106,22 @@ def extract_self_signed_certificate(executable_path):
     return blocks[0].strip() + "\n"
 
 
-def render_first_install_helper(cert_pem):
-    if "PRIVATE KEY" in cert_pem or "-----BEGIN CERTIFICATE-----" not in cert_pem:
-        raise ValueError("Invalid public certificate for DMG trust helper")
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
+def write_install_notes(volume):
+    # Gatekeeper can stop the first launch before the native guide can appear.
+    notes = volume / INSTALL_NOTES_NAME
+    notes.write_text("""QuietDesk · macOS
 
-DMG_DIR="$(cd "$(dirname "$0")" && pwd)"
-TARGET_APP="/Applications/QuietDesk.app"
+1. 将 QuietDesk 拖入「应用程序」，从那里打开应用。
+2. 此版本使用自签证书，未经 Apple 公证。若 macOS 阻止首次打开，请先核对官方来源、版本和校验值，并参阅 Apple 的安全说明。来源不明或提示损坏时，请停止安装。
+3. 启动后可在应用内查看签名证书，也可以跳过。稍后从菜单栏的 QuietDesk 图标选择「签名证书…」。录屏和辅助功能需要单独授权。
 
-echo "========================================================"
-echo "  QuietDesk 首次安装与代码签名证书信任助手"
-echo "  用于信任当前安装包的签名证书。"
-echo "========================================================"
-echo ""
+1. Drag QuietDesk to Applications and open it from there.
+2. This build is self-signed and has not been notarized by Apple. If macOS blocks the first launch, verify the source, version and checksum, then consult Apple's guidance. Stop if the source is uncertain or the app is reported as damaged.
+3. Review the signing certificate in the app or skip this step. To return, choose Signing Certificate from the QuietDesk menu bar icon. Screen Recording and Accessibility require separate permissions.
 
-if [[ -d "$DMG_DIR/QuietDesk.app" ]]; then
-    if pgrep -x QuietDesk >/dev/null 2>&1; then
-        echo "提示：检测到 QuietDesk 正在运行，跳过自动复制；将直接信任证书并处理已安装的 $TARGET_APP。"
-    elif [[ ! -d "$TARGET_APP" ]]; then
-        echo "==> [1/3] 正在将 QuietDesk.app 安装到 /Applications..."
-        /usr/bin/ditto "$DMG_DIR/QuietDesk.app" "$TARGET_APP"
-    else
-        echo "==> [1/3] 检测到已存在 $TARGET_APP，正在同步当前镜像版本..."
-        /usr/bin/ditto "$DMG_DIR/QuietDesk.app" "$TARGET_APP"
-    fi
-else
-    echo "==> [1/3] 检查目标应用路径: $TARGET_APP"
-fi
-
-TMP_DIR="$(mktemp -d "/tmp/quietdesk-trust.XXXXXX")"
-chmod 700 "$TMP_DIR"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
-
-CERT_FILE="$TMP_DIR/quietdesk-codesign.crt"
-cat > "$CERT_FILE" <<'CERT_EOF'
-{cert_pem.rstrip()}
-CERT_EOF
-
-if ! /usr/bin/openssl x509 -in "$CERT_FILE" -noout -checkend 0 >/dev/null 2>&1; then
-    echo "ERROR: 内嵌的代码签名证书已过期或无效。" >&2
-    exit 1
-fi
-
-SUBJECT="$(/usr/bin/openssl x509 -in "$CERT_FILE" -noout -subject | sed 's/^subject=//')"
-SHA1="$(/usr/bin/openssl x509 -in "$CERT_FILE" -noout -fingerprint -sha1 | awk -F= '{{print $2}}')"
-
-echo "==> [2/3] 正在将固定代码签名证书加入本机系统钥匙串信任..."
-echo "    证书身份: $SUBJECT"
-echo "    SHA-1:    $SHA1"
-echo "    （请输入本机管理员密码，并在系统弹窗中确认信任变更）"
-sudo security add-trusted-cert -d -r trustRoot -p codeSign \\
-    -k /Library/Keychains/System.keychain "$CERT_FILE"
-
-echo "==> [3/3] 正在清除下载隔离属性并校验应用签名..."
-if [[ -d "$TARGET_APP" ]]; then
-    sudo xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || \\
-        xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-    codesign --verify --deep --strict --verbose=2 "$TARGET_APP"
-    codesign -d -r- "$TARGET_APP"
-fi
-
-echo ""
-echo "已将当前签名证书加入本机信任。"
-echo "打开 /Applications/QuietDesk.app，在「本机共享」查看录屏和辅助功能的实际状态。"
-echo "升级后若提示需要授权，请按应用指引在系统设置中确认，然后返回 QuietDesk 复查。"
-"""
+https://github.com/nXiaoK/QuietDesk/releases
+https://support.apple.com/102445
+""", encoding="utf-8")
 
 
 def main():
@@ -222,9 +172,7 @@ def main():
                 raise ValueError("macOS candidates require a self-signed Universal application")
             subprocess.run([ROOT / "scripts/check-cert-pin.sh", volume / app.name], check=True)
         if self_signed_cert is not None:
-            helper = volume / FIRST_INSTALL_HELPER_NAME
-            helper.write_text(render_first_install_helper(self_signed_cert), encoding="utf-8")
-            helper.chmod(0o755)
+            write_install_notes(volume)
         subprocess.run(["hdiutil", "create", "-volname", "QuietDesk", "-srcfolder", str(volume), "-format", "UDZO", "-ov", str(staging / names[0])], check=True)
         subprocess.run(["hdiutil", "verify", str(staging / names[0])], check=True)
         subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(staging / names[1])], check=True)

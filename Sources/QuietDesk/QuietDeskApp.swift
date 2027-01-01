@@ -40,7 +40,7 @@ struct QuietDeskApp: App {
                 isFileTransferHosting: host.fileTransferHosting,
                 hasActiveConnection: models.hasConnectedViewerSession || host.connected || viewer.portMappings.hasRunningMappings || host.portMappings.hasIncomingMappings || host.activeIncomingFileTransfers > 0 || models.fileTransfers.hasWindowsOrTasks,
                 autoStartSharing: host.autoStartSharing,
-                hasOtherPrompt: models.updatePromptBlocked,
+                hasOtherPrompt: models.updatePromptBlocked || models.desktop.signingGuide.busy,
                 hostConnectionID: host.currentHostConnectionID,
                 isHostQualityProbeSession: host.isHostQualityProbeActive,
                 isHostConnectionPreparing: host.hasIncomingControlConnection && !host.isHostUpdateCheckReady
@@ -57,6 +57,7 @@ struct QuietDeskApp: App {
         }
         updater.onRestoreLaunchOptions = { [weak models] options in
             guard let models else { return }
+            models.desktop.skipAutomaticCertificateGuide = true
             if options.minimizeWindowOnLaunch {
                 models.desktop.minimize()
                 models.minimizeForBackgroundLaunch()
@@ -96,6 +97,7 @@ struct QuietDeskApp: App {
             }
             CommandGroup(after: .appInfo) {
                 Button("设置…") { models.desktop.showPage("settings") }.keyboardShortcut(",", modifiers: .command)
+                Button(models.desktop.panels.t("签名证书…", "Signing Certificate…")) { models.desktop.showSigningCertificate() }
                 Button("文件中心…") { models.desktop.showPage("files") }
                 if updates.enabled {
                     Button("检查更新…") { updates.check() }
@@ -295,6 +297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         launchedAtLogin = launchedAtLogin || NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem))?.booleanValue == true
+        if launchedAtLogin { models?.desktop.skipAutomaticCertificateGuide = true }
         models?.initialLaunch(atLogin: launchedAtLogin)
         if LoginWindowHost.active {
             if let models { LoginWindowHost.start(models) }
@@ -1418,6 +1421,7 @@ private struct TrayView: View {
             }
         }
 
+        Button(models.desktop.panels.t("签名证书…", "Signing Certificate…")) { models.desktop.showSigningCertificate() }
         Button(QuietDeskText.text(exportingLogs ? "正在导出日志…" : "导出日志…")) { exportLogs() }
             .disabled(exportingLogs)
 
